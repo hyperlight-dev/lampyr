@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::host::Host;
@@ -164,9 +164,82 @@ struct PlatformSettings {
     #[serde(default)]
     ingress_ports: Option<Value>,
     #[serde(default)]
+    ingress: IngressSettings,
+    #[serde(default)]
     metadata: BTreeMap<String, String>,
     #[serde(default)]
     home_pod_metadata: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IngressSettings {
+    #[serde(default)]
+    pub tls: IngressTls,
+    #[serde(default)]
+    pub service: Option<IngressService>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) enum IngressTls {
+    #[default]
+    SelfSigned,
+    Acme {
+        email: String,
+        issuer: String,
+        solver: Value,
+    },
+    Issuer {
+        #[serde(rename = "issuerRef")]
+        issuer_ref: IssuerRef,
+    },
+}
+
+#[derive(Default, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", deny_unknown_fields)]
+enum IngressTlsInput {
+    #[default]
+    SelfSigned,
+    Acme {
+        email: String,
+        #[serde(default = "default_acme_issuer")]
+        issuer: String,
+    },
+    Issuer {
+        #[serde(rename = "issuerRef")]
+        issuer_ref: IssuerRef,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IssuerRef {
+    pub name: String,
+    #[serde(default = "default_issuer_kind")]
+    pub kind: String,
+    #[serde(default = "default_issuer_group")]
+    pub group: String,
+}
+
+fn default_issuer_kind() -> String {
+    "ClusterIssuer".into()
+}
+
+fn default_issuer_group() -> String {
+    "cert-manager.io".into()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IngressService {
+    pub public_ip_address: String,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+}
+
+fn default_acme_issuer() -> String {
+    "letsencrypt-prod".into()
 }
 
 impl PlatformSettings {
@@ -187,17 +260,29 @@ impl PlatformSettings {
         if let Some(ports) = &self.ingress_ports {
             ensure!(ports.is_array(), "ingress ports must be an array");
         }
+        self.ingress.validate()?;
+        if !matches!(self.ingress.tls, IngressTls::SelfSigned) {
+            ensure!(
+                self.domain.contains('.'),
+                "ACME and existing ingress TLS Secrets require a multi-label domain"
+            );
+        }
         for reserved in [
             "installationId",
             "cluster",
             "provider",
             crate::bootstrap::CORE_INVENTORY_KEY,
+            "ingressTlsMode",
+            "ingressTlsIssuer",
+            "ingressDnsAddress",
+            "ingressServiceAnnotations",
         ] {
             ensure!(
                 !self.metadata.contains_key(reserved),
                 "provider platform metadata cannot replace {reserved}"
             );
         }
+
         if let Some(metadata) = &self.home_pod_metadata {
             validate_metadata(metadata)?;
         }
@@ -208,6 +293,125 @@ impl PlatformSettings {
     /// the GrantPolicy lists for them.
     fn templates(&self) -> Result<Templates> {
         templates(&self.zygote_registries, &self.registry_mirrors)
+    }
+}
+
+impl IngressSettings {
+    fn validate(&self) -> Result<()> {
+        self.tls.validate()?;
+        if let Some(service) = &self.service {
+            ensure!(
+                service
+                    .public_ip_address
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok(),
+                "ingress public IP address is invalid"
+            );
+            ensure!(
+                service.annotations.iter().all(|(key, value)| {
+                    !key.is_empty()
+                        && !value.is_empty()
+                        && !key.chars().any(char::is_whitespace)
+                        && !value.chars().any(char::is_whitespace)
+                }),
+                "ingress Service annotations must be nonempty and contain no whitespace"
+            );
+        }
+        ensure!(
+            !matches!(&self.tls, IngressTls::Acme { .. }) || self.service.is_some(),
+            "ACME ingress requires a stable public IP and DNS records"
+        );
+        Ok(())
+    }
+}
+
+impl IngressTls {
+    fn validate(&self) -> Result<()> {
+        let dns_label = |value: &str| crate::project::validate_name(value).is_ok();
+        match self {
+            IngressTls::SelfSigned => {}
+            IngressTls::Issuer { issuer_ref } => {
+                issuer_ref.validate()?;
+                ensure!(
+                    issuer_ref.kind == "ClusterIssuer" && issuer_ref.group == "cert-manager.io",
+                    "Knative external TLS requires a cert-manager ClusterIssuer"
+                );
+            }
+
+            IngressTls::Acme {
+                email,
+                issuer,
+                solver,
+            } => {
+                ensure!(
+                    email.len() <= 254
+                        && email.split_once('@').is_some_and(|(local, domain)| {
+                            !local.is_empty()
+                                && domain.contains('.')
+                                && !domain.chars().any(char::is_whitespace)
+                        }),
+                    "ACME email is invalid"
+                );
+                ensure!(dns_label(issuer), "ACME issuer must be a DNS label");
+                ensure!(solver.is_object(), "ACME solver must be an object");
+            }
+        }
+        Ok(())
+    }
+}
+
+impl IssuerRef {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            crate::project::validate_name(&self.name).is_ok(),
+            "existing ingress TLS issuerRef.name must be a DNS label"
+        );
+        ensure!(
+            self.kind
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+                && self.kind.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+            "existing ingress TLS issuerRef.kind must be a Kubernetes kind"
+        );
+        ensure!(
+            validate_domain(&self.group).is_ok(),
+            "existing ingress TLS issuerRef.group must be a DNS name"
+        );
+        Ok(())
+    }
+}
+
+impl IngressTlsInput {
+    fn validate(&self) -> Result<()> {
+        let dns_label = |value: &str| crate::project::validate_name(value).is_ok();
+        match self {
+            IngressTlsInput::SelfSigned => {}
+            IngressTlsInput::Issuer { issuer_ref } => {
+                issuer_ref.validate()?;
+                ensure!(
+                    issuer_ref.kind == "ClusterIssuer" && issuer_ref.group == "cert-manager.io",
+                    "Knative external TLS requires a cert-manager ClusterIssuer"
+                );
+            }
+            IngressTlsInput::Acme { email, issuer } => {
+                ensure!(
+                    email.len() <= 254
+                        && email.split_once('@').is_some_and(|(local, domain)| {
+                            !local.is_empty()
+                                && domain.contains('.')
+                                && !domain.chars().any(char::is_whitespace)
+                        }),
+                    "ACME email is invalid"
+                );
+                ensure!(dns_label(issuer), "ACME issuer must be a DNS label");
+            }
+        }
+        Ok(())
+    }
+
+    fn is_trusted(&self) -> bool {
+        !matches!(self, Self::SelfSigned)
     }
 }
 
@@ -585,6 +789,20 @@ pub(crate) fn validate_domain(domain: &str) -> Result<()> {
 pub(crate) fn validate_install_inputs(value: &Value) -> Result<()> {
     let domain = value["domain"].as_str().context("domain must be text")?;
     validate_domain(domain)?;
+    let tls: IngressTlsInput = serde_json::from_value(
+        value
+            .pointer("/ingress/tls")
+            .cloned()
+            .unwrap_or_else(|| json!({"mode":"selfSigned"})),
+    )
+    .context("decode ingress TLS settings")?;
+    tls.validate()?;
+    if tls.is_trusted() {
+        ensure!(
+            domain.contains('.'),
+            "ACME and existing ingress TLS Secrets require a multi-label domain"
+        );
+    }
     if let Some(https_port) = value.get("httpsPort") {
         ensure!(
             https_port
@@ -710,6 +928,7 @@ pub(crate) fn install(
             zygote_registries: &templates.registries,
             registry_mirrors: templates.mirrors,
             ingress_ports: settings.ingress_ports,
+            ingress: &settings.ingress,
         },
     )?;
     let mut metadata = settings.metadata;
@@ -807,6 +1026,89 @@ pub(crate) mod tests {
         format!("registry.example/helper@sha256:{}", "1".repeat(64))
     }
 
+    fn platform_settings(ingress: Value) -> Value {
+        json!({
+            "domain":"apps.example.com",
+            "httpsPort":443,
+            "fiberdImage":"registry/fiberd:v1",
+            "routerImage":"registry/router:v1",
+            "controllerManifest":manifest(),
+            "grantImage":grant_image(),
+            "helperImage":helper_image(),
+            "zygoteRegistries":["registry.example/templates"],
+            "ingress":ingress,
+        })
+    }
+
+    #[test]
+    fn ingress_tls_modes_validate_their_required_ownership_inputs() {
+        validate_settings(&platform_settings(json!({}))).unwrap();
+        validate_settings(&platform_settings(json!({
+            "tls":{
+                "mode":"issuer",
+                "issuerRef":{
+                    "name":"corporate-ca",
+                    "kind":"ClusterIssuer",
+                    "group":"cert-manager.io"
+                }
+            }
+        })))
+        .unwrap();
+        validate_settings(&platform_settings(json!({
+            "tls":{
+                "mode":"issuer",
+                "issuerRef":{"name":"corporate-ca"}
+            }
+        })))
+        .unwrap();
+        let error = validate_settings(&platform_settings(json!({
+            "tls":{
+                "mode":"issuer",
+                "issuerRef":{"name":"corporate-ca","kind":"Issuer"}
+            }
+        })))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("ClusterIssuer"), "{error}");
+        let error = validate_settings(&platform_settings(json!({
+            "tls":{
+                "mode":"issuer"
+            }
+        })))
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("issuerRef"), "{error}");
+        let mut trusted_single_label = platform_settings(json!({
+            "tls":{
+                "mode":"issuer",
+                "issuerRef":{"name":"corporate-ca","kind":"ClusterIssuer"}
+            }
+        }));
+        trusted_single_label["domain"] = "localhost".into();
+        assert!(validate_settings(&trusted_single_label).is_err());
+        let acme = json!({
+            "service":{
+                "publicIpAddress":"203.0.113.10",
+                "annotations":{"provider.example/ip":"lampyr-ingress"}
+            },
+            "tls":{
+                "mode":"acme",
+                "email":"platform@example.com",
+                "issuer":"letsencrypt-prod",
+                "solver":{"http01":{"ingress":{"serviceType":"ClusterIP"}}}
+            }
+        });
+        validate_settings(&platform_settings(acme.clone())).unwrap();
+        let mut missing_service = acme;
+        missing_service.as_object_mut().unwrap().remove("service");
+        assert!(
+            validate_settings(&platform_settings(missing_service))
+                .unwrap_err()
+                .to_string()
+                .contains("stable public IP")
+        );
+    }
+
     #[test]
     fn install_inputs_reject_invalid_domains_before_cluster_mutation() {
         let settings = |domain: &str| {
@@ -827,6 +1129,21 @@ pub(crate) mod tests {
         assert!(validate_install_inputs(&dynamic).is_ok());
         dynamic.as_object_mut().unwrap().remove("httpsPort");
         assert!(validate_install_inputs(&dynamic).is_ok());
+        let mut trusted_single_label = settings("localhost");
+        trusted_single_label["ingress"] = json!({"tls":{
+            "mode":"issuer",
+            "issuerRef":{"name":"corporate-ca","kind":"ClusterIssuer"}
+        }});
+        assert!(validate_install_inputs(&trusted_single_label).is_err());
+        trusted_single_label["ingress"]["tls"]["mode"] = "acme".into();
+        assert!(validate_install_inputs(&trusted_single_label).is_err());
+        assert!(validate_install_inputs(&settings("localhost")).is_ok());
+        let mut valid_acme = settings("apps.example.com");
+        valid_acme["ingress"] = json!({"tls":{"mode":"acme","email":"platform@example.com"}});
+        assert!(validate_install_inputs(&valid_acme).is_ok());
+        let mut invalid_ingress = settings("apps.example.com");
+        invalid_ingress["ingress"] = json!({"tls":{"mode":"acmee"}});
+        assert!(validate_install_inputs(&invalid_ingress).is_err());
         for domain in [
             "UPPER.example.com",
             "bad_name.example.com",
@@ -1212,24 +1529,27 @@ pub(crate) mod tests {
 
     #[test]
     fn provider_metadata_cannot_replace_core_manifest_inventory() {
-        let settings = json!({
-            "domain":"apps.example.com",
-            "httpsPort":443,
-            "fiberdImage":"registry/fiberd:v1",
-            "routerImage":"registry/router:v1",
-            "controllerManifest":manifest(),
-            "grantImage":grant_image(),
-            "helperImage":helper_image(),
-            "metadata":{
-                crate::bootstrap::CORE_INVENTORY_KEY:"attacker-controlled"
-            },
-        });
-        assert!(
-            validate_settings(&settings)
-                .unwrap_err()
-                .to_string()
-                .contains(crate::bootstrap::CORE_INVENTORY_KEY)
-        );
+        for reserved in [
+            crate::bootstrap::CORE_INVENTORY_KEY,
+            "ingressTlsMode",
+            "ingressTlsIssuer",
+            "ingressDnsAddress",
+            "ingressServiceAnnotations",
+        ] {
+            let settings = json!({
+                "domain":"apps.example.com",
+                "httpsPort":443,
+                "fiberdImage":"registry/fiberd:v1",
+                "routerImage":"registry/router:v1",
+                "controllerManifest":manifest(),
+                "grantImage":grant_image(),
+                "helperImage":helper_image(),
+                "zygoteRegistries":["ghcr.io/team/templates"],
+                "metadata":{reserved:"attacker-controlled"},
+            });
+            let error = validate_settings(&settings).unwrap_err().to_string();
+            assert!(error.contains(reserved), "{reserved}: {error}");
+        }
     }
 
     #[test]

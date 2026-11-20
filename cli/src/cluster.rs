@@ -240,11 +240,12 @@ pub(crate) const RUNTIME_SECRET: &str = "lampyr-runtime";
 /// The installation inputs for fiberd-k8s-controller, which only the
 /// platform reads. Providers refuse configuration keys they do not know, so
 /// these never reach them, and a reinstall keeps the ones it was given.
-const CONTROLLER_INPUTS: [&str; 4] = [
+const PLATFORM_INPUTS: [&str; 5] = [
     "controllerManifest",
     "grantImage",
     "helperImage",
     "zygoteRegistries",
+    "ingress",
 ];
 
 /// Where a platform package records the controller inputs it installs when
@@ -469,11 +470,12 @@ fn existing_lifecycle(
         .settings
         .as_object_mut()
         .context("saved platform settings must be a mapping")?;
-    settings.extend(config.as_object().unwrap().clone());
+    merge_requested_settings(settings, config.as_object().unwrap());
     apply_existing_cluster_defaults(settings, data)?;
     let defaulted = fill_controller_defaults(settings, &controller_defaults(root)?);
     crate::platform_host::validate_settings(&record.settings)?;
     let install_settings = record.settings.clone();
+    record.plan = approval_runtime_plan(&kube, &record.plan, &install_settings)?;
     record.settings = without_fields(&record.settings, &defaulted);
     record.eventing |= requested_eventing == Some(json!(true));
     let provider = data
@@ -496,7 +498,7 @@ fn existing_lifecycle(
         crate::eventing::install_core(&kube)?;
     }
     apply_manifests(&kube, &record.plan.after)?;
-    crate::bootstrap::health(&kube)?;
+    crate::bootstrap::installation_health(&kube)?;
     Ok(
         json!({"name":name,"context":kube.context,"installed":true,"ready":true,"eventing":record.eventing}),
     )
@@ -537,10 +539,11 @@ fn apply_existing_cluster_defaults(
     Ok(())
 }
 
-/// Fills each controller input the install was not given from the last
-/// install's, as fiberdImage and routerImage are.
-fn keep_controller_inputs(config: &mut Value, previous: &Value) {
-    for field in CONTROLLER_INPUTS {
+/// Fills each platform-only input the install was not given from the last
+/// install's. Providers refuse these settings because only the platform uses
+/// them.
+fn keep_platform_inputs(config: &mut Value, previous: &Value) {
+    for field in PLATFORM_INPUTS {
         if config.get(field).is_none()
             && let Some(value) = previous.get(field)
         {
@@ -549,23 +552,23 @@ fn keep_controller_inputs(config: &mut Value, previous: &Value) {
     }
 }
 
-fn without_controller_inputs(config: &Value) -> Result<Value> {
+fn without_platform_inputs(config: &Value) -> Result<Value> {
     let mut provider_config = config.clone();
     let mapping = provider_config
         .as_object_mut()
         .context("provider configuration must be a mapping")?;
-    for field in CONTROLLER_INPUTS {
+    for field in PLATFORM_INPUTS {
         mapping.remove(field);
     }
     Ok(provider_config)
 }
 
 /// What the provider is given for an operation other than install: the
-/// configuration without the controller inputs, which an uninstall may be
+/// configuration without the platform-only inputs, which an uninstall may be
 /// given in the same --provider-config as the install and the provider
 /// would refuse, and marked as a teardown for an uninstall.
 fn teardown_config(config: &Value, operation: Operation) -> Result<Value> {
-    let mut provider_config = without_controller_inputs(config)?;
+    let mut provider_config = without_platform_inputs(config)?;
     if operation == Operation::Uninstall {
         provider_config["teardown"] = true.into();
     }
@@ -598,7 +601,7 @@ fn install_config(
             "{field} must be nonempty text"
         );
     }
-    keep_controller_inputs(&mut config, previous);
+    keep_platform_inputs(&mut config, previous);
     let defaulted = fill_controller_defaults(
         config
             .as_object_mut()
@@ -668,7 +671,7 @@ fn lifecycle(
         let (config, defaulted) = install_config(config, &previous, &controller_defaults(root)?)?;
         require_template_registry(&installation.record.provider, &config)?;
         let eventing = config["eventing"] == true || previous["eventing"] == true;
-        let provider_config = without_controller_inputs(&config)?;
+        let provider_config = without_platform_inputs(&config)?;
         installation.invoke(Operation::Init, provider_config.clone(), host)?;
         let infrastructure_existed =
             installation.invoke(Operation::Inspect, provider_config.clone(), host)?["exists"]
@@ -699,14 +702,22 @@ fn lifecycle(
         for field in ["domain", "fiberdImage", "routerImage"] {
             settings.insert(field.into(), config[field].clone());
         }
-        for field in CONTROLLER_INPUTS {
+        for field in PLATFORM_INPUTS {
             if let Some(value) = config.get(field) {
-                settings.insert(field.into(), value.clone());
+                if field == "ingress" {
+                    merge_requested_ingress(
+                        settings.entry(field).or_insert_with(|| json!({})),
+                        value,
+                    );
+                } else {
+                    settings.insert(field.into(), value.clone());
+                }
             }
         }
         settings.entry("httpsPort").or_insert(json!(443));
         let settings = Value::Object(settings);
         crate::platform_host::validate_settings(&settings)?;
+        let plan = approval_runtime_plan(&kube, &plan, &settings)?;
         plan.validate()?;
         validate_provider_manifest_capability_for_plan(&plan, provider_manifests)?;
         if let Err(approval_error) = approve_install_manifests(installation, &plan, manifests) {
@@ -753,7 +764,7 @@ fn lifecycle(
             crate::eventing::install_core(&kube)?;
         }
         apply_manifests(&kube, &plan.after)?;
-        crate::bootstrap::health(&kube)?;
+        crate::bootstrap::installation_health(&kube)?;
         let mut settings = without_fields(&config, &defaulted);
         settings["eventing"] = eventing.into();
         installation
@@ -834,6 +845,66 @@ fn lifecycle(
         installation.invoke(Operation::Delete, teardown_config.clone(), host)?;
     }
     Ok(json!({"name":name,"uninstalled":true,"clusterRetained":!delete}))
+}
+
+fn merge_requested_settings(
+    settings: &mut serde_json::Map<String, Value>,
+    requested: &serde_json::Map<String, Value>,
+) {
+    for (field, value) in requested {
+        if field == "ingress" {
+            merge_requested_ingress(
+                settings.entry(field.clone()).or_insert_with(|| json!({})),
+                value,
+            );
+        } else {
+            settings.insert(field.clone(), value.clone());
+        }
+    }
+}
+
+fn merge_requested_ingress(generated: &mut Value, requested: &Value) {
+    let (Some(generated), Some(requested)) = (generated.as_object_mut(), requested.as_object())
+    else {
+        *generated = requested.clone();
+        return;
+    };
+    for (field, value) in requested {
+        let target = generated.entry(field.clone()).or_insert(Value::Null);
+        let mode_changed =
+            field == "tls" && target["mode"].as_str().is_some() && target["mode"] != value["mode"];
+        if mode_changed {
+            *target = value.clone();
+        } else {
+            merge_requested_value(target, value);
+        }
+    }
+}
+
+fn merge_requested_value(generated: &mut Value, requested: &Value) {
+    if let (Some(generated), Some(requested)) = (generated.as_object_mut(), requested.as_object()) {
+        for (field, value) in requested {
+            merge_requested_value(generated.entry(field.clone()).or_insert(Value::Null), value);
+        }
+    } else {
+        *generated = requested.clone();
+    }
+}
+
+fn effective_runtime_plan(plan: &RuntimePlan, settings: &Value) -> RuntimePlan {
+    let mut effective = plan.clone();
+    if let Some(ingress) = settings.get("ingress") {
+        effective.options.insert("ingress".into(), ingress.clone());
+    }
+    effective
+}
+
+fn approval_runtime_plan(
+    _kube: &Kube<'_>,
+    plan: &RuntimePlan,
+    settings: &Value,
+) -> Result<RuntimePlan> {
+    Ok(effective_runtime_plan(plan, settings))
 }
 
 fn validate_provider_manifest_capability_for_plan(
@@ -941,7 +1012,6 @@ fn approve_providerless_uninstall_manifests(
     write_manifest_file(&before, &plan.before)?;
     write_manifest_file(&after, &plan.after)?;
     write_manifest_file(&cleanup, &plan.cleanup)?;
-
     eprintln!();
     eprintln!("{}", style("Provider Kubernetes resource removal", "1"));
     show_manifest_phase("AFTER LAMPYR PLATFORM — DELETE", "32;1", &plan.after);
@@ -1417,22 +1487,23 @@ mod tests {
     }
 
     #[test]
-    fn controller_inputs_stay_with_the_platform_across_reinstalls() {
+    fn platform_inputs_stay_with_the_platform_across_reinstalls() {
         let given = json!({
             "fiberdImage": "custom/fiberd:v1",
             "controllerManifest": "/controller.yaml",
             "grantImage": "registry/fiberd@sha256:1",
             "helperImage": "registry/helper@sha256:2",
             "zygoteRegistries": ["http://registry:5000/ci"],
+            "ingress": {"tls":{"mode":"issuer","issuerRef":{"name":"corporate-ca","kind":"ClusterIssuer"}}},
             "registryPort": 5002,
         });
         assert_eq!(
-            without_controller_inputs(&given).unwrap(),
+            without_platform_inputs(&given).unwrap(),
             json!({"fiberdImage": "custom/fiberd:v1", "registryPort": 5002})
         );
 
         let mut reinstall = json!({"grantImage": "registry/fiberd@sha256:3"});
-        keep_controller_inputs(&mut reinstall, &given);
+        keep_platform_inputs(&mut reinstall, &given);
         assert_eq!(reinstall["grantImage"], "registry/fiberd@sha256:3");
         assert_eq!(reinstall["controllerManifest"], "/controller.yaml");
         assert_eq!(reinstall["helperImage"], "registry/helper@sha256:2");
@@ -1440,10 +1511,11 @@ mod tests {
             reinstall["zygoteRegistries"],
             json!(["http://registry:5000/ci"])
         );
+        assert_eq!(reinstall["ingress"], given["ingress"]);
         assert!(reinstall.get("registryPort").is_none());
 
         let mut first = json!({});
-        keep_controller_inputs(&mut first, &json!({}));
+        keep_platform_inputs(&mut first, &json!({}));
         assert_eq!(first, json!({}));
     }
 
@@ -1456,6 +1528,7 @@ mod tests {
             "grantImage": "registry/fiberd@sha256:1",
             "helperImage": "registry/helper@sha256:2",
             "zygoteRegistries": ["http://registry:5000/ci"],
+            "ingress": {"tls":{"mode":"issuer","issuerRef":{"name":"corporate-ca","kind":"ClusterIssuer"}}},
         });
         assert_eq!(
             teardown_config(&given, Operation::Uninstall).unwrap(),
@@ -1483,7 +1556,11 @@ mod tests {
             json!([default_fiberd_image(), default_router_image()])
         );
         assert!(defaulted.is_empty());
-        for field in CONTROLLER_INPUTS {
+        for field in PLATFORM_INPUTS
+            .iter()
+            .copied()
+            .filter(|field| *field != "ingress")
+        {
             let mut missing = given.clone();
             missing.as_object_mut().unwrap().remove(field);
             // zygoteRegistries defaults to the installation's template
@@ -1628,6 +1705,65 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("provider-manifests capability")
+        );
+    }
+
+    #[test]
+    fn requested_ingress_preserves_provider_generated_runtime_fields() {
+        let mut generated = json!({
+            "tls":{
+                "mode":"acme",
+                "email":"old@example.com",
+                "issuer":"letsencrypt-prod",
+                "solver":{"http01":{"ingress":{"serviceType":"ClusterIP"}}}
+            },
+            "service":{
+                "publicIpAddress":"192.0.2.1",
+                "annotations":{"service.example/address":"edge"}
+            }
+        });
+        merge_requested_ingress(
+            &mut generated,
+            &json!({"tls":{
+                "mode":"acme",
+                "email":"new@example.com",
+                "issuer":"letsencrypt-staging"
+            }}),
+        );
+        assert_eq!(generated["tls"]["email"], "new@example.com");
+        assert_eq!(generated["tls"]["issuer"], "letsencrypt-staging");
+        assert!(generated["tls"].get("solver").is_some());
+        assert!(generated.get("service").is_some());
+
+        merge_requested_ingress(
+            &mut generated,
+            &json!({"tls":{
+                "mode":"issuer",
+                "issuerRef":{"name":"edge-ca","kind":"ClusterIssuer"}
+            }}),
+        );
+        assert_eq!(generated["tls"]["mode"], "issuer");
+        assert_eq!(generated["tls"]["issuerRef"]["name"], "edge-ca");
+        assert!(generated["tls"].get("solver").is_none());
+        assert!(generated.get("service").is_some());
+    }
+
+    #[test]
+    fn providerless_approval_plan_uses_effective_ingress_settings() {
+        let mut plan = RuntimePlan::default();
+        plan.options.insert(
+            "ingress".into(),
+            json!({"tls":{"mode":"acme","email":"old@example.com"}}),
+        );
+        let settings = json!({"ingress":{"tls":{"mode":"acme","email":"new@example.com"}}});
+        let effective = effective_runtime_plan(&plan, &settings);
+        assert_eq!(
+            effective
+                .options
+                .get("ingress")
+                .unwrap()
+                .pointer("/tls/email"),
+            Some(&json!("new@example.com"))
         );
     }
 

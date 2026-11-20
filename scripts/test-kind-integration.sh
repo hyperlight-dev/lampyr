@@ -85,6 +85,42 @@ phase_done() {
   phase_started=$SECONDS
 }
 
+wait_for_exact_certificate() {
+  local service=$1
+  local output=$2
+  local hostname="$service.default.localhost"
+  local secret_name=
+  local certificates=
+  for _ in $(seq 1 180); do
+    certificates=$(kubectl --context "$context" -n default \
+      get certificates.cert-manager.io --output json 2>/dev/null || true)
+    [[ -n "$certificates" ]] || certificates='{"items":[]}'
+    secret_name=$(jq -r --arg hostname "$hostname" '
+      [.items[]?
+        | select((.spec.dnsNames // []) | index($hostname))
+        | select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))]
+      | if length == 1 then .[0].spec.secretName else empty end
+    ' <<<"$certificates")
+    if [[ -n "$secret_name" ]]; then
+      break
+    fi
+    sleep 1
+  done
+  if [[ -z "$secret_name" ]]; then
+    echo "no ready exact-host Certificate was created for $hostname" >&2
+    printf '%s\n' "$certificates" >&2
+    exit 1
+  fi
+  kubectl --context "$context" -n default get secret "$secret_name" \
+    -o 'jsonpath={.data.tls\.crt}' | base64 --decode >"$output"
+  if openssl x509 -in "$output" -noout -ext subjectAltName | grep -Fq 'DNS:*'; then
+    echo "Certificate for $hostname contains a wildcard SAN" >&2
+    openssl x509 -in "$output" -noout -ext subjectAltName >&2
+    exit 1
+  fi
+  openssl x509 -in "$output" -noout -checkhost "$hostname" >/dev/null
+}
+
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "/dev/kvm must be readable and writable for the Kind integration test" >&2
   exit 1
@@ -317,6 +353,17 @@ PATH="$project/docker-only-bin" "$repo_root/build/ly" cluster install \
 
 phase_done "create owned cluster and install Serving"
 
+kubectl --context "$context" wait \
+  --for=condition=Ready clusterissuer/lampyr-self-signed --timeout=30s
+issuer_ref=$(kubectl --context "$context" -n knative-serving get \
+  configmap/config-certmanager -o 'jsonpath={.data.issuerRef}')
+grep -Fq 'name: lampyr-self-signed' <<<"$issuer_ref"
+grep -Fq 'kind: ClusterIssuer' <<<"$issuer_ref"
+grep -Fq 'group: cert-manager.io' <<<"$issuer_ref"
+[[ $(kubectl --context "$context" -n knative-serving get \
+  configmap/config-network -o 'jsonpath={.data.external-domain-tls}') == Enabled ]]
+phase_done "verify Knative exact-host TLS configuration"
+
 # Reclaim build storage before the Eventing reinstall.
 # Keep platform images available for the provider's second apply.
 if [[ "${LAMPYR_CI_RECLAIM_STORAGE:-1}" == 1 ]]; then
@@ -473,6 +520,9 @@ for example in "${examples[@]}"; do
     exit 1
   fi
 
+  certificate="$project/services/$service.crt"
+  wait_for_exact_certificate "$service" "$certificate"
+
   if [[ "$eventing_only" == 1 ]]; then
     verify_broker_event "$service"
     "$repo_root/build/ly" delete --context "$context" "$project/services/$service"
@@ -483,7 +533,7 @@ for example in "${examples[@]}"; do
   url="https://$service.default.localhost:$https_port/test"
   headers="$project/services/$service.headers"
   response="$project/services/$service.response"
-  curl --fail --silent --show-error --insecure \
+  curl --fail --silent --show-error --cacert "$certificate" \
     --retry 10 --retry-all-errors --retry-delay 1 \
     --dump-header "$headers" \
     --output "$response" \
@@ -650,8 +700,11 @@ run_worker_workspace_checks() {
     "$repo_root/build/ly" deploy --context "$context" \
       --image "$images/$service:$tag" "$project/services/$service"
   done
-  kubectl --context "$context" -n kourier-system get secret lampyr-kourier-tls \
-    -o 'jsonpath={.data.tls\.crt}' | base64 --decode > "$project/ingress-trust.pem"
+  : >"$project/ingress-trust.pem"
+  for service in worker-processor worker-reused worker-api; do
+    wait_for_exact_certificate "$service" "$project/$service.crt"
+    cat "$project/$service.crt" >>"$project/ingress-trust.pem"
+  done
   SSL_CERT_FILE="$project/ingress-trust.pem" \
     python3 "$repo_root/tests/contracts/test_worker_workspace.py" \
       --url "https://127.0.0.1:$https_port" \

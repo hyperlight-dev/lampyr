@@ -404,6 +404,7 @@ pub fn delete(directory: &Path, context: Option<&str>, host: &Host) -> Result<()
     if let Some(service) = kube.optional("default", "service.serving.knative.dev", &project.name)? {
         kube::ensure_owner(&service, &project.name)?;
     }
+    let tls_secrets = crate::bootstrap::service_tls_secrets(&kube, Some(&project.name))?;
     host.run(kube.command(Some("default"))?.args([
         "delete",
         "service.serving.knative.dev",
@@ -412,7 +413,8 @@ pub fn delete(directory: &Path, context: Option<&str>, host: &Host) -> Result<()
         "--cascade=foreground",
         "--wait=true",
         "--timeout=60s",
-    ]))
+    ]))?;
+    crate::bootstrap::delete_tls_secrets(&kube, &tls_secrets)
 }
 
 #[cfg(test)]

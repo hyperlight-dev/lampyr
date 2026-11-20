@@ -160,12 +160,49 @@ fn existing_cluster_health_uses_only_kubernetes_without_loading_provider_artifac
     std::fs::create_dir_all(&artifact).unwrap();
     initialize_workspace(&root);
     std::fs::write(artifact.join("manifest.json"), "{}").unwrap();
+    let installation = directory.path().join("installation.json");
+    std::fs::write(
+        &installation,
+        json!({"data":{
+            "installationId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "provider":"third-party",
+            "cluster":"actual",
+            "domain":"localhost",
+            "httpsPort":"30443",
+            "ingressTlsMode":"selfSigned",
+            "ingressTlsIssuer":"{\"name\":\"lampyr-self-signed\",\"kind\":\"ClusterIssuer\",\"group\":\"cert-manager.io\"}"
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let ready = directory.path().join("ready.json");
+    std::fs::write(
+        &ready,
+        json!({
+            "metadata":{"generation":1},
+            "status":{"conditions":[{
+                "type":"Ready","status":"True","observedGeneration":1
+            }]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let network = directory.path().join("network.json");
+    std::fs::write(
+        &network,
+        json!({"data":{"external-domain-tls":"Enabled"}}).to_string(),
+    )
+    .unwrap();
     let kubectl = tools.join("kubectl");
     std::fs::write(&kubectl, r#"#!/bin/sh
 case "$*" in
 *'config current-context'*) printf arbitrary-profile;;
-*'get configmap lampyr-install '*) printf '{"data":{"installationId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","provider":"third-party","cluster":"actual"}}';;
+*'get configmap lampyr-install '*) /bin/cat "$INSTALLATION";;
 *'get secret lampyr-runtime '*) ;;
+*'get clusterissuers.cert-manager.io lampyr-self-signed '*) /bin/cat "$READY";;
+*'get configmap config-network '*) /bin/cat "$NETWORK";;
+*'get services.serving.knative.dev '*) printf '{"items":[]}';;
+*'get certificates.cert-manager.io '*) printf '{"items":[]}';;
 *'get nodes '*) printf '{"items":[{"spec":{"taints":[{"effect":"NoSchedule"}]}},{"status":{"capacity":{"hyperlight.dev/hypervisor":"2k"}}}]}';;
 *'get pods '*) printf '{"items":[]}';;
 *'rollout status '*|*'wait '*) ;;
@@ -182,6 +219,9 @@ esac
         ])
         .arg(&root)
         .env("PATH", tools)
+        .env("INSTALLATION", installation)
+        .env("READY", ready)
+        .env("NETWORK", network)
         .env("LAMPYR_HOME", directory.path().join("data"))
         .current_dir(directory.path())
         .output()

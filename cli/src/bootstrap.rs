@@ -2,12 +2,13 @@
 // Copyright 2026 The Hyperlight Authors.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chrono::{Datelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -59,6 +60,7 @@ pub struct Options<'a> {
     pub zygote_registries: &'a [String],
     pub registry_mirrors: BTreeMap<String, Value>,
     pub ingress_ports: Option<Value>,
+    pub(crate) ingress: &'a crate::platform_host::IngressSettings,
 }
 
 pub(crate) fn run(kube: &Kube<'_>, namespace: Option<&str>, args: &[&str]) -> Result<()> {
@@ -171,6 +173,9 @@ fn record_manifest(value: &Value, inventory: &mut Vec<Value>) -> Result<()> {
         let mut metadata = json!({"name":name});
         if let Some(namespace) = item["metadata"]["namespace"].as_str() {
             metadata["namespace"] = namespace.into();
+        }
+        if item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true" {
+            metadata["annotations"]["lampyr.dev/ingress-tls"] = "true".into();
         }
         let identity = json!({
             "apiVersion":api_version,
@@ -655,6 +660,9 @@ fn install_platform(
             wait_for_webhook_endpoint(kube)?;
             patch_fiber_serving_defaults(kube)
         })?;
+    kube.host.step("Installing certificate management", || {
+        install_cert_manager(kube, options, inventory)
+    })?;
     kube.host
         .step("Wiring your network and HTTPS ingress", || {
             apply_bundled_manifest(kube, options, "kourier.yaml", inventory)?;
@@ -672,38 +680,44 @@ fn install_platform(
                 "3scale-kourier-gateway",
                 "180s",
             )?;
-            if let Some(ports) = &options.ingress_ports {
-                ensure!(ports.is_array(), "ingress ports must be an array");
-                kube.patch(
-                    "kourier-system",
-                    "service",
-                    "kourier",
-                    &json!({ "spec": { "ports": ports } }),
-                )?;
-            } else {
-                kube.wait("public ingress address", Duration::from_secs(600), || {
-                    let service: Value = kube.get("kourier-system", "service", "kourier")?;
-                    Ok(service
-                        .pointer("/status/loadBalancer/ingress")
-                        .and_then(Value::as_array)
-                        .filter(|addresses| !addresses.is_empty())
-                        .map(|_| ()))
-                })?;
+            configure_ingress_service(kube, options)?;
+            if let Some(service) = &options.ingress.service {
+                if options.ingress_ports.is_none() {
+                    wait_ingress_address(
+                        kube,
+                        Some(&service.public_ip_address),
+                        Duration::from_secs(600),
+                    )?;
+                }
+            } else if options.ingress_ports.is_none() {
+                wait_ingress_address(kube, None, Duration::from_secs(600))?;
             }
-            tls(kube, options.domain)?;
-            kube.patch(
-                "knative-serving",
-                "configmap",
-                "config-kourier",
-                &json!({ "data": {
-            "certs-secret-name": "lampyr-kourier-tls", "certs-secret-namespace": "kourier-system"
-        } }),
-            )?;
+            if options.ingress.service.is_some() {
+                wait_dns(
+                    kube,
+                    options.domain,
+                    options
+                        .ingress
+                        .service
+                        .as_ref()
+                        .unwrap()
+                        .public_ip_address
+                        .parse()?,
+                    options.https_port,
+                    Duration::from_secs(600),
+                )?;
+            }
+            let issuer_ref = configure_ingress_tls(kube, options, inventory)?;
+            configure_knative_external_tls(kube, &issuer_ref)?;
             kube.patch(
                 "knative-serving",
                 "configmap",
                 "config-network",
-                &json!({ "data": { "ingress-class": "kourier.ingress.networking.knative.dev" } }),
+                &json!({ "data": {
+                    "ingress-class": "kourier.ingress.networking.knative.dev",
+                    "external-domain-tls":"Enabled",
+                    "http-protocol":"Enabled"
+                } }),
             )?;
             run(
                 kube,
@@ -719,7 +733,8 @@ fn install_platform(
                         { "op": "replace", "path": "/data", "value": { options.domain: "" } }
                     ]))?,
                 ],
-            )
+            )?;
+            Ok(())
         })?;
     kube.host.step("Making KVM available to Grant homes", || {
         apply_recorded_source(
@@ -783,22 +798,108 @@ fn install_platform(
         )?;
         Ok(())
     })?;
+    let (tls_mode, issuer) = ingress_metadata(options.ingress)?;
+    let dns_address = options
+        .ingress
+        .service
+        .as_ref()
+        .map(|service| Value::String(service.public_ip_address.clone()))
+        .unwrap_or(Value::Null);
     kube.patch("kube-system", "configmap", "lampyr-install", &json!({ "data": {
         "version": env!("CARGO_PKG_VERSION"), "domain": options.domain, "httpsPort": options.https_port.to_string(),
         "fiberdImage": options.fiberd_image, "routerImage": options.router_image,
         "grantImage": options.grant_image, "helperImage": options.helper_image,
-        "templateRepository": options.template_repository
+        "templateRepository": options.template_repository,
+        "ingressTlsMode": tls_mode, "ingressTlsIssuer": issuer,
+        "ingressDnsAddress": dns_address,
+        "ingressServiceAnnotations": serde_json::to_string(
+            &options.ingress.service.as_ref()
+                .map(|service| service.annotations.clone())
+                .unwrap_or_default()
+        )?
     } }))?;
     Ok(())
 }
 
-/// Installs fiberd-k8s-controller and makes namespace default its tenant:
-/// cert-manager and its csi-driver unless the cluster has them, the
-/// controller, the GrantPolicy that admits Lampyr's grant Pods, and the
-/// tenant objects the controller's config/tenant would add but its author
-/// RoleBinding: Lampyr's serving controller writes every CapacityGrant in
-/// default under its own ClusterRole, so no group of people needs to.
-fn install_controller(
+fn configure_knative_external_tls(kube: &Kube<'_>, issuer_ref: &Value) -> Result<()> {
+    kube.patch(
+        "knative-serving",
+        "configmap",
+        "config-certmanager",
+        &json!({"data":{"issuerRef":serde_yaml_ng::to_string(issuer_ref)?}}),
+    )
+}
+
+fn configure_ingress_service(kube: &Kube<'_>, options: &Options<'_>) -> Result<()> {
+    if let Some(ports) = &options.ingress_ports {
+        ensure!(ports.is_array(), "ingress ports must be an array");
+        kube.patch(
+            "kourier-system",
+            "service",
+            "kourier",
+            &json!({ "spec": { "ports": ports } }),
+        )?;
+    }
+    let service = options.ingress.service.as_ref();
+    let previous_annotations: BTreeMap<String, String> = kube
+        .optional("kube-system", "configmap", "lampyr-install")?
+        .and_then(|install| {
+            install["data"]["ingressServiceAnnotations"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .map(|value| serde_json::from_str(&value))
+        .transpose()
+        .context("decode installed ingress Service annotations")?
+        .unwrap_or_default();
+    let mut annotations = serde_json::Map::new();
+    for key in previous_annotations.keys() {
+        annotations.insert(key.clone(), Value::Null);
+    }
+    if let Some(service) = service {
+        for (key, value) in &service.annotations {
+            annotations.insert(key.clone(), value.clone().into());
+        }
+    }
+    kube.patch(
+        "kourier-system",
+        "service",
+        "kourier",
+        &json!({
+            "metadata": { "annotations": annotations },
+            "spec": { "loadBalancerIP":
+                service.map(|value| Value::String(value.public_ip_address.clone())).unwrap_or(Value::Null)
+            }
+        }),
+    )?;
+    Ok(())
+}
+
+fn cert_manager_owner_reference_patch(deployment: &Value) -> Result<Value> {
+    let container = deployment
+        .pointer("/spec/template/spec/containers")
+        .and_then(Value::as_array)
+        .and_then(|containers| {
+            containers
+                .iter()
+                .find(|container| container["name"] == "cert-manager-controller")
+        })
+        .context("cert-manager Deployment has no cert-manager-controller container")?;
+    let mut args = container["args"]
+        .as_array()
+        .context("cert-manager controller args must be an array")?
+        .clone();
+    let owner_reference_arg = "--enable-certificate-owner-ref=true";
+    if !args.iter().any(|arg| arg == owner_reference_arg) {
+        args.push(owner_reference_arg.into());
+    }
+    Ok(json!({"spec":{"template":{"spec":{"containers":[{
+        "name":"cert-manager-controller",
+        "args":args
+    }]}}}}))
+}
+
+fn install_cert_manager(
     kube: &Kube<'_>,
     options: &Options<'_>,
     inventory: &mut Vec<Value>,
@@ -808,6 +909,20 @@ fn install_controller(
         .is_none()
     {
         apply_bundled_manifest(kube, options, "cert-manager.yaml", inventory)?;
+        let deployment = kube.get("cert-manager", "deployment", "cert-manager")?;
+        run(
+            kube,
+            Some("cert-manager"),
+            &[
+                "patch",
+                "deployment",
+                "cert-manager",
+                "--type",
+                "strategic",
+                "--patch",
+                &serde_json::to_string(&cert_manager_owner_reference_patch(&deployment)?)?,
+            ],
+        )?;
         for deployment in [
             "cert-manager",
             "cert-manager-cainjector",
@@ -864,6 +979,19 @@ fn install_controller(
             "180s",
         )?;
     }
+    Ok(())
+}
+
+/// Installs fiberd-k8s-controller and makes namespace default its tenant:
+/// the controller, the GrantPolicy that admits Lampyr's grant Pods, and the
+/// tenant objects the controller's config/tenant would add but its author
+/// RoleBinding: Lampyr's serving controller writes every CapacityGrant in
+/// default under its own ClusterRole, so no group of people needs to.
+fn install_controller(
+    kube: &Kube<'_>,
+    options: &Options<'_>,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
     // cert-manager reports Available before its webhook admits the
     // controller's CA Certificate.
     kube.wait(
@@ -1018,34 +1146,514 @@ pub(crate) fn find_container<'a>(
         })
 }
 
-fn tls(kube: &Kube<'_>, domain: &str) -> Result<()> {
-    crate::platform_host::validate_domain(domain)?;
-    if let Some(secret) = kube.optional("kourier-system", "secret", "lampyr-kourier-tls")?
-        && secret
-            .pointer("/metadata/annotations/lampyr.dev~1domain")
-            .and_then(Value::as_str)
-            == Some(domain)
-    {
-        return Ok(());
+fn wait_ingress_address(
+    kube: &Kube<'_>,
+    expected: Option<&str>,
+    timeout: Duration,
+) -> Result<String> {
+    kube.wait("public ingress address", timeout, || {
+        let service: Value = kube.get("kourier-system", "service", "kourier")?;
+        let addresses = service
+            .pointer("/status/loadBalancer/ingress")
+            .and_then(Value::as_array);
+        Ok(addresses.and_then(|addresses| {
+            addresses.iter().find_map(|address| {
+                let value = address["ip"]
+                    .as_str()
+                    .or_else(|| address["hostname"].as_str())?;
+                expected
+                    .is_none_or(|expected| value == expected)
+                    .then(|| value.to_owned())
+            })
+        }))
+    })
+}
+
+struct AddressResolver {
+    request: mpsc::SyncSender<u64>,
+    result: mpsc::Receiver<(u64, std::io::Result<Vec<SocketAddr>>)>,
+    next: u64,
+    pending: Option<u64>,
+}
+
+impl AddressResolver {
+    fn new(hostname: &str, port: u16) -> Self {
+        let hostname = hostname.to_owned();
+        let (request, requests) = mpsc::sync_channel(1);
+        let (results, result) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(sequence) = requests.recv() {
+                let addresses = (hostname.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|addresses| addresses.collect());
+                if results.send((sequence, addresses)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            request,
+            result,
+            next: 0,
+            pending: None,
+        }
     }
-    let mut parameters =
-        rcgen::CertificateParams::new(vec![format!("*.{domain}"), format!("*.default.{domain}")])?;
-    parameters
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, "Lampyr local development");
-    let today = Utc::now();
-    let expiry = today + chrono::TimeDelta::days(365);
-    parameters.not_before =
-        rcgen::date_time_ymd(today.year(), today.month() as u8, today.day() as u8);
-    parameters.not_after =
-        rcgen::date_time_ymd(expiry.year(), expiry.month() as u8, expiry.day() as u8);
-    let key = rcgen::KeyPair::generate()?;
-    let certificate = parameters.self_signed(&key)?;
-    kube.apply(&json!({
-        "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
-        "metadata": { "name": "lampyr-kourier-tls", "namespace": "kourier-system", "annotations": { "lampyr.dev/domain": domain } },
-        "data": { "tls.crt": STANDARD.encode(certificate.pem()), "tls.key": STANDARD.encode(key.serialize_pem()) }
-    }))
+
+    fn resolve(&mut self, timeout: Duration) -> Result<Option<Vec<SocketAddr>>> {
+        let sequence = if let Some(sequence) = self.pending {
+            sequence
+        } else {
+            self.next = self.next.wrapping_add(1);
+            let sequence = self.next;
+            match self.request.try_send(sequence) {
+                Ok(()) => self.pending = Some(sequence),
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("DNS resolver stopped")
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    anyhow::bail!("DNS resolver request state is inconsistent")
+                }
+            }
+            sequence
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .result
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok((received, result)) if received == sequence => {
+                    self.pending = None;
+                    return Ok(result.ok());
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    anyhow::bail!("DNS resolver stopped")
+                }
+            }
+        }
+    }
+}
+
+fn wait_dns(
+    kube: &Kube<'_>,
+    domain: &str,
+    expected: IpAddr,
+    port: u16,
+    timeout: Duration,
+) -> Result<()> {
+    let hostname = format!("lampyr-readiness.default.{domain}");
+    let mut resolver = AddressResolver::new(&hostname, port);
+    kube.wait(
+        &format!("DNS {hostname}:{port} resolving to {expected}"),
+        timeout,
+        || {
+            let addresses = match resolver.resolve(kube.timeout(Duration::from_secs(2))?)? {
+                Some(addresses) => addresses,
+                None => return Ok(None),
+            };
+            Ok(addresses
+                .iter()
+                .any(|address| address.ip() == expected)
+                .then_some(()))
+        },
+    )
+}
+
+fn ingress_metadata(ingress: &crate::platform_host::IngressSettings) -> Result<(String, Value)> {
+    use crate::platform_host::IngressTls;
+    Ok(match &ingress.tls {
+        IngressTls::SelfSigned => (
+            "selfSigned".into(),
+            Value::String(serde_json::to_string(&json!({
+                "name":SELF_SIGNED_ISSUER,"kind":"ClusterIssuer","group":"cert-manager.io"
+            }))?),
+        ),
+        IngressTls::Issuer { issuer_ref } => (
+            "issuer".into(),
+            Value::String(serde_json::to_string(issuer_ref)?),
+        ),
+        IngressTls::Acme { issuer, .. } => (
+            "acme".into(),
+            Value::String(serde_json::to_string(&json!({
+                "name":issuer,"kind":"ClusterIssuer","group":"cert-manager.io"
+            }))?),
+        ),
+    })
+}
+
+const SELF_SIGNED_ISSUER: &str = "lampyr-self-signed";
+
+fn self_signed_issuer_manifest(installation_id: &str) -> Value {
+    json!({
+        "apiVersion":"cert-manager.io/v1",
+        "kind":"ClusterIssuer",
+        "metadata":{
+            "name":SELF_SIGNED_ISSUER,
+            "annotations":{
+                "lampyr.dev/installation-id":installation_id,
+                "lampyr.dev/ingress-tls":"true"
+            }
+        },
+        "spec":{"selfSigned":{}}
+    })
+}
+
+fn remove_retired_acme_cluster_issuers(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    current: Option<&str>,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let certificates: Value = serde_json::from_str(&kube.capture(kube.command(None)?.args([
+        "get",
+        "certificates.cert-manager.io",
+        "--all-namespaces",
+        "--output",
+        "json",
+    ]))?)
+    .context("decode cert-manager Certificates")?;
+    let candidates: Vec<_> = inventory
+        .iter()
+        .filter(|item| {
+            item["apiVersion"] == "cert-manager.io/v1"
+                && item["kind"] == "ClusterIssuer"
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+                && item["metadata"]["name"].as_str() != current
+        })
+        .cloned()
+        .collect();
+    for candidate in candidates {
+        let name = candidate["metadata"]["name"]
+            .as_str()
+            .context("managed ClusterIssuer name is missing")?;
+        let Some(resource) = kube.optional("default", "clusterissuers.cert-manager.io", name)?
+        else {
+            inventory.retain(|item| !same_resource_identity(item, &candidate));
+            continue;
+        };
+        if resource["spec"]["acme"].is_null() {
+            continue;
+        }
+        let referenced = certificates["items"]
+            .as_array()
+            .context("cert-manager Certificate list has no items")?
+            .iter()
+            .any(|certificate| {
+                certificate["spec"]["issuerRef"]["name"] == name
+                    && certificate["spec"]["issuerRef"]["group"]
+                        .as_str()
+                        .unwrap_or("cert-manager.io")
+                        == "cert-manager.io"
+                    && certificate["spec"]["issuerRef"]["kind"]
+                        .as_str()
+                        .unwrap_or("Issuer")
+                        == "ClusterIssuer"
+            });
+        if referenced {
+            continue;
+        }
+        ensure!(
+            resource
+                .pointer("/metadata/annotations/lampyr.dev~1installation-id")
+                .and_then(Value::as_str)
+                == Some(installation_id),
+            "ClusterIssuer {name} is not owned by this Lampyr installation"
+        );
+        run(
+            kube,
+            None,
+            &[
+                "delete",
+                "clusterissuers.cert-manager.io",
+                name,
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=300s",
+            ],
+        )?;
+        inventory.retain(|item| !same_resource_identity(item, &candidate));
+    }
+    Ok(())
+}
+
+fn cert_manager_issuer_resource(
+    issuer_ref: &crate::platform_host::IssuerRef,
+) -> Option<(&'static str, &'static str)> {
+    if issuer_ref.group != "cert-manager.io" {
+        return None;
+    }
+    (issuer_ref.kind == "ClusterIssuer").then_some(("clusterissuers.cert-manager.io", "default"))
+}
+
+fn configure_ingress_tls(
+    kube: &Kube<'_>,
+    options: &Options<'_>,
+    inventory: &mut Vec<Value>,
+) -> Result<Value> {
+    use crate::platform_host::IngressTls;
+    let selected_cluster_issuer = match &options.ingress.tls {
+        IngressTls::SelfSigned => Some(SELF_SIGNED_ISSUER),
+        IngressTls::Acme { issuer, .. } => Some(issuer.as_str()),
+        IngressTls::Issuer { issuer_ref } => Some(issuer_ref.name.as_str()),
+    };
+    remove_retired_acme_cluster_issuers(
+        kube,
+        options.installation_id,
+        selected_cluster_issuer,
+        inventory,
+    )?;
+    match &options.ingress.tls {
+        IngressTls::SelfSigned => {
+            let issuer = self_signed_issuer_manifest(options.installation_id);
+            ensure_owned_tls_resource(
+                kube,
+                None,
+                "clusterissuers.cert-manager.io",
+                SELF_SIGNED_ISSUER,
+                options.installation_id,
+            )?;
+            apply_cert_manager_manifest(
+                kube,
+                options.installation_id,
+                "self-signed Issuer admission",
+                &issuer,
+                inventory,
+            )?;
+            wait_ready_resource(
+                kube,
+                "default",
+                "clusterissuers.cert-manager.io",
+                SELF_SIGNED_ISSUER,
+                "self-signed Issuer",
+                Duration::from_secs(300),
+            )?;
+            Ok(json!({
+                "name":SELF_SIGNED_ISSUER,
+                "kind":"ClusterIssuer",
+                "group":"cert-manager.io"
+            }))
+        }
+        IngressTls::Issuer { issuer_ref } => {
+            if let Some((resource, namespace)) = cert_manager_issuer_resource(issuer_ref) {
+                wait_ready_resource(
+                    kube,
+                    namespace,
+                    resource,
+                    &issuer_ref.name,
+                    "ingress certificate Issuer",
+                    Duration::from_secs(300),
+                )?;
+            }
+            Ok(serde_json::to_value(issuer_ref)?)
+        }
+        IngressTls::Acme {
+            email,
+            issuer,
+            solver,
+        } => {
+            ensure_owned_tls_resource(
+                kube,
+                None,
+                "clusterissuers.cert-manager.io",
+                issuer,
+                options.installation_id,
+            )?;
+            let issuer_manifest = json!({
+                "apiVersion":"cert-manager.io/v1", "kind":"ClusterIssuer",
+                "metadata":{"name":issuer,"annotations":{
+                    "lampyr.dev/installation-id":options.installation_id,
+                    "lampyr.dev/ingress-tls":"true"
+                }},
+                "spec":{"acme":{
+                    "email":email,
+                    "server":"https://acme-v02.api.letsencrypt.org/directory",
+                    "privateKeySecretRef":{"name":"lampyr-acme-account"},
+                    "solvers":[solver]
+                }}
+            });
+            apply_cert_manager_manifest(
+                kube,
+                options.installation_id,
+                "ACME Issuer admission",
+                &issuer_manifest,
+                inventory,
+            )?;
+            wait_ready_resource(
+                kube,
+                "default",
+                "clusterissuers.cert-manager.io",
+                issuer,
+                "ACME issuer",
+                Duration::from_secs(300),
+            )?;
+            Ok(json!({"name":issuer,"kind":"ClusterIssuer","group":"cert-manager.io"}))
+        }
+    }
+}
+
+fn apply_cert_manager_manifest(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    label: &str,
+    manifest: &Value,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let mut last_retryable = None;
+    let result = kube.wait(
+        label,
+        Duration::from_secs(120),
+        || match apply_recorded_manifest(kube, installation_id, manifest, inventory) {
+            Ok(()) => Ok(Some(())),
+            Err(error) if cert_manager_webhook_is_starting(&error) => {
+                last_retryable = Some(format!("{error:#}"));
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        },
+    );
+    match (result, last_retryable) {
+        (Err(error), Some(last)) => {
+            Err(error).context(format!("last retryable admission error: {last}"))
+        }
+        (result, _) => result,
+    }
+}
+
+fn ensure_owned_tls_resource(
+    kube: &Kube<'_>,
+    namespace: Option<&str>,
+    kind: &str,
+    name: &str,
+    installation_id: &str,
+) -> Result<()> {
+    if let Some(resource) = kube.optional(namespace.unwrap_or("default"), kind, name)? {
+        ensure!(
+            resource
+                .pointer("/metadata/annotations/lampyr.dev~1installation-id")
+                .and_then(Value::as_str)
+                == Some(installation_id),
+            "{kind}/{name} is not owned by this Lampyr installation"
+        );
+    }
+    Ok(())
+}
+
+fn wait_ready_resource(
+    kube: &Kube<'_>,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+    description: &str,
+    timeout: Duration,
+) -> Result<()> {
+    kube.wait(description, timeout, || {
+        let Some(resource) = kube.optional(namespace, kind, name)? else {
+            return Ok(None);
+        };
+        if resource["metadata"]["deletionTimestamp"].is_string() {
+            return Ok(None);
+        }
+        let generation = resource["metadata"]["generation"].as_i64();
+        let ready = resource["status"]["conditions"]
+            .as_array()
+            .is_some_and(|conditions| {
+                conditions.iter().any(|condition| {
+                    condition["type"] == "Ready"
+                        && condition["status"] == "True"
+                        && generation.is_none_or(|generation| {
+                            condition["observedGeneration"]
+                                .as_i64()
+                                .is_none_or(|observed| observed == generation)
+                        })
+                })
+            });
+        Ok(ready.then_some(()))
+    })
+}
+
+fn same_resource_identity(left: &Value, right: &Value) -> bool {
+    left["apiVersion"] == right["apiVersion"]
+        && left["kind"] == right["kind"]
+        && left["metadata"]["name"] == right["metadata"]["name"]
+        && left["metadata"]["namespace"] == right["metadata"]["namespace"]
+}
+
+fn knative_tls_secret_names(
+    certificates: &Value,
+    service: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    certificates["items"]
+        .as_array()
+        .context("cert-manager Certificate list has no items")?
+        .iter()
+        .filter(|certificate| {
+            certificate["metadata"]["ownerReferences"]
+                .as_array()
+                .is_some_and(|references| {
+                    references.iter().any(|reference| {
+                        reference["apiVersion"].as_str().is_some_and(|version| {
+                            version.starts_with("networking.internal.knative.dev/")
+                        }) && reference["kind"] == "Certificate"
+                    })
+                })
+                && service.is_none_or(|service| {
+                    certificate["metadata"]["namespace"] == "default"
+                        && certificate["metadata"]["labels"]["serving.knative.dev/route"] == service
+                })
+        })
+        .map(|certificate| {
+            Ok((
+                certificate["metadata"]["namespace"]
+                    .as_str()
+                    .context("cert-manager Certificate namespace is missing")?
+                    .to_owned(),
+                certificate["spec"]["secretName"]
+                    .as_str()
+                    .context("cert-manager Certificate Secret name is missing")?
+                    .to_owned(),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn service_tls_secrets(
+    kube: &Kube<'_>,
+    service: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    if kube
+        .optional("default", "crd", "certificates.cert-manager.io")?
+        .is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let certificates: Value = serde_json::from_str(&kube.capture(kube.command(None)?.args([
+        "get",
+        "certificates.cert-manager.io",
+        "--all-namespaces",
+        "--output",
+        "json",
+    ]))?)
+    .context("decode cert-manager Certificates")?;
+    knative_tls_secret_names(&certificates, service)
+}
+
+pub(crate) fn delete_tls_secrets(kube: &Kube<'_>, secrets: &[(String, String)]) -> Result<()> {
+    for (namespace, name) in secrets {
+        run(
+            kube,
+            Some(namespace),
+            &[
+                "delete",
+                "secret",
+                name,
+                "--ignore-not-found=true",
+                "--wait=true",
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_manifest(kube: &Kube<'_>, source: &str) -> Result<Vec<String>> {
@@ -1141,7 +1749,8 @@ fn delete_inventory(kube: &Kube<'_>, items: Vec<Value>) -> Result<Vec<String>> {
             remaining.push((item, is_custom));
         }
     }
-    for (pass, items) in deletion_passes(&remaining).into_iter().enumerate() {
+    let passes = deletion_passes(&remaining);
+    for (pass, items) in passes.into_iter().enumerate() {
         if items.is_empty() {
             continue;
         }
@@ -1189,7 +1798,7 @@ fn delete_inventory(kube: &Kube<'_>, items: Vec<Value>) -> Result<Vec<String>> {
 /// Orders inventory deletion. Admission policies go first, since
 /// fiberd-k8s-controller's refuses deleting the GrantPolicy named default.
 /// Custom objects go next, so their controllers can finalize them before the
-/// controllers, CRDs and namespaces go last.
+/// controllers, CRDs and namespaces.
 fn deletion_passes(remaining: &[(Value, bool)]) -> [Vec<&Value>; 3] {
     let mut passes: [Vec<&Value>; 3] = Default::default();
     for (item, custom) in remaining {
@@ -1210,6 +1819,14 @@ fn deletion_passes(remaining: &[(Value, bool)]) -> [Vec<&Value>; 3] {
 }
 
 pub fn health(kube: &Kube<'_>) -> Result<()> {
+    health_with_tls_timeout(kube, Duration::from_secs(10))
+}
+
+pub fn installation_health(kube: &Kube<'_>) -> Result<()> {
+    health_with_tls_timeout(kube, Duration::from_secs(600))
+}
+
+fn health_with_tls_timeout(kube: &Kube<'_>, tls_timeout: Duration) -> Result<()> {
     let installed = kube.installation()?;
     run(
         kube,
@@ -1248,6 +1865,45 @@ pub fn health(kube: &Kube<'_>) -> Result<()> {
             pod["metadata"]["name"]
         );
     }
+    {
+        let domain = installed.required("domain")?;
+        let tls_mode = installed.required("ingressTlsMode")?;
+        ensure!(
+            matches!(tls_mode, "selfSigned" | "acme" | "issuer"),
+            "installed ingress TLS mode is invalid"
+        );
+        let issuer_ref: crate::platform_host::IssuerRef =
+            serde_json::from_str(installed.required("ingressTlsIssuer")?)
+                .context("decode installed ingress issuer reference")?;
+        if let Some((resource, namespace)) = cert_manager_issuer_resource(&issuer_ref) {
+            wait_ready_resource(
+                kube,
+                namespace,
+                resource,
+                &issuer_ref.name,
+                "ingress certificate Issuer health",
+                Duration::from_secs(10),
+            )?;
+        }
+        let network: Value = kube.get("knative-serving", "configmap", "config-network")?;
+        ensure!(
+            network["data"]["external-domain-tls"] == "Enabled",
+            "Knative external-domain TLS is not enabled"
+        );
+        wait_external_service_tls(kube, &issuer_ref, tls_timeout)?;
+        if let Some(address) = installed.data.get("ingressDnsAddress") {
+            let address: IpAddr = address
+                .parse()
+                .context("invalid installed ingress DNS address")?;
+            let https_port = installed
+                .required("httpsPort")?
+                .parse::<u16>()
+                .context("invalid installed HTTPS port")?;
+            let expected = address.to_string();
+            wait_ingress_address(kube, Some(&expected), Duration::from_secs(10))?;
+            wait_dns(kube, domain, address, https_port, Duration::from_secs(10))?;
+        }
+    }
 
     if installed
         .data
@@ -1257,6 +1913,74 @@ pub fn health(kube: &Kube<'_>) -> Result<()> {
         crate::eventing::health(kube)?;
     }
     Ok(())
+}
+
+fn external_services_have_tls(
+    services: &[Value],
+    certificates: &[Value],
+    issuer_ref: &crate::platform_host::IssuerRef,
+) -> bool {
+    services.iter().all(|service| {
+        if service["metadata"]["labels"]["networking.knative.dev/visibility"] == "cluster-local" {
+            return true;
+        }
+        let Some(url) = service["status"]["url"].as_str() else {
+            return false;
+        };
+        let Ok(url) = url::Url::parse(url) else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if url.scheme() != "https"
+            || !service["status"]["conditions"]
+                .as_array()
+                .is_some_and(|conditions| {
+                    conditions.iter().any(|condition| {
+                        condition["type"] == "Ready" && condition["status"] == "True"
+                    })
+                })
+        {
+            return false;
+        }
+        certificates.iter().any(|certificate| {
+            certificate["spec"]["dnsNames"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|name| name == host))
+                && certificate["spec"]["issuerRef"]["name"] == issuer_ref.name
+                && certificate["spec"]["issuerRef"]["kind"]
+                    .as_str()
+                    .unwrap_or("Issuer")
+                    == issuer_ref.kind
+                && certificate["spec"]["issuerRef"]["group"]
+                    .as_str()
+                    .unwrap_or("cert-manager.io")
+                    == issuer_ref.group
+                && certificate["status"]["conditions"]
+                    .as_array()
+                    .is_some_and(|conditions| {
+                        conditions.iter().any(|condition| {
+                            condition["type"] == "Ready"
+                                && condition["status"] == "True"
+                                && condition["observedGeneration"]
+                                    == certificate["metadata"]["generation"]
+                        })
+                    })
+        })
+    })
+}
+
+fn wait_external_service_tls(
+    kube: &Kube<'_>,
+    issuer_ref: &crate::platform_host::IssuerRef,
+    timeout: Duration,
+) -> Result<()> {
+    kube.wait("external Service TLS", timeout, || {
+        let services: Vec<Value> = kube.list("default", "services.serving.knative.dev", "")?;
+        let certificates: Vec<Value> = kube.list("default", "certificates.cert-manager.io", "")?;
+        Ok(external_services_have_tls(&services, &certificates, issuer_ref).then_some(()))
+    })
 }
 
 fn kvm_capacity(kube: &Kube<'_>, timeout: Duration) -> Result<()> {
@@ -1367,6 +2091,7 @@ pub(crate) fn uninstall_retaining_identity(
     {
         crate::eventing::uninstall(kube, root)?;
     }
+    let tls_secrets = service_tls_secrets(kube, None)?;
     for resource in SERVING_RESOURCES_FOR_CLEANUP {
         if kube.optional("default", "crd", resource)?.is_some() {
             run(
@@ -1384,6 +2109,7 @@ pub(crate) fn uninstall_retaining_identity(
             )?;
         }
     }
+    delete_tls_secrets(kube, &tls_secrets)?;
     if kube
         .optional("default", "crd", "capacitygrants.fiberd.io")?
         .is_some()
@@ -1732,6 +2458,158 @@ metadata: {name: lampyr-grant-homes, namespace: default}
     }
 
     #[test]
+    fn knative_external_tls_uses_only_an_issuer_reference() {
+        let issuer = self_signed_issuer_manifest("installation");
+        assert_eq!(issuer["spec"], json!({"selfSigned":{}}));
+        assert_eq!(issuer["kind"], "ClusterIssuer");
+        assert!(issuer["metadata"].get("namespace").is_none());
+        let settings = crate::platform_host::IngressSettings::default();
+        let (mode, issuer_ref) = ingress_metadata(&settings).unwrap();
+        assert_eq!(mode, "selfSigned");
+        assert_eq!(
+            serde_json::from_str::<Value>(issuer_ref.as_str().unwrap()).unwrap(),
+            json!({
+                "name":SELF_SIGNED_ISSUER,
+                "kind":"ClusterIssuer",
+                "group":"cert-manager.io"
+            })
+        );
+    }
+
+    #[test]
+    fn service_tls_secret_cleanup_selects_only_knative_owned_routes() {
+        let certificate = |name: &str, route: &str, secret: &str, owned: bool| {
+            json!({
+                "metadata":{
+                    "name":name,
+                    "namespace":"default",
+                    "labels":{"serving.knative.dev/route":route},
+                    "ownerReferences":if owned {
+                        json!([{
+                            "apiVersion":"networking.internal.knative.dev/v1alpha1",
+                            "kind":"Certificate",
+                            "name":name
+                        }])
+                    } else {
+                        json!([])
+                    }
+                },
+                "spec":{
+                    "dnsNames":[format!("{route}.default.example.com")],
+                    "secretName":secret
+                }
+            })
+        };
+        let certificates = json!({"items":[
+            certificate("one", "app", "app-tls", true),
+            certificate("two", "other", "other-tls", true),
+            certificate("three", "app", "foreign-tls", false)
+        ]});
+        assert_eq!(
+            knative_tls_secret_names(&certificates, Some("app")).unwrap(),
+            vec![("default".into(), "app-tls".into())]
+        );
+        assert_eq!(
+            knative_tls_secret_names(&certificates, None).unwrap(),
+            vec![
+                ("default".into(), "app-tls".into()),
+                ("default".into(), "other-tls".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn external_service_tls_matches_the_selected_issuer_and_generation() {
+        let services = vec![json!({
+            "metadata":{"name":"app","namespace":"default"},
+            "status":{
+                "url":"https://api.customer.example",
+                "conditions":[{"type":"Ready","status":"True"}]
+            }
+        })];
+        let certificate = |issuer: &str, observed: i64| {
+            json!({
+                "metadata":{"generation":2},
+                "spec":{
+                    "dnsNames":["api.customer.example"],
+                    "issuerRef":{
+                        "name":issuer,
+                        "kind":"ClusterIssuer",
+                        "group":"cert-manager.io"
+                    }
+                },
+                "status":{"conditions":[{
+                    "type":"Ready","status":"True","observedGeneration":observed
+                }]}
+            })
+        };
+        let issuer_ref = crate::platform_host::IssuerRef {
+            name: "selected".into(),
+            kind: "ClusterIssuer".into(),
+            group: "cert-manager.io".into(),
+        };
+        assert!(external_services_have_tls(
+            &services,
+            &[certificate("selected", 2)],
+            &issuer_ref
+        ));
+        assert!(!external_services_have_tls(
+            &services,
+            &[certificate("previous", 2)],
+            &issuer_ref
+        ));
+        assert!(!external_services_have_tls(
+            &services,
+            &[certificate("selected", 1)],
+            &issuer_ref
+        ));
+    }
+
+    #[test]
+    fn core_ingress_lifecycle_has_no_provider_specific_credential_fields() {
+        let bootstrap = include_str!("bootstrap.rs");
+        let platform_host = include_str!("platform_host.rs");
+        for provider_field in [
+            concat!("azure", "DNS"),
+            concat!("azure", ".workload.identity"),
+            concat!("azure", "-pip-name"),
+            concat!("azure", "-load-balancer-resource-group"),
+        ] {
+            assert!(!bootstrap.contains(provider_field), "{provider_field}");
+        }
+        for provider_field in [
+            concat!("azure", "DNS"),
+            concat!("azure", "-pip-name"),
+            concat!("azure", "-load-balancer-resource-group"),
+        ] {
+            assert!(!platform_host.contains(provider_field), "{provider_field}");
+        }
+    }
+
+    #[test]
+    fn ingress_waits_honor_cancellation_before_network_work() {
+        let cancellation = crate::runtime::Cancellation::default();
+        cancellation.cancel();
+        let host = crate::host::Host {
+            verbose: false,
+            cancellation,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let kube = Kube::new(directory.path(), Some("test"), &host).unwrap();
+        let error = wait_dns(
+            &kube,
+            "invalid.example",
+            "203.0.113.10".parse().unwrap(),
+            8443,
+            Duration::from_secs(10),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(error.contains(":8443"), "{error}");
+    }
+
+    #[test]
     fn device_capacity_accepts_canonical_kubernetes_quantities() {
         for value in ["2000", "2k", "1Ki", "1e3"] {
             assert!(super::positive_quantity(value).unwrap(), "{value}");
@@ -1789,7 +2667,7 @@ metadata:
     }
 
     #[test]
-    fn admission_policies_are_deleted_before_the_objects_they_guard() {
+    fn admission_policies_are_deleted_before_custom_objects() {
         let item = |kind: &str| json!({ "kind": kind, "metadata": { "name": "default" } });
         let remaining = vec![
             (item("Deployment"), false),
