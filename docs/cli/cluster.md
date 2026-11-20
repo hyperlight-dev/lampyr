@@ -142,6 +142,12 @@ fiberdImage: ghcr.io/hyperlight-dev/lampyr/fiberd:preview@sha256:FIBERD_DIGEST
 routerImage: ghcr.io/hyperlight-dev/lampyr/fiber-router:preview@sha256:ROUTER_DIGEST
 nodeSetupImage: ghcr.io/hyperlight-dev/lampyr/azure-node-setup:preview@sha256:NODE_SETUP_DIGEST
 domain: services.example.com
+ingress:
+  azureDnsZoneResourceId: /subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/customer-dns/providers/Microsoft.Network/dnszones/example.com
+  tls:
+    mode: acme
+    email: platform@example.com
+    issuer: letsencrypt-prod
 eventGridControllerImage: ghcr.io/hyperlight-dev/lampyr/eventgrid-controller:preview@sha256:CONTROLLER_DIGEST
 eventGridAdapterImage: ghcr.io/hyperlight-dev/lampyr/eventgrid-adapter:preview@sha256:ADAPTER_DIGEST
 eventSources:
@@ -163,11 +169,22 @@ The Azure guest signs in using its dedicated per-installation cache. Host
 `az login` and host Azure environment credentials are not reused. The current
 `authenticationMode` values are `browser` (the default) and `deviceCode` for
 remote or headless environments where the browser cannot reach the callback.
-The current
-non-AAD AKS configuration returns embedded client-certificate credentials,
-which `ly` validates and merges directly into the standard kubeconfig. On
-Unix hosts, Lampyr protects both the installation directory and its Azure CLI
-cache with owner-only (`0700`) permissions before every use.
+AKS uses managed Microsoft Entra ID while retaining local admin credentials.
+Lampyr requests an admin kubeconfig with embedded client-certificate
+credentials, validates it, and merges it into the standard kubeconfig. On Unix
+hosts, Lampyr protects both the installation directory and its Azure CLI cache
+with owner-only (`0700`) permissions before every use.
+
+Azure ingress uses a self-signed issuer unless `ingress.tls.mode` is `acme` or
+`issuer`. ACME requires a user-owned public Azure DNS zone. Lampyr
+uses HTTP-01 through Kourier, so cert-manager receives no Azure DNS
+credentials. `issuer` accepts an `issuerRef` for an existing cert-manager
+`ClusterIssuer`. Add `azureDnsZoneResourceId` when Lampyr should also manage
+the stable public IP and wildcard records. Knative creates one exact-host
+cert-manager `Certificate` and Secret for each Service. The wildcard DNS
+records route Service names; certificates do not contain wildcard names.
+Namespaced `Issuer` resources are not supported by this Knative certificate
+controller.
 
 ## fiberd-k8s-controller
 
