@@ -1200,6 +1200,30 @@ func TestGrantMemoryCeilingFollowsFiberLimit(t *testing.T) {
 	}
 }
 
+func TestGrantReservesTheMeasuredEphemeralStorage(t *testing.T) {
+	revision := &servingv1.Revision{ObjectMeta: metav1.ObjectMeta{Name: "demo-00001", Namespace: "default", UID: "revision-uid"}}
+	// The reservation is a flat, snapshot-dominated size — it does not grow
+	// with the Fiber limit, because per-Fiber on-disk cost is negligible.
+	for _, fibers := range []int64{3, 100, 1000, 100000} {
+		spec := testSpec(t)
+		spec.maxFibers = fibers
+		grant, err := desiredCapacityGrant(revision, spec, testHome())
+		if err != nil {
+			t.Fatal(err)
+		}
+		containers, _, _ := unstructured.NestedSlice(grant.Object, "spec", "podTemplate", "spec", "containers")
+		limits := containers[0].(map[string]any)["resources"].(map[string]any)["limits"].(map[string]any)
+		if want := strconv.FormatInt(homeEphemeralStorage, 10); limits["ephemeral-storage"] != want {
+			t.Errorf("fibers %d: ephemeral-storage = %v, want %s", fibers, limits["ephemeral-storage"], want)
+		}
+	}
+	// It is well under the fixed 10 GiB it replaced, so more homes pack onto
+	// a node (lampyr#50).
+	if homeEphemeralStorage >= int64(10)<<30 {
+		t.Errorf("ephemeral-storage %d did not drop below the old 10 GiB", homeEphemeralStorage)
+	}
+}
+
 func TestValidateRevisionRefusesNamesTheControllerCannotServe(t *testing.T) {
 	concurrency := int64(1)
 	revision := &servingv1.Revision{
