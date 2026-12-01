@@ -81,7 +81,7 @@ func localPersesDashboard(jaegerURL string) (string, error) {
 	dashboard.Spec.Panels = panels
 	dashboard.Spec.Layouts = layouts
 	dashboard.Spec.Links = []persesDashboardLink{{
-		Name: "Explore traces in Jaeger", URL: jaegerURL + "/search?service=lampyr-local", TargetBlank: true,
+		Name: "Explore traces in Jaeger", URL: jaegerURL + "/search?service=lampyr-local&lookback=1h", TargetBlank: true,
 	}}
 	data, err := json.Marshal(dashboard)
 	if err != nil {

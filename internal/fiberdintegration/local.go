@@ -764,7 +764,7 @@ var localIndexTemplate = template.Must(template.New("services").Parse(`<!doctype
 <ul><li><a href="{{.Perses}}/projects/lampyr/dashboards/lampyr-local">Perses — dashboard</a>.</li>
 <li><a href="{{.Prometheus}}/query">Prometheus — metrics</a>
 (try <code>lampyr_router_request_duration_seconds_count</code>).</li>
-<li><a href="{{.Jaeger}}/search?service=lampyr-local">Jaeger — traces</a>
+<li><a href="{{.Jaeger}}/search?service=lampyr-local&amp;lookback=1h">Jaeger — traces</a>
 (send a request, then select Find Traces).</li></ul>
 <p>Session data is removed when <code>ly dev</code> exits.</p>{{end}}
 </body></html>
