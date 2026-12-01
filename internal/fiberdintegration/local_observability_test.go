@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -85,7 +86,7 @@ func TestLocalDashboardSharesRemoteRouterPanelsAndLayout(t *testing.T) {
 		local.Spec.Duration != remote.Spec.Duration || local.Spec.RefreshInterval != remote.Spec.RefreshInterval {
 		t.Fatal("unexpected dashboard identity or time settings")
 	}
-	if len(local.Spec.Links) != 1 || local.Spec.Links[0].URL != "http://127.0.0.1:19000/search?service=lampyr-local" {
+	if len(local.Spec.Links) != 1 || local.Spec.Links[0].URL != "http://127.0.0.1:19000/search?service=lampyr-local&lookback=1h" {
 		t.Fatalf("wrong session trace link: %v", local.Spec.Links)
 	}
 }
@@ -327,10 +328,10 @@ func TestLocalObservabilityLinksStayInServiceIndex(t *testing.T) {
 			}
 			for _, link := range []string{
 				"http://127.0.0.1:19090/query",
-				"http://127.0.0.1:16686/search?service=lampyr-local",
+				"http://127.0.0.1:16686/search?service=lampyr-local&lookback=1h",
 				"http://127.0.0.1:18080/projects/lampyr/dashboards/lampyr-local",
 			} {
-				if strings.Contains(body, link) != enabled {
+				if strings.Contains(html.UnescapeString(body), link) != enabled {
 					t.Fatalf("enabled=%v, unexpected observability link %s: %s", enabled, link, body)
 				}
 			}
