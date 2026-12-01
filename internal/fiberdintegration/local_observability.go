@@ -180,12 +180,11 @@ scrape_configs:
 
 func (session *localObservability) container(ctx context.Context, kind, image, config string, ports []string, command ...string) (map[string]string, error) {
 	if session.network == "" {
-		name := "lampyr-dev-" + strings.ToLower(rand.Text())
+		session.network = "lampyr-dev-" + strings.ToLower(rand.Text())
 		if _, err := session.docker(ctx, "network", "create",
-			"--label", "lampyr.dev/local-observability=true", name); err != nil {
+			"--label", "lampyr.dev/local-observability=true", session.network); err != nil {
 			return nil, err
 		}
-		session.network = name
 	}
 	name := "lampyr-dev-" + kind + "-" + strings.ToLower(rand.Text())
 	session.containers = append(session.containers, name)

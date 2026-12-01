@@ -321,26 +321,26 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 								scrapeAddress = net.JoinHostPort("127.0.0.1", port)
 							}
 						}
-						if strings.Contains(name, "-perses-") {
-							provisioningChecked = true
-							files, err := filepath.Glob(filepath.Join(parent, "observability-*", "provisioning", "*.json"))
-							if err != nil || len(files) != 3 {
-								t.Fatalf("missing Perses provisioning: %v %v", files, err)
+					}
+					if strings.Contains(name, "-perses-") {
+						provisioningChecked = true
+						files, err := filepath.Glob(filepath.Join(parent, "observability-*", "provisioning", "*.json"))
+						if err != nil || len(files) != 3 {
+							t.Fatalf("missing Perses provisioning: %v %v", files, err)
+						}
+						for _, file := range files {
+							content, err := os.ReadFile(file)
+							if err != nil || !json.Valid(content) {
+								t.Fatalf("invalid provisioning %s: %v", file, err)
 							}
-							for _, file := range files {
-								content, err := os.ReadFile(file)
-								if err != nil || !json.Valid(content) {
-									t.Fatalf("invalid provisioning %s: %v", file, err)
-								}
-								if strings.HasSuffix(file, "3-dashboard.json") &&
-									(!strings.Contains(string(content), ready.URL+"/search?service=lampyr-local") ||
-										strings.Contains(string(content), "JAEGER_URL")) {
-									t.Fatalf("dashboard does not link to this session's Jaeger: %s", content)
-								}
-								if strings.HasSuffix(file, "2-prometheus.json") &&
-									!strings.Contains(string(content), "http://prometheus:9090") {
-									t.Fatalf("datasource cannot reach the session's Prometheus: %s", content)
-								}
+							if strings.HasSuffix(file, "3-dashboard.json") &&
+								(!strings.Contains(string(content), ready.URL+"/search?service=lampyr-local") ||
+									strings.Contains(string(content), "JAEGER_URL")) {
+								t.Fatalf("dashboard does not link to this session's Jaeger: %s", content)
+							}
+							if strings.HasSuffix(file, "2-prometheus.json") &&
+								!strings.Contains(string(content), "http://prometheus:9090") {
+								t.Fatalf("datasource cannot reach the session's Prometheus: %s", content)
 							}
 						}
 					}
