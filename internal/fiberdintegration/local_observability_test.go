@@ -271,6 +271,7 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 			parent := t.TempDir()
 			var created, removed []string
 			var network, removedNetwork string
+			provisioningChecked := false
 			var scrapeAddress string
 			previous := otel.GetTracerProvider()
 			docker := func(_ context.Context, args ...string) (string, error) {
@@ -321,6 +322,7 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 							}
 						}
 						if strings.Contains(name, "-perses-") {
+							provisioningChecked = true
 							files, err := filepath.Glob(filepath.Join(parent, "observability-*", "provisioning", "*.json"))
 							if err != nil || len(files) != 3 {
 								t.Fatalf("missing Perses provisioning: %v %v", files, err)
@@ -378,6 +380,9 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 			if network == "" || removedNetwork != network {
 				t.Fatalf("session network leaked or wrong network removed: created=%s removed=%s", network, removedNetwork)
 			}
+			if fail == "" && !provisioningChecked {
+				t.Fatal("Perses provisioning assertions never executed")
+			}
 			files, err := os.ReadDir(parent)
 			if err != nil || len(files) != 0 {
 				t.Fatalf("startup left configuration behind: %v %v", files, err)
@@ -402,7 +407,7 @@ func TestLocalObservabilityPersesFailureCleansAllSessionResources(t *testing.T) 
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer unready.Close()
-	for _, fail := range []string{"network", "create", "start", "port", "readiness"} {
+	for _, fail := range []string{"network-before", "network-after", "create", "start", "port", "readiness"} {
 		t.Run(fail, func(t *testing.T) {
 			parent := t.TempDir()
 			var created, removed []string
@@ -410,12 +415,15 @@ func TestLocalObservabilityPersesFailureCleansAllSessionResources(t *testing.T) 
 			docker := func(_ context.Context, args ...string) (string, error) {
 				if args[0] == "network" {
 					if args[1] == "create" {
-						if fail == "network" {
+						network = args[len(args)-1]
+						if strings.HasPrefix(fail, "network-") {
 							return "", errors.New("injected network failure")
 						}
-						network = args[len(args)-1]
 					} else {
 						removedNetwork = args[2]
+						if fail == "network-before" {
+							return "", errors.New("No such network: " + args[2])
+						}
 					}
 				}
 				if args[0] == "create" {
