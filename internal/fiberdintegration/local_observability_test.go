@@ -90,6 +90,59 @@ func TestLocalDashboardSharesRemoteRouterPanelsAndLayout(t *testing.T) {
 	}
 }
 
+func TestRouterImageBuildIncludesSharedDashboard(t *testing.T) {
+	root := filepath.Join("..", "..")
+	dockerfile, err := os.ReadFile(filepath.Join(root, "activator", "Dockerfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := t.TempDir()
+	for _, line := range strings.Split(string(dockerfile), "\n") {
+		if strings.HasPrefix(line, "RUN ") && strings.Contains(line, "go build") {
+			break
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "COPY" {
+			continue
+		}
+		if len(fields) < 3 || strings.HasPrefix(fields[1], "--") || !strings.HasSuffix(fields[len(fields)-1], "/") {
+			t.Fatalf("unsupported source-build COPY instruction: %s", line)
+		}
+		destination := filepath.Join(build, fields[len(fields)-1])
+		for _, source := range fields[1 : len(fields)-1] {
+			path := filepath.Join(root, source)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.IsDir() {
+				if err := os.CopyFS(destination, os.DirFS(path)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(destination, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(destination, filepath.Base(source)), data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "build", "-mod=readonly", "-o", filepath.Join(build, "fiber-router"), "./cmd/fiber-router")
+	command.Dir = build
+	command.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("router image source build: %v\n%s", err, output)
+	}
+}
+
 func TestLocalObservabilityPreservesIncomingTraceAcrossBinding(t *testing.T) {
 	previous, propagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	spans := tracetest.NewSpanRecorder()
