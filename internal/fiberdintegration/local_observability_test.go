@@ -4,6 +4,7 @@
 package fiberdintegration
 
 import (
+	"bytes"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -23,12 +24,71 @@ import (
 	"time"
 
 	"github.com/hyperlight-dev/lampyr/internal/project"
+	"github.com/hyperlight-dev/lampyr/k8s"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
+
+func TestLocalDashboardSharesRemoteRouterPanelsAndLayout(t *testing.T) {
+	var remote, local persesDashboard
+	if err := json.Unmarshal([]byte(k8s.ObservabilityDashboard), &remote); err != nil {
+		t.Fatal(err)
+	}
+	data, err := localPersesDashboard("http://127.0.0.1:19000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(data), &local); err != nil {
+		t.Fatal(err)
+	}
+	assertSameJSON := func(want, got json.RawMessage) {
+		t.Helper()
+		var left, right bytes.Buffer
+		if err := json.Compact(&left, want); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Compact(&right, got); err != nil {
+			t.Fatal(err)
+		}
+		if left.String() != right.String() {
+			t.Fatalf("local dashboard drifted from shared source:\nwant %s\ngot %s", want, got)
+		}
+	}
+	if len(local.Spec.Layouts) != 1 || len(remote.Spec.Layouts) != 2 {
+		t.Fatalf("expected shared Router group plus remote Kubernetes group")
+	}
+	assertSameJSON(remote.Spec.Layouts[0], local.Spec.Layouts[0])
+	if len(local.Spec.Variables) != len(remote.Spec.Variables) {
+		t.Fatal("local dashboard lost shared filters")
+	}
+	for index, variable := range remote.Spec.Variables {
+		assertSameJSON(variable, local.Spec.Variables[index])
+	}
+	for key, panel := range remote.Spec.Panels {
+		clusterOnly := bytes.Contains(panel, []byte("kube_")) || bytes.Contains(panel, []byte("container_"))
+		localPanel, exists := local.Spec.Panels[key]
+		if clusterOnly {
+			if exists {
+				t.Fatalf("Kubernetes-only panel %s included locally", key)
+			}
+			continue
+		}
+		if !exists {
+			t.Fatalf("shared router panel %s omitted locally", key)
+		}
+		assertSameJSON(panel, localPanel)
+	}
+	if local.Metadata.Name != "lampyr-local" || local.Metadata.Project != remote.Metadata.Project ||
+		local.Spec.Duration != remote.Spec.Duration || local.Spec.RefreshInterval != remote.Spec.RefreshInterval {
+		t.Fatal("unexpected dashboard identity or time settings")
+	}
+	if len(local.Spec.Links) != 1 || local.Spec.Links[0].URL != "http://127.0.0.1:19000/search?service=lampyr-local" {
+		t.Fatalf("wrong session trace link: %v", local.Spec.Links)
+	}
+}
 
 func TestLocalObservabilityPreservesIncomingTraceAcrossBinding(t *testing.T) {
 	previous, propagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()

@@ -60,6 +60,8 @@ Open `http://localhost:8080/`. The service index includes an **Observability**
 section with links to Perses, Prometheus, and Jaeger. Send requests to an exposed
 service, then open the Perses dashboard for request rates, latency, and Fiber
 activity by service. In Prometheus, query `lampyr_router_request_duration_seconds_count`.
+The dashboard shares the cluster dashboard's router panels, filters, and layout.
+Kubernetes-only panels are not shown locally.
 In Jaeger, select `lampyr-local`, then **Find Traces**. Telemetry includes
 internal services reached through bindings. The router preserves incoming trace
 IDs. Applications must propagate trace context, such as the `traceparent` header,

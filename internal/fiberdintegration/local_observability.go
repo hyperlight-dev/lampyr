@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	_ "embed"
 	"errors"
 	"fmt"
 	"net"
@@ -32,9 +31,6 @@ import (
 const localPrometheusImage = "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 const localJaegerImage = "jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e"
 const localPersesImage = "persesdev/perses:v0.55.1@sha256:292605f009770f07aa17217e70f877fabbc74858d0af9054d395064e1c411c06"
-
-//go:embed local_dashboard.json
-var localDashboard string
 
 type localObservability struct {
 	Prometheus string
@@ -120,6 +116,10 @@ scrape_configs:
 		return nil, err
 	}
 	session.Prometheus = "http://" + prometheus["9090"]
+	dashboard, err := localPersesDashboard(session.Jaeger)
+	if err != nil {
+		return nil, err
+	}
 	provisioning := filepath.Join(session.directory, "provisioning")
 	if err := os.Mkdir(provisioning, 0o755); err != nil {
 		return nil, err
@@ -137,7 +137,7 @@ scrape_configs:
     "proxy": {"kind": "HTTPProxy", "spec": {"url": "http://prometheus:9090"}}
   }}}
 }`,
-		"provisioning/3-dashboard.json": strings.ReplaceAll(localDashboard, "JAEGER_URL", session.Jaeger),
+		"provisioning/3-dashboard.json": dashboard,
 	} {
 		path := filepath.Join(session.directory, name)
 		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
