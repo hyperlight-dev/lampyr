@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net"
@@ -30,11 +31,17 @@ import (
 
 const localPrometheusImage = "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06"
 const localJaegerImage = "jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e"
+const localPersesImage = "persesdev/perses:v0.55.1@sha256:292605f009770f07aa17217e70f877fabbc74858d0af9054d395064e1c411c06"
+
+//go:embed local_dashboard.json
+var localDashboard string
 
 type localObservability struct {
 	Prometheus string
 	Jaeger     string
+	Perses     string
 	directory  string
+	network    string
 	containers []string
 	docker     func(context.Context, ...string) (string, error)
 	metrics    *http.Server
@@ -113,7 +120,44 @@ scrape_configs:
 		return nil, err
 	}
 	session.Prometheus = "http://" + prometheus["9090"]
-	for _, endpoint := range []string{"http://" + jaeger["13133"] + "/status", session.Prometheus + "/-/ready"} {
+	provisioning := filepath.Join(session.directory, "provisioning")
+	if err := os.Mkdir(provisioning, 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(provisioning, 0o755); err != nil {
+		return nil, err
+	}
+	for name, contents := range map[string]string{
+		"perses.yaml":                 localPersesConfig,
+		"provisioning/1-project.json": `{"kind":"Project","metadata":{"name":"lampyr"},"spec":{"display":{"name":"Lampyr"}}}`,
+		"provisioning/2-prometheus.json": `{
+  "kind": "Datasource",
+  "metadata": {"name": "prometheus", "project": "lampyr"},
+  "spec": {"default": true, "plugin": {"kind": "PrometheusDatasource", "spec": {
+    "proxy": {"kind": "HTTPProxy", "spec": {"url": "http://prometheus:9090"}}
+  }}}
+}`,
+		"provisioning/3-dashboard.json": strings.ReplaceAll(localDashboard, "JAEGER_URL", session.Jaeger),
+	} {
+		path := filepath.Join(session.directory, name)
+		if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(path, 0o644); err != nil {
+			return nil, err
+		}
+	}
+	perses, err := session.container(ctx, "perses", localPersesImage, "perses.yaml",
+		[]string{"8080"}, "--config=/etc/lampyr/config")
+	if err != nil {
+		return nil, err
+	}
+	session.Perses = "http://" + perses["8080"]
+	for _, endpoint := range []string{
+		"http://" + jaeger["13133"] + "/status",
+		session.Prometheus + "/-/ready",
+		session.Perses + "/api/v1/projects/lampyr/dashboards/lampyr-local",
+	} {
 		if err := localWaitHTTP(ctx, endpoint); err != nil {
 			return nil, err
 		}
@@ -135,12 +179,25 @@ scrape_configs:
 }
 
 func (session *localObservability) container(ctx context.Context, kind, image, config string, ports []string, command ...string) (map[string]string, error) {
+	if session.network == "" {
+		name := "lampyr-dev-" + strings.ToLower(rand.Text())
+		if _, err := session.docker(ctx, "network", "create",
+			"--label", "lampyr.dev/local-observability=true", name); err != nil {
+			return nil, err
+		}
+		session.network = name
+	}
 	name := "lampyr-dev-" + kind + "-" + strings.ToLower(rand.Text())
 	session.containers = append(session.containers, name)
+	user := "10001:10001"
+	if kind == "perses" {
+		user = "65532:65532"
+	}
 	args := []string{"create", "--name", name, "--pull=missing",
 		"--label", "lampyr.dev/local-observability=true",
+		"--network", session.network, "--network-alias", kind,
 		"--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-		"--user=10001:10001", "--memory=512m", "--pids-limit=128",
+		"--user=" + user, "--memory=512m", "--pids-limit=128",
 		"--log-driver=json-file", "--log-opt=max-size=1m", "--log-opt=max-file=1",
 		"--mount", `type=bind,"source=` + strings.ReplaceAll(filepath.Join(session.directory, config), `"`, `""`) + `",target=/etc/lampyr/config,readonly`}
 	for _, port := range ports {
@@ -151,6 +208,12 @@ func (session *localObservability) container(ctx context.Context, kind, image, c
 			args = append(args, "--add-host=host.docker.internal:host-gateway")
 		}
 		args = append(args, "--tmpfs=/prometheus:rw,noexec,nosuid,size=128m,uid=10001,gid=10001")
+	}
+	if kind == "perses" {
+		args = append(args,
+			"--tmpfs=/perses:rw,noexec,nosuid,size=64m,uid=65532,gid=65532",
+			"--mount", "type=volume,target=/etc/perses/plugins",
+			"--mount", `type=bind,"source=`+strings.ReplaceAll(filepath.Join(session.directory, "provisioning"), `"`, `""`)+`",target=/etc/lampyr/provisioning,readonly`)
 	}
 	args = append(args, image)
 	args = append(args, command...)
@@ -233,14 +296,46 @@ func (session *localObservability) Close() error {
 	}
 	for index := len(session.containers) - 1; index >= 0; index-- {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, err := session.docker(ctx, "rm", "--force", session.containers[index])
+		_, err := session.docker(ctx, "rm", "--force", "--volumes", session.containers[index])
 		cancel()
 		if err != nil && !strings.Contains(err.Error(), "No such container") {
 			result = errors.Join(result, err)
 		}
 	}
+	if session.network != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := session.docker(ctx, "network", "rm", session.network)
+		cancel()
+		if err != nil && !strings.Contains(err.Error(), "No such network") {
+			result = errors.Join(result, err)
+		}
+	}
 	return errors.Join(result, os.RemoveAll(session.directory))
 }
+
+const localPersesConfig = `security:
+  readonly: true
+database:
+  file:
+    folder: /perses
+    extension: json
+    case_sensitive: false
+provisioning:
+  folders:
+    - /etc/lampyr/provisioning
+  interval: 5s
+  enable_watch: true
+frontend:
+  important_dashboards:
+    - title: Lampyr
+      dashboards:
+        - project: lampyr
+          dashboard: lampyr-local
+datasource:
+  proxy:
+    allowed_hosts:
+      - prometheus
+`
 
 const localJaegerConfig = `extensions:
   healthcheckv2:

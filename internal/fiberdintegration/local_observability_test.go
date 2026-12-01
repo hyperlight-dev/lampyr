@@ -6,6 +6,7 @@ package fiberdintegration
 import (
 	"context"
 	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -121,7 +122,7 @@ func TestLocalObservabilityMountSourceUsesDockerCSV(t *testing.T) {
 }
 
 func TestLocalObservabilityRotationDoesNotInheritDaemonDriver(t *testing.T) {
-	for _, kind := range []string{"jaeger", "prometheus"} {
+	for _, kind := range []string{"jaeger", "prometheus", "perses"} {
 		t.Run(kind, func(t *testing.T) {
 			session := &localObservability{
 				directory: "/workspace",
@@ -189,7 +190,11 @@ func TestLocalObservabilityLinksStayInServiceIndex(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		var telemetry *localObservability
 		if enabled {
-			telemetry = &localObservability{Prometheus: "http://127.0.0.1:19090", Jaeger: "http://127.0.0.1:16686"}
+			telemetry = &localObservability{
+				Prometheus: "http://127.0.0.1:19090",
+				Jaeger:     "http://127.0.0.1:16686",
+				Perses:     "http://127.0.0.1:18080",
+			}
 		}
 		handler := localIngressHandler(router, map[string]string{"app.default.localhost": route.Revision}, "8080", telemetry)
 		for _, test := range []struct {
@@ -207,7 +212,11 @@ func TestLocalObservabilityLinksStayInServiceIndex(t *testing.T) {
 			if response.Code != test.status || !strings.Contains(body, "http://app.default.localhost:8080/") {
 				t.Fatalf("enabled=%v URL=%s status=%d body=%s", enabled, test.url, response.Code, body)
 			}
-			for _, link := range []string{"http://127.0.0.1:19090/query", "http://127.0.0.1:16686/search?service=lampyr-local"} {
+			for _, link := range []string{
+				"http://127.0.0.1:19090/query",
+				"http://127.0.0.1:16686/search?service=lampyr-local",
+				"http://127.0.0.1:18080/projects/lampyr/dashboards/lampyr-local",
+			} {
 				if strings.Contains(body, link) != enabled {
 					t.Fatalf("enabled=%v, unexpected observability link %s: %s", enabled, link, body)
 				}
@@ -261,9 +270,17 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 		t.Run("fail-"+fail, func(t *testing.T) {
 			parent := t.TempDir()
 			var created, removed []string
+			var network, removedNetwork string
 			var scrapeAddress string
 			previous := otel.GetTracerProvider()
 			docker := func(_ context.Context, args ...string) (string, error) {
+				if args[0] == "network" {
+					if args[1] == "create" {
+						network = args[len(args)-1]
+					} else if args[1] == "rm" {
+						removedNetwork = args[2]
+					}
+				}
 				if args[0] == "create" {
 					configs, err := filepath.Glob(filepath.Join(parent, "observability-*", "*"))
 					if err != nil {
@@ -277,6 +294,9 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 					}
 					name := args[slices.Index(args, "--name")+1]
 					created = append(created, name)
+					if network == "" || args[slices.Index(args, "--network")+1] != network {
+						t.Fatalf("container not on its session network: %v", args)
+					}
 					for index, arg := range args {
 						if arg == "--publish" && !strings.HasPrefix(args[index+1], "127.0.0.1::") {
 							t.Fatalf("public container port: %v", args)
@@ -300,16 +320,37 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 								scrapeAddress = net.JoinHostPort("127.0.0.1", port)
 							}
 						}
+						if strings.Contains(name, "-perses-") {
+							files, err := filepath.Glob(filepath.Join(parent, "observability-*", "provisioning", "*.json"))
+							if err != nil || len(files) != 3 {
+								t.Fatalf("missing Perses provisioning: %v %v", files, err)
+							}
+							for _, file := range files {
+								content, err := os.ReadFile(file)
+								if err != nil || !json.Valid(content) {
+									t.Fatalf("invalid provisioning %s: %v", file, err)
+								}
+								if strings.HasSuffix(file, "3-dashboard.json") &&
+									(!strings.Contains(string(content), ready.URL+"/search?service=lampyr-local") ||
+										strings.Contains(string(content), "JAEGER_URL")) {
+									t.Fatalf("dashboard does not link to this session's Jaeger: %s", content)
+								}
+								if strings.HasSuffix(file, "2-prometheus.json") &&
+									!strings.Contains(string(content), "http://prometheus:9090") {
+									t.Fatalf("datasource cannot reach the session's Prometheus: %s", content)
+								}
+							}
+						}
 					}
 				}
 				if args[0] == fail {
 					return "", errors.New("injected " + fail + " failure")
 				}
 				if args[0] == "rm" {
-					if len(args) != 3 || args[1] != "--force" || !slices.Contains(created, args[2]) {
+					if len(args) != 4 || args[1] != "--force" || args[2] != "--volumes" || !slices.Contains(created, args[3]) {
 						t.Fatalf("cleanup touched an unowned container: %v", args)
 					}
-					removed = append(removed, args[2])
+					removed = append(removed, args[3])
 				}
 				return address, nil
 			}
@@ -318,7 +359,8 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 				if err != nil {
 					t.Fatal(err)
 				}
-				if session.Prometheus != ready.URL || session.Jaeger != ready.URL || otel.GetTracerProvider() == previous {
+				if len(created) != 3 || session.Prometheus != ready.URL || session.Jaeger != ready.URL ||
+					session.Perses != ready.URL || otel.GetTracerProvider() == previous {
 					t.Fatal("local endpoints or tracer were not configured")
 				}
 				if err := session.Close(); err != nil {
@@ -333,6 +375,9 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 			if len(created) == 0 || len(removed) != len(created) {
 				t.Fatalf("created=%v removed=%v", created, removed)
 			}
+			if network == "" || removedNetwork != network {
+				t.Fatalf("session network leaked or wrong network removed: created=%s removed=%s", network, removedNetwork)
+			}
 			files, err := os.ReadDir(parent)
 			if err != nil || len(files) != 0 {
 				t.Fatalf("startup left configuration behind: %v %v", files, err)
@@ -343,6 +388,69 @@ func TestLocalObservabilityOwnsOnlyItsContainersAndCleansStartupFailures(t *test
 					connection.Close()
 					t.Fatal("cleanup left the scrape listener running")
 				}
+			}
+		})
+	}
+}
+
+func TestLocalObservabilityPersesFailureCleansAllSessionResources(t *testing.T) {
+	ready := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ready.Close()
+	unready := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unready.Close()
+	for _, fail := range []string{"network", "create", "start", "port", "readiness"} {
+		t.Run(fail, func(t *testing.T) {
+			parent := t.TempDir()
+			var created, removed []string
+			var perses, network, removedNetwork string
+			docker := func(_ context.Context, args ...string) (string, error) {
+				if args[0] == "network" {
+					if args[1] == "create" {
+						if fail == "network" {
+							return "", errors.New("injected network failure")
+						}
+						network = args[len(args)-1]
+					} else {
+						removedNetwork = args[2]
+					}
+				}
+				if args[0] == "create" {
+					name := args[slices.Index(args, "--name")+1]
+					created = append(created, name)
+					if slices.Contains(args, localPersesImage) {
+						perses = name
+					}
+				}
+				if perses != "" && slices.Contains(args, perses) {
+					if args[0] == fail {
+						return "", errors.New("injected Perses " + fail + " failure")
+					}
+					if args[0] == "port" && fail == "readiness" {
+						return strings.TrimPrefix(unready.URL, "http://"), nil
+					}
+				}
+				if args[0] == "rm" {
+					removed = append(removed, args[3])
+				}
+				return strings.TrimPrefix(ready.URL, "http://"), nil
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			if _, err := startLocalObservability(ctx, parent, docker); err == nil {
+				t.Fatal("Perses startup failure was hidden")
+			}
+			slices.Reverse(created)
+			if !slices.Equal(created, removed) || network != removedNetwork {
+				t.Fatalf("incomplete cleanup: created=%v removed=%v network=%s removedNetwork=%s",
+					created, removed, network, removedNetwork)
+			}
+			files, err := os.ReadDir(parent)
+			if err != nil || len(files) != 0 {
+				t.Fatalf("configuration leaked: %v %v", files, err)
 			}
 		})
 	}
@@ -382,7 +490,7 @@ func TestLocalObservabilityTraceFlushTimeoutStillRemovesContainers(t *testing.T)
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			removed = append(removed, args[2])
+			removed = append(removed, args[3])
 			return "", nil
 		},
 	}

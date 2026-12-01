@@ -170,7 +170,7 @@ enum Command {
         /// Print one line per completed request and a summary on exit.
         #[arg(long)]
         metrics: bool,
-        /// Start local Prometheus and Jaeger with links on the local service index.
+        /// Start local Perses, Prometheus, and Jaeger with links on the local service index.
         #[arg(long)]
         observability: bool,
     },

@@ -761,7 +761,8 @@ var localIndexTemplate = template.Must(template.New("services").Parse(`<!doctype
 <ul>{{range .Services}}<li><a href="{{.URL}}">{{.Name}}</a></li>{{else}}<li>No services are exposed.</li>{{end}}</ul>
 {{with .Observability}}<h2>Observability</h2>
 <p>Metrics and traces for all services, including calls through bindings.</p>
-<ul><li><a href="{{.Prometheus}}/query">Prometheus — metrics</a>
+<ul><li><a href="{{.Perses}}/projects/lampyr/dashboards/lampyr-local">Perses — dashboard</a>.</li>
+<li><a href="{{.Prometheus}}/query">Prometheus — metrics</a>
 (try <code>lampyr_router_request_duration_seconds_count</code>).</li>
 <li><a href="{{.Jaeger}}/search?service=lampyr-local">Jaeger — traces</a>
 (send a request, then select Find Traces).</li></ul>
