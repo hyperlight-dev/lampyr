@@ -606,7 +606,7 @@
         "kind": "Grid",
         "spec": {
           "display": {
-            "title": "Panel Group 1"
+            "title": "Router"
           },
           "items": [
             {
@@ -684,6 +684,25 @@
             {
               "x": 0,
               "y": 21,
+              "width": 24,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/13"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "Grid",
+        "spec": {
+          "display": {
+            "title": "Kubernetes"
+          },
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
               "width": 12,
               "height": 8,
               "content": {
@@ -692,7 +711,7 @@
             },
             {
               "x": 12,
-              "y": 21,
+              "y": 0,
               "width": 12,
               "height": 8,
               "content": {
@@ -701,7 +720,7 @@
             },
             {
               "x": 0,
-              "y": 29,
+              "y": 8,
               "width": 8,
               "height": 6,
               "content": {
@@ -710,7 +729,7 @@
             },
             {
               "x": 8,
-              "y": 29,
+              "y": 8,
               "width": 8,
               "height": 6,
               "content": {
@@ -719,20 +738,11 @@
             },
             {
               "x": 16,
-              "y": 29,
+              "y": 8,
               "width": 8,
               "height": 6,
               "content": {
                 "$ref": "#/spec/panels/12"
-              }
-            },
-            {
-              "x": 0,
-              "y": 35,
-              "width": 24,
-              "height": 8,
-              "content": {
-                "$ref": "#/spec/panels/13"
               }
             }
           ]
