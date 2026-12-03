@@ -37,7 +37,8 @@ use crate::bindings::Bindings;
 use crate::bridge::{Bridge, Splices};
 use crate::nudge::Nudge;
 use crate::ports::{Claim, Listeners, Ports};
-use crate::restores::{Outcome, Ticket, Waited, Waker};
+use crate::restores::{Outcome, Slot as RestoreSlot, Ticket, Waited, Waker};
+use crate::warm::{self, WarmPool, WarmSlot};
 
 /// Where a guest finds its incarnation.
 const INCARNATION_MOUNT: &str = "/run/fiberd";
@@ -127,6 +128,8 @@ pub struct Spec {
     pub scratch: PathBuf,
     /// The ports every fiber of this helper holds.
     pub ports: Ports,
+    /// Pre-restored template sandboxes when the template has no bindings.
+    pub warm: Option<WarmPool>,
     /// What the template's service bindings give each fiber.
     pub bindings: Arc<Bindings>,
 }
@@ -416,18 +419,18 @@ fn interrupt_until_ended(shared: Arc<Shared>) {
 const INTERRUPTS_WITHOUT_A_THREAD: usize = 5;
 
 /// Interrupt the guest and nudge its thread, if the fiber has not ended;
-/// whether it had not.
+/// whether it had not. Holding `shared.interrupt` across `handle.kill()`
+/// guarantees that once `run` clears `shared.interrupt`, no old-incarnation
+/// interrupt can fire while or after the VM is restored into `WarmPool`.
 fn interrupt(shared: &Shared) -> bool {
     if *shared.ended.lock().unwrap_or_else(|e| e.into_inner()) {
         return false;
     }
-    let handle = shared
-        .interrupt
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(handle) = handle {
-        handle.kill();
+    {
+        let guard = shared.interrupt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.as_ref() {
+            handle.kill();
+        }
     }
     // After the interrupt: a nudge that lands while the vCPU runs then
     // finds the call cancelled, rather than one hyperlight runs again.
@@ -471,6 +474,159 @@ struct ParkNote {
     dirtied: u64,
 }
 
+struct Recycle {
+    pool: WarmPool,
+    base_snapshot: Arc<Snapshot>,
+    scratch: warm::WarmScratch,
+}
+
+struct ResetReservation {
+    pool: WarmPool,
+    id: Option<u64>,
+}
+
+impl ResetReservation {
+    fn id(&self) -> u64 {
+        self.id.expect("active warm reset reservation")
+    }
+
+    fn complete(mut self, slot: Option<WarmSlot>) {
+        if let Some(id) = self.id.take() {
+            self.pool.finish_restore(id, slot);
+        }
+    }
+}
+
+impl Drop for ResetReservation {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.pool.finish_restore(id, None);
+        }
+    }
+}
+
+/// Field order ensures `sandbox` and `port` drop BEFORE `reservation`
+/// notifies `WarmPool` waiters on early return or failed restore.
+struct RecycleCandidate {
+    sandbox: AppSandbox,
+    port: Claim,
+    base_snapshot: Arc<Snapshot>,
+    scratch: warm::WarmScratch,
+    restore_slot: RestoreSlot,
+    reservation: ResetReservation,
+}
+
+/// Maximum time a background warm-pool reset may hold a restore permit
+/// before its sandbox is interrupted and discarded.
+const WARM_RESTORE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn run_watched_restore<T>(
+    on_timeout: impl Fn() + Send + 'static,
+    spawn_watchdog: impl FnOnce(
+        Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    restore_fn: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let guard_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let guard_pair = Arc::clone(&guard_state);
+    let watchdog = spawn_watchdog(Box::new(move || {
+        let (lock, cvar) = &*guard_pair;
+        let deadline = Instant::now() + WARM_RESTORE_TIMEOUT;
+        let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            let now = Instant::now();
+            if now >= deadline {
+                on_timeout();
+                let (next, _) = cvar
+                    .wait_timeout(finished, AGAIN)
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+            } else {
+                let (next, _) = cvar
+                    .wait_timeout(finished, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = next;
+            }
+        }
+    }))
+    .context("spawn warm reset watchdog")?;
+
+    let restored = restore_fn();
+
+    {
+        let (lock, cvar) = &*guard_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+    let _ = watchdog.join();
+    restored
+}
+
+impl RecycleCandidate {
+    fn restore_into_pool(self) {
+        let Self {
+            mut sandbox,
+            port,
+            base_snapshot,
+            scratch,
+            restore_slot,
+            reservation,
+        } = self;
+        let port_num = port.port;
+        let reset_id = reservation.id();
+        if !reservation.pool.is_restore_active(reset_id) {
+            drop(restore_slot);
+            drop(sandbox);
+            drop(port);
+            drop(scratch);
+            reservation.complete(None);
+            return;
+        }
+        if let Err(err) = warm::clear_incarnation(scratch.as_path()) {
+            drop(restore_slot);
+            drop(sandbox);
+            drop(port);
+            drop(scratch);
+            reservation.complete(None);
+            eprintln!("helper: warm slot {port_num} cleanup failed: {err:#}");
+            return;
+        }
+        let interrupt = sandbox.interrupt_handle();
+        let restored = run_watched_restore(
+            move || {
+                interrupt.kill();
+            },
+            |f| {
+                std::thread::Builder::new()
+                    .name("warm-reset-watchdog".into())
+                    .spawn(f)
+            },
+            || {
+                sandbox
+                    .restore(base_snapshot.clone())
+                    .context("restore warm slot")
+            },
+        );
+        drop(restore_slot);
+
+        match restored {
+            Ok(()) => reservation.complete(Some(WarmSlot {
+                sandbox,
+                base_snapshot,
+                port,
+                scratch,
+            })),
+            Err(e) => {
+                drop(sandbox);
+                drop(port);
+                drop(scratch);
+                reservation.complete(None);
+                eprintln!("helper: warm slot {port_num} discarded: {e:#}");
+            }
+        }
+    }
+}
+
 struct Live {
     sandbox: AppSandbox,
     /// The guest's port, held for as long as the guest lives.
@@ -490,9 +646,31 @@ struct Live {
     dirtied_before: u64,
     /// The last W it reported.
     said: Said,
+    /// Warm-pool state when this sandbox may be restored in place on KILL.
+    recycle: Option<Recycle>,
 }
 
 impl Live {
+    fn into_recycle_candidate(mut self) -> Option<RecycleCandidate> {
+        let recycle = self.recycle.take()?;
+        let interrupt = self.sandbox.interrupt_handle();
+        let (reset_id, restore_slot) = recycle.pool.reserve_restore(self.port.port, interrupt)?;
+        Some(RecycleCandidate {
+            sandbox: self.sandbox,
+            port: self.port,
+            base_snapshot: recycle.base_snapshot,
+            scratch: recycle.scratch,
+            restore_slot,
+            reservation: ResetReservation {
+                pool: recycle.pool,
+                id: Some(reset_id),
+            },
+        })
+    }
+
+    fn discard_with_scratch(self) {
+        drop(self);
+    }
     /// W: what the fiber has dirtied since the warm snapshot, that is
     /// hyperlight-unikraft's count since the sandbox was last restored or
     /// snapshotted, plus what carried over to it. The guest controls the
@@ -579,15 +757,18 @@ fn run(ctl: Ctl, spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Arc<Sh
         live.said.note(w, Instant::now());
         Ok(Some((live, bridge, w)))
     });
+    let mut recyclable_live: Option<Live> = None;
     let last = match born {
         Ok(Some((live, bridge, w))) => {
             if publish(&ctl, &fence, &cmds, &shared.ended, w) {
-                let end = serve(&ctl, &fence, &spec.endpoint, live, bridge, &cmds, &shared);
+                let (end, recycle_live) =
+                    serve(&ctl, &fence, &spec.endpoint, live, bridge, &cmds, &shared);
+                recyclable_live = recycle_live;
                 format!("EXITED {fence} {end}")
             } else {
                 // The endpoint goes before the guest's port is released.
                 drop(bridge);
-                drop(live);
+                recyclable_live = Some(live);
                 format!("EXITED {fence} exit:137")
             }
         }
@@ -601,8 +782,11 @@ fn run(ctl: Ctl, spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Arc<Sh
     };
     // The control loop sends nothing once this is set, and what it sent
     // before is answered here, so a PARK racing the fiber's end is never
-    // left to fiberd's timeout.
-    {
+    // left to fiberd's timeout. Reserve warm recycling (or drop `live` to
+    // release its port) after quiescing `interrupt` and before sending
+    // `EXITED` so any immediate `CLONE` or `RESUME` sees deterministic
+    // port and pool state.
+    let post_exit_recycle = {
         let mut ended = shared.ended.lock().unwrap_or_else(|e| e.into_inner());
         *ended = true;
         while let Ok(cmd) = cmds.try_recv() {
@@ -612,9 +796,15 @@ fn run(ctl: Ctl, spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Arc<Sh
                 ctl.say(format!("ERROR {fence} park: the fiber has exited"));
             }
         }
+        *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let candidate = recyclable_live.and_then(Live::into_recycle_candidate);
         ctl.say(last);
-    }
+        candidate
+    };
     let _ = std::fs::remove_dir_all(scratch);
+    if let Some(candidate) = post_exit_recycle {
+        candidate.restore_into_pool();
+    }
 }
 
 /// Answer CLONED and the fiber's first W, unless fiberd has ended the fiber
@@ -661,9 +851,15 @@ fn birth(
     ctl: &Ctl,
 ) -> Result<Option<Live>> {
     let until = spec.until;
+    let preempt_grace = match spec.origin {
+        Origin::Resume { .. } => Duration::ZERO,
+        Origin::Clone { .. } => Duration::from_millis(250),
+    };
     // The wait asks under the queue's lock, so it asks only the flag a
     // KILL sets before waking it; what fiberd sent is answered after.
-    let slot = match ticket.wait(until, || shared.kill.load(Ordering::Acquire)) {
+    let slot = match ticket
+        .wait_preempting(until, preempt_grace, || shared.kill.load(Ordering::Acquire))
+    {
         Waited::Slot(slot) => slot,
         Waited::Cancelled => {
             killed(cmds, ctl, &spec.fence);
@@ -671,19 +867,28 @@ fn birth(
         }
         Waited::Refused(why) => bail!("{why}"),
     };
-    let restored = restore(spec, until, cmds, shared, ctl);
+    let (restored, warm_hit) = match restore(spec, until, cmds, shared, ctl) {
+        Ok(Some((live, warm_hit))) => (Ok(Some(live)), warm_hit),
+        Ok(None) => (Ok(None), false),
+        Err(e) => (Err(e), false),
+    };
     let killed_at = shared
         .kill
         .load(Ordering::Acquire)
         .then(|| shared.killed_at.get().copied())
         .flatten();
-    slot.finish(outcome(
-        matches!(restored, Ok(Some(_))),
-        killed_at,
-        Instant::now(),
-        until,
-        spec.deadline,
-    ));
+    let slot_outcome = if warm_hit {
+        Outcome::WarmHit
+    } else {
+        outcome(
+            matches!(restored, Ok(Some(_))),
+            killed_at,
+            Instant::now(),
+            until,
+            spec.deadline,
+        )
+    };
+    slot.finish(slot_outcome);
     restored
 }
 
@@ -725,7 +930,7 @@ fn restore(
     cmds: &Receiver<Msg>,
     shared: &Arc<Shared>,
     ctl: &Ctl,
-) -> Result<Option<Live>> {
+) -> Result<Option<(Live, bool)>> {
     let Some(policy) = spec
         .bindings
         .resolve(until, || shared.kill.load(Ordering::Acquire))?
@@ -733,73 +938,150 @@ fn restore(
         killed(cmds, ctl, &spec.fence);
         return Ok(None);
     };
-    std::fs::create_dir_all(&spec.scratch)?;
     let incarnation = serde_json::to_vec(&IncarnationFile {
         fence: &spec.fence,
         generation: spec.generation,
     })?;
-    std::fs::write(spec.scratch.join("incarnation"), incarnation)?;
 
-    let (builder, claim, command, dirtied_before) = match &spec.origin {
+    let (mut sandbox, claim, command, dirtied_before, recycle, warm_hit) = match &spec.origin {
         Origin::Clone {
             snapshot,
             command,
             payload,
         } => {
-            // The payload is delivered to the guest as data, beside its
-            // incarnation.
-            if !payload.is_empty() {
-                std::fs::write(spec.scratch.join("payload"), payload)?;
+            if let Some(pool) = &spec.warm
+                && let Some(slot) = pool.take_until(until, || shared.kill.load(Ordering::Acquire))
+            {
+                if killed(cmds, ctl, &spec.fence) {
+                    warm::drop_slot(slot);
+                    return Ok(None);
+                }
+                if Instant::now() > until {
+                    warm::drop_slot(slot);
+                    bail!("the deadline passed before the sandbox restored");
+                }
+                if let Err(err) =
+                    warm::write_incarnation(slot.scratch.as_path(), &incarnation, payload)
+                {
+                    warm::drop_slot(slot);
+                    return Err(err);
+                }
+                pool.record_hit();
+                let port_str = slot.port.port.to_string();
+                slot.sandbox.set_env_vars(&[
+                    ("PORT", port_str.as_str()),
+                    ("LAMPYR_FIBER_ID", spec.fence.as_str()),
+                ]);
+                *shared.interrupt.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(slot.sandbox.interrupt_handle());
+                let recycle = Recycle {
+                    pool: pool.clone(),
+                    base_snapshot: slot.base_snapshot,
+                    scratch: slot.scratch,
+                };
+                (
+                    slot.sandbox,
+                    slot.port,
+                    Some(command.clone()),
+                    0,
+                    Some(recycle),
+                    true,
+                )
+            } else {
+                let warm_scratch = match &spec.warm {
+                    Some(pool) => {
+                        let scratch = pool.new_scratch_dir()?;
+                        warm::write_incarnation(scratch.as_path(), &incarnation, payload)?;
+                        Some(scratch)
+                    }
+                    None => {
+                        std::fs::create_dir_all(&spec.scratch)?;
+                        std::fs::write(spec.scratch.join("incarnation"), &incarnation)?;
+                        if !payload.is_empty() {
+                            std::fs::write(spec.scratch.join("payload"), payload)?;
+                        }
+                        None
+                    }
+                };
+                let Some(claim) =
+                    claim_fresh_evicting(&spec.ports, spec.warm.as_ref(), until, || {
+                        killed(cmds, ctl, &spec.fence)
+                    })?
+                else {
+                    return Ok(None);
+                };
+                if killed(cmds, ctl, &spec.fence) {
+                    return Ok(None);
+                }
+                if Instant::now() > until {
+                    bail!("the deadline passed before the sandbox restored");
+                }
+                let builder = SandboxBuilder::from_snapshot(snapshot.clone())
+                    .env("PORT", claim.port.to_string())
+                    .env("LAMPYR_FIBER_ID", spec.fence.as_str());
+                let builder = spec.bindings.apply(builder, true, policy);
+                let handed = shared.clone();
+                let mount_source = warm_scratch
+                    .as_ref()
+                    .map(warm::WarmScratch::as_path)
+                    .unwrap_or(&spec.scratch);
+                let sandbox = builder
+                    .listen_ports(ListenPorts::from_ports([claim.port]))
+                    .mount(Mount::ro(mount_source, INCARNATION_MOUNT))
+                    .echo_output(true)
+                    .output_limit(0)
+                    .on_interrupt_handle(move |handle| {
+                        *handed.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                    })
+                    .boot()
+                    .context("restore the sandbox")?;
+                let recycle = match (&spec.warm, warm_scratch) {
+                    (Some(pool), Some(scratch)) => Some(Recycle {
+                        pool: pool.clone(),
+                        base_snapshot: snapshot.clone(),
+                        scratch,
+                    }),
+                    _ => None,
+                };
+                (sandbox, claim, Some(command.clone()), 0, recycle, false)
             }
-            let claim = spec.ports.claim_fresh()?;
-            let builder = SandboxBuilder::from_snapshot(snapshot.clone())
-                .env("PORT", claim.port.to_string())
-                .env("LAMPYR_FIBER_ID", spec.fence.as_str());
-            let builder = spec.bindings.apply(builder, true, policy);
-            (builder, claim, Some(command.clone()), 0)
         }
         Origin::Resume { dir } => {
+            std::fs::create_dir_all(&spec.scratch)?;
+            std::fs::write(spec.scratch.join("incarnation"), &incarnation)?;
             let note: ParkNote = serde_json::from_slice(
                 &std::fs::read(dir.join(PARK_NOTE)).context("read the park's note")?,
             )
             .context("decode the park's note")?;
+            if let Some(pool) = &spec.warm {
+                pool.evict_port(note.port);
+            }
             let claim = spec.ports.claim(note.port)?;
+            if killed(cmds, ctl, &spec.fence) {
+                return Ok(None);
+            }
+            if Instant::now() > until {
+                bail!("the deadline passed before the sandbox restored");
+            }
             let builder =
                 SandboxBuilder::from_snapshot_dir(dir.join("snapshot")).context("load the park")?;
             let builder = spec.bindings.apply(builder, false, policy);
-            (builder, claim, None, note.dirtied)
+            let handed = shared.clone();
+            let sandbox = builder
+                .listen_ports(ListenPorts::from_ports([claim.port]))
+                .mount(Mount::ro(&spec.scratch, INCARNATION_MOUNT))
+                .echo_output(true)
+                .output_limit(0)
+                .on_interrupt_handle(move |handle| {
+                    *handed.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                })
+                .boot()
+                .context("restore the sandbox")?;
+            (sandbox, claim, None, note.dirtied, None, false)
         }
     };
     let port = claim.port;
-    // What came before the boot may have outlasted the fiber: a KILL or
-    // the deadline is answered now, not after a whole restore.
-    if killed(cmds, ctl, &spec.fence) {
-        return Ok(None);
-    }
-    if Instant::now() > until {
-        bail!("the deadline passed before the sandbox restored");
-    }
-    // A restore ends with the guest's resume entry, which a guest that
-    // spins never comes back from, so KILL gets the handle before it.
-    let handed = shared.clone();
-    // Unless the template has bindings (see bindings.rs), the guest may
-    // listen on its port and reach nothing: hyperlight-unikraft gives
-    // listen ports without a network policy an allow list that lists
-    // nothing. Its endpoint is reached from the host, so it needs no
-    // egress, and with none it cannot reach the other fibers' ports.
-    let mut sandbox = builder
-        .listen_ports(ListenPorts::from_ports([port]))
-        .mount(Mount::ro(&spec.scratch, INCARNATION_MOUNT))
-        // The guest's output goes to the helper's log and nowhere else:
-        // nothing here drains a capture, so one would grow for as long as
-        // the app logs.
-        .echo_output(true)
-        .output_limit(0)
-        .on_interrupt_handle(move |handle| {
-            *handed.interrupt.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        })
-        .boot()
-        .context("restore the sandbox")?;
+    let mut recycle_guard = recycle;
     if let Some(command) = command {
         sandbox
             .submit(Exec::Guest(command))
@@ -831,14 +1113,19 @@ fn restore(
             let Some(listeners) = Listeners::of(port)? else {
                 bail!("port {port} is served by another process, not this fiber's guest");
             };
-            return Ok(Some(Live {
-                sandbox,
-                port: claim,
-                listeners: Some(listeners),
-                splices: Splices::default(),
-                dirtied_before,
-                said: Said::default(),
-            }));
+            let recycle = recycle_guard.take();
+            return Ok(Some((
+                Live {
+                    sandbox,
+                    port: claim,
+                    listeners: Some(listeners),
+                    splices: Splices::default(),
+                    dirtied_before,
+                    said: Said::default(),
+                    recycle,
+                },
+                warm_hit,
+            )));
         }
         match sandbox
             .step(Duration::from_millis(2))
@@ -856,6 +1143,33 @@ fn restore(
     }
 }
 
+fn claim_fresh_evicting(
+    ports: &Ports,
+    warm: Option<&WarmPool>,
+    until: Instant,
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<Option<Claim>> {
+    loop {
+        match ports.claim_fresh() {
+            Ok(claim) => return Ok(Some(claim)),
+            Err(err) => {
+                if cancelled() {
+                    return Ok(None);
+                }
+                if Instant::now() > until {
+                    bail!("the deadline passed before the sandbox restored");
+                }
+                if !warm.is_some_and(WarmPool::evict_one) {
+                    return match ports.claim_fresh() {
+                        Ok(claim) => Ok(Some(claim)),
+                        Err(_) => Err(err),
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Step the guest and take commands until the fiber ends; returns how it
 /// ended, as EXITED reports it.
 fn serve(
@@ -866,7 +1180,7 @@ fn serve(
     bridge: Bridge,
     cmds: &Receiver<Msg>,
     shared: &Shared,
-) -> String {
+) -> (String, Option<Live>) {
     let mut bridge = Some(bridge);
     let mut wait = IDLE_STEP;
     loop {
@@ -875,10 +1189,15 @@ fn serve(
         loop {
             match cmds.try_recv() {
                 Err(TryRecvError::Empty) => break,
-                Ok(Msg::Kill) | Err(TryRecvError::Disconnected) => {
+                Ok(Msg::Kill) => {
                     // The endpoint goes before the guest's port is released.
                     drop(bridge.take());
-                    return "exit:137".to_string();
+                    return ("exit:137".to_string(), Some(live));
+                }
+                Err(TryRecvError::Disconnected) => {
+                    drop(bridge.take());
+                    live.discard_with_scratch();
+                    return ("exit:137".to_string(), None);
                 }
                 // A PARK queued ahead of a KILL. The KILL's nudge may have
                 // handed the guest an EINTR that a park would keep, so the
@@ -889,7 +1208,7 @@ fn serve(
                         ctl.say(format!("ERROR {fence} park: the fiber is being killed"));
                     }
                     drop(bridge.take());
-                    return "exit:137".to_string();
+                    return ("exit:137".to_string(), Some(live));
                 }
                 // Already answered: the guest kept the fiber from it too long.
                 Ok(Msg::Park { answer, .. }) if !answer.start() => {}
@@ -909,9 +1228,9 @@ fn serve(
                         Ok(bytes) if answering => {
                             ctl.say(format!("PARKED {fence} {bytes}"));
                             if !sync {
-                                return "exit:0".to_string();
+                                return ("exit:0".to_string(), None);
                             }
-                            return parked(ctl, fence, cmds);
+                            return (parked(ctl, fence, cmds), None);
                         }
                         failed => {
                             // A failed write is answered with its error,
@@ -927,7 +1246,7 @@ fn serve(
                                 if let Some(error) = error {
                                     ctl.say(error);
                                 }
-                                return "exit:0".to_string();
+                                return ("exit:0".to_string(), None);
                             }
                             // A sync park keeps its fiber: it serves again,
                             // before fiberd hears the park failed.
@@ -939,7 +1258,7 @@ fn serve(
                                 Ok(b) => bridge = Some(b),
                                 Err(e) => {
                                     eprintln!("helper: {fence}: {e:#}");
-                                    return "exit:1".to_string();
+                                    return ("exit:1".to_string(), None);
                                 }
                             }
                         }
@@ -981,14 +1300,17 @@ fn serve(
         // can land just before an entry and be dropped, and its nudge then
         // hand the guest an EINTR it does not expect, which the guest can
         // exit or fail on before the next step looks for the KILL.
-        let end = if shared.kill.load(Ordering::Acquire) {
-            "exit:137".to_string()
-        } else {
-            end
-        };
+        let killed = shared.kill.load(Ordering::Acquire);
+        let end = if killed { "exit:137".to_string() } else { end };
         // A PARK that arrives now is answered as the fiber ends (run).
         drop(bridge.take());
-        return end;
+        let candidate = if killed {
+            Some(live)
+        } else {
+            live.discard_with_scratch();
+            None
+        };
+        return (end, candidate);
     }
 }
 
@@ -1477,6 +1799,7 @@ mod tests {
             },
             scratch: work.path().join("scratch"),
             ports: Ports::new(crate::ports::DEFAULT_RANGE).unwrap(),
+            warm: None,
             bindings: Default::default(),
         };
         let ctl = Ctl::new(File::from(OwnedFd::from(w)));
@@ -1666,5 +1989,68 @@ mod tests {
             // Ends the KILL's interrupter, as the fiber's end would.
             *fiber.shared.ended.lock().unwrap() = true;
         }
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_discards_warm_reset_without_restoring() {
+        let called = Arc::new(AtomicBool::new(false));
+        let ran = Arc::clone(&called);
+        let res = run_watched_restore(
+            || {},
+            |_f| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(
+            res.is_err() && !called.load(Ordering::SeqCst),
+            "restore ran without a watchdog when watchdog thread spawn failed"
+        );
+    }
+
+    #[test]
+    fn claim_fresh_evicting_retries_when_first_evicted_port_is_stolen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = WarmPool::new(
+            tmp.path().join("warm"),
+            8,
+            crate::restores::Restores::new(2),
+        );
+        let ports = Ports::new(19986..=19987).unwrap();
+        let p86 = ports.claim(19986).unwrap();
+        let p87 = ports.claim(19987).unwrap();
+        pool.push_draining_for_test(19986);
+        pool.push_draining_for_test(19987);
+
+        let bg_pool = pool.clone();
+        let bg_ports = ports.clone();
+        let releaser = thread::spawn(move || {
+            // Wait until claim_fresh_evicting enters evict_port(19987), then
+            // steal 19987 before waking it and hold `_stolen` until returned.
+            thread::sleep(Duration::from_millis(10));
+            drop(p87);
+            let stolen = bg_ports.claim(19987).unwrap();
+            bg_pool.finish_draining_for_test(19987);
+
+            thread::sleep(Duration::from_millis(10));
+            drop(p86);
+            bg_pool.finish_draining_for_test(19986);
+            stolen
+        });
+
+        let claimed = claim_fresh_evicting(
+            &ports,
+            Some(&pool),
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .expect("claim_fresh_evicting must retry eviction onto remaining port 19986")
+        .expect("not cancelled");
+        let stolen = releaser.join().unwrap();
+        assert_eq!(claimed.port, 19986);
+        drop(claimed);
+        drop(stolen);
+        pool.clear();
     }
 }

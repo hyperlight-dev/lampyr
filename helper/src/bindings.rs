@@ -88,6 +88,11 @@ impl Bindings {
         Ok(bindings)
     }
 
+    /// Whether this template declares no service bindings.
+    pub fn is_empty(&self) -> bool {
+        self.resolv_conf.is_none()
+    }
+
     /// One fiber's allow list: its binding hosts, resolved by `until`.
     /// None when `cancelled` (a KILL) comes first. A host that does not
     /// resolve, or does not by `until`, fails the fiber, so one whose

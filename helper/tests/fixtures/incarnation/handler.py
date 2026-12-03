@@ -6,11 +6,14 @@ spins, so a park taken while it waits spins in its resume, once the
 connection is gone."""
 
 import json
+import os
+import random
 from urllib.parse import parse_qs, urlsplit
 
 from lampyr_types import Context, Event, ProtocolContext, Request, Response
 
 MOUNT = "/run/fiberd"
+MARKER = "/tmp/incarnation-dirty"
 # What `?dirty=N` wrote, kept so the pages stay the fiber's.
 KEPT = []
 # What `?spin=1` says, to the helper's log, as it starts waiting.
@@ -52,11 +55,20 @@ def handle(request: Request, context: Context) -> Response:
     for n in query.get("dirty", []):
         # Every byte written, not zero pages a fresh allocation may map.
         KEPT.append(b"\x01" * int(n))
+    if query.get("mutate"):
+        KEPT.append(b"mutated")
+        with open(MARKER, "wb") as f:
+            f.write(b"dirty")
     incarnation = read("incarnation")
     return Response.json({
         "incarnation": json.loads(incarnation) if incarnation is not None else None,
+        "fiber_id": os.environ.get("LAMPYR_FIBER_ID"),
         "payload": read("payload"),
         "writable": writable(),
+        "kept_len": len(KEPT),
+        "tmp_dirty": os.path.exists(MARKER),
+        "urandom": os.urandom(16).hex(),
+        "py_rand": f"{random.getrandbits(128):032x}",
     })
 
 

@@ -48,6 +48,10 @@ impl Helper {
 
     /// The helper with flags of its own after `--template-dir`.
     fn start_with(template: &Path, flags: &[&str]) -> Self {
+        Self::start_with_env(template, flags, &[])
+    }
+
+    fn start_with_env(template: &Path, flags: &[&str], envs: &[(&str, &str)]) -> Self {
         let work = tempfile::tempdir().unwrap();
         let log = work.path().join("zygote.log");
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -59,6 +63,7 @@ impl Helper {
             .arg("--template-dir")
             .arg(template)
             .args(flags)
+            .envs(envs.iter().copied())
             .current_dir(work.path())
             .stdout(Stdio::from(logf.try_clone().unwrap()))
             .stderr(Stdio::from(logf));
@@ -221,7 +226,11 @@ fn template() -> PathBuf {
 
 /// What the incarnation fixture's guest reads from /run/fiberd.
 fn incarnation_seen(endpoint: &Path) -> serde_json::Value {
-    let response = get(endpoint, "/");
+    incarnation_seen_at(endpoint, "/")
+}
+
+fn incarnation_seen_at(endpoint: &Path, path: &str) -> serde_json::Value {
+    let response = get(endpoint, path);
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     // The body is one JSON object, chunked or not.
     let body = response
@@ -396,7 +405,14 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
             "LAMPYR_HELPER_INCARNATION_TEMPLATE names the tests/fixtures/incarnation build",
         ));
     let runs = tempfile::tempdir().unwrap();
-    let mut helper = Helper::start(&template);
+    // Constrain to one guest port so a warm pooled VM holds the sole port
+    // across clones and must yield it when the parked fiber resumes; ignore
+    // ambient CI host cgroup utilization so warm pooling is deterministic.
+    let mut helper = Helper::start_with_env(
+        &template,
+        &["--port-range=19991-19991"],
+        &[("LAMPYR_HELPER_WARM_IGNORE_CGROUP", "1")],
+    );
     assert!(helper.line().starts_with("READY "));
 
     let a = runs.path().join("a");
@@ -422,6 +438,145 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
     assert!(helper.reply().starts_with("PARKED g/7/1 "));
     assert_eq!(helper.reply(), "EXITED g/7/1 exit:0");
 
+    // First non-probe CLONE (g/7/3) carries a payload and populates WarmPool
+    // on KILL; g/7/4 then takes_until that recycled VM with `-` (no sleep)
+    // and must reuse the single warm scratch slot with wiped payload.
+    let c = runs.path().join("c");
+    helper.send(&format!("CLONE g/7/3 {} 60000 {hex} 3 {SEED}", c.display()));
+    assert_eq!(helper.reply(), "CLONED g/7/3");
+    let g3_slots: Vec<PathBuf> = std::fs::read_dir(helper._work.path().join("fibers/warm"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        g3_slots.len(),
+        1,
+        "expected one warm scratch slot for g/7/3"
+    );
+    let seen_g3 = incarnation_seen_at(&c, "/?mutate=1");
+    assert_eq!(
+        seen_g3["incarnation"],
+        serde_json::json!({"fence": "g/7/3", "generation": 3}),
+        "{seen_g3}"
+    );
+    assert_eq!(seen_g3["fiber_id"], "g/7/3", "{seen_g3}");
+    assert_eq!(seen_g3["payload"], payload, "{seen_g3}");
+    assert_eq!(seen_g3["kept_len"], 1, "{seen_g3}");
+    assert_eq!(seen_g3["tmp_dirty"], true, "{seen_g3}");
+    let urandom_g3 = seen_g3["urandom"].as_str().unwrap().to_string();
+    let py_rand_g3 = seen_g3["py_rand"].as_str().unwrap().to_string();
+    helper.send("KILL g/7/3");
+    assert_eq!(helper.reply(), "EXITED g/7/3 exit:137");
+
+    // Synchronize deterministically on g/7/3's background warm reset parking
+    // in the idle pool rather than racing the 250ms fallback cap on slow CI.
+    let ready_deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    while !helper.log().contains("helper: warm slot 19991 ready") {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "warm slot 19991 did not become ready; log:\n{}",
+            helper.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let d = runs.path().join("d");
+    let started = std::time::Instant::now();
+    helper.send(&format!("CLONE g/7/4 {} 60000 - 4 {SEED}", d.display()));
+    assert_eq!(helper.reply(), "CLONED g/7/4");
+    let warm_clone_ms = started.elapsed().as_millis();
+    eprintln!("warm pooled CLONE answered in {warm_clone_ms} ms");
+    let g4_slots: Vec<PathBuf> = std::fs::read_dir(helper._work.path().join("fibers/warm"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        g4_slots, g3_slots,
+        "expected g/7/4 to check out g/7/3's exact warm slot rather than cold-boot a new slot"
+    );
+    let seen = incarnation_seen(&d);
+    assert_eq!(
+        seen["incarnation"],
+        serde_json::json!({"fence": "g/7/4", "generation": 4}),
+        "recycled warm slot kept an earlier incarnation: {seen}"
+    );
+    assert_eq!(
+        seen["fiber_id"], "g/7/4",
+        "recycled warm slot kept an earlier LAMPYR_FIBER_ID: {seen}"
+    );
+    assert_eq!(
+        seen["payload"],
+        serde_json::Value::Null,
+        "recycled warm slot leaked an earlier payload: {seen}"
+    );
+    assert_eq!(
+        seen["kept_len"], 0,
+        "recycled warm slot leaked guest memory mutations: {seen}"
+    );
+    assert_eq!(
+        seen["tmp_dirty"], false,
+        "recycled warm slot leaked /tmp mutations: {seen}"
+    );
+    let urandom_g4 = seen["urandom"].as_str().unwrap().to_string();
+    let py_rand_g4 = seen["py_rand"].as_str().unwrap().to_string();
+    assert_ne!(
+        urandom_g4, urandom_g3,
+        "recycled warm slot repeated guest kernel CSPRNG output"
+    );
+    assert_ne!(
+        py_rand_g4, py_rand_g3,
+        "recycled warm slot repeated guest userspace RNG output"
+    );
+    helper.send("KILL g/7/4");
+    assert_eq!(helper.reply(), "EXITED g/7/4 exit:137");
+
+    // Verify a second consecutive in-place warm restore on the exact same slot
+    // also reseeds both kernel and userspace RNG independently of the first.
+    let ready_deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    while helper
+        .log()
+        .matches("helper: warm slot 19991 ready")
+        .count()
+        < 2
+    {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "second warm reset on 19991 did not become ready; log:\n{}",
+            helper.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let e = runs.path().join("e");
+    helper.send(&format!("CLONE g/7/5 {} 60000 - 5 {SEED}", e.display()));
+    assert_eq!(helper.reply(), "CLONED g/7/5");
+    let g5_slots: Vec<PathBuf> = std::fs::read_dir(helper._work.path().join("fibers/warm"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        g5_slots, g3_slots,
+        "expected g/7/5 to check out the same warm slot a second consecutive time"
+    );
+    let seen_g5 = incarnation_seen(&e);
+    assert_eq!(
+        seen_g5["fiber_id"], "g/7/5",
+        "second recycled warm slot kept an earlier LAMPYR_FIBER_ID: {seen_g5}"
+    );
+    assert_ne!(
+        seen_g5["urandom"].as_str().unwrap(),
+        urandom_g4,
+        "two successive in-place warm restores produced identical kernel CSPRNG output"
+    );
+    assert_ne!(
+        seen_g5["py_rand"].as_str().unwrap(),
+        py_rand_g4,
+        "two successive in-place warm restores produced identical userspace RNG output"
+    );
+    helper.send("KILL g/7/5");
+    assert_eq!(helper.reply(), "EXITED g/7/5 exit:137");
+
+    // RESUME must evict the warm slot holding port 19991 so the parked
+    // fiber reclaims its saved port on a single-port helper.
     let b = runs.path().join("b");
     helper.send(&format!(
         "RESUME g/7/2 {} {} 60000 2 {SEED}",
@@ -429,6 +584,13 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
         b.display()
     ));
     assert_eq!(helper.reply(), "CLONED g/7/2");
+    let warm_entries_after_resume = std::fs::read_dir(helper._work.path().join("fibers/warm"))
+        .unwrap()
+        .count();
+    assert_eq!(
+        warm_entries_after_resume, 0,
+        "expected RESUME to evict the warm slot holding its saved port"
+    );
     let seen = incarnation_seen(&b);
     assert_eq!(
         seen["incarnation"],
@@ -444,6 +606,96 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
 
     helper.send("KILL g/7/2");
     assert_eq!(helper.reply(), "EXITED g/7/2 exit:137");
+    drop(helper);
+
+    // If another host process binds an idle warm slot's port while it sits in
+    // WarmPool, checkout discards that slot and falls back to a free port.
+    let mut two_port = Helper::start_with_env(
+        &template,
+        &["--port-range=19988-19989", "--warm-pool=1"],
+        &[("LAMPYR_HELPER_WARM_IGNORE_CGROUP", "1")],
+    );
+    assert!(two_port.line().starts_with("READY "));
+    // The helper's very first restore is `Restores`'s timing probe (`probe: true`),
+    // which `main.rs` intentionally never recycles into `WarmPool`.
+    let probe_ep = runs.path().join("p2");
+    two_port.send(&format!(
+        "CLONE g/7/10 {} 60000 - 1 {SEED}",
+        probe_ep.display()
+    ));
+    assert_eq!(two_port.reply(), "CLONED g/7/10");
+    two_port.send("KILL g/7/10");
+    assert_eq!(two_port.reply(), "EXITED g/7/10 exit:137");
+
+    let warm1 = runs.path().join("w1");
+    two_port.send(&format!(
+        "CLONE g/7/11 {} 60000 - 1 {SEED}",
+        warm1.display()
+    ));
+    assert_eq!(two_port.reply(), "CLONED g/7/11");
+    two_port.send("KILL g/7/11");
+    assert_eq!(two_port.reply(), "EXITED g/7/11 exit:137");
+
+    let ready_deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    let warm_port = loop {
+        let log = two_port.log();
+        if log.contains("helper: warm slot 19988 ready") {
+            break 19988u16;
+        }
+        if log.contains("helper: warm slot 19989 ready") {
+            break 19989u16;
+        }
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "warm slot did not become ready; log:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let before_slots: Vec<PathBuf> = std::fs::read_dir(two_port._work.path().join("fibers/warm"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before_slots.len(), 1, "expected exactly 1 parked warm slot");
+
+    let _occupied = std::net::TcpListener::bind(("0.0.0.0", warm_port)).unwrap();
+    let fallback_ep = runs.path().join("w2");
+    two_port.send(&format!(
+        "CLONE g/7/12 {} 60000 - 2 {SEED}",
+        fallback_ep.display()
+    ));
+    assert_eq!(two_port.reply(), "CLONED g/7/12");
+    let running_slots: Vec<PathBuf> = std::fs::read_dir(two_port._work.path().join("fibers/warm"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(
+        !before_slots[0].exists(),
+        "occupied warm slot {:?} should have been discarded on checkout",
+        before_slots[0]
+    );
+    assert_ne!(
+        running_slots, before_slots,
+        "fallback clone should have allocated a fresh scratch slot"
+    );
+    let seen_fb = incarnation_seen(&fallback_ep);
+    assert_eq!(
+        seen_fb["incarnation"],
+        serde_json::json!({"fence": "g/7/12", "generation": 2}),
+        "{seen_fb}"
+    );
+    two_port.send("KILL g/7/12");
+    assert_eq!(two_port.reply(), "EXITED g/7/12 exit:137");
+    let other_port = if warm_port == 19988 { 19989 } else { 19988 };
+    let other_ready = format!("helper: warm slot {other_port} ready");
+    let ready_deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    while !two_port.log().contains(&other_ready) {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "fallback port {other_port} did not reset into warm pool; log:\n{}",
+            two_port.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// W is what the fiber dirtied since the warm snapshot, from

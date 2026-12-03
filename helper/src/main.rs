@@ -9,7 +9,7 @@
 //! restores a sandbox from it and starts the app, RESUME restores one from
 //! a park, PARK writes the sandbox to disk, and KILL ends it.
 //!
-//!   lampyr-hluk-helper --template-dir <dir> [--max-restores N]
+//!   lampyr-hluk-helper --template-dir <dir> [--max-restores N] [--warm-pool N]
 //!                                             (fd 3 = control)
 //!   lampyr-hluk-helper --version              (the snapshot facts, then
 //!                                              the template-dir capability)
@@ -28,6 +28,7 @@ mod protocol;
 mod restores;
 mod sock_diag;
 mod template;
+mod warm;
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -54,6 +55,8 @@ struct Args {
     engine: Option<String>,
     /// How many fibers restore at once.
     max_restores: usize,
+    /// Maximum idle pre-restored sandboxes retained (`0` disables pooling).
+    warm_pool: usize,
 }
 
 /// Splits a flag into its name and the value given with `=`, if any, as
@@ -90,6 +93,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut port_range = ports::DEFAULT_RANGE;
     let mut engine = None;
     let mut max_restores = restores::default_limit();
+    let mut warm_pool = warm::DEFAULT_MAX_IDLE;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let Some((name, inline)) = flag(&arg) else {
@@ -134,6 +138,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
                         format!("--max-restores {value:?} is not a positive count")
                     })?;
             }
+            "warm-pool" => {
+                let value = value(name, inline, &mut it, "a count")?;
+                warm_pool = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n <= warm::MAX_WARM_POOL)
+                    .with_context(|| {
+                        format!(
+                            "--warm-pool {value:?} is not a count in 0..={}",
+                            warm::MAX_WARM_POOL
+                        )
+                    })?;
+            }
             _ => bail!("unknown argument {arg}"),
         }
     }
@@ -142,6 +159,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
         port_range,
         engine,
         max_restores,
+        warm_pool,
     })
 }
 
@@ -213,6 +231,8 @@ fn main() -> Result<()> {
     let _ = std::fs::remove_dir_all(&fibers_dir);
     let mut fleet = Fleet::default();
     let restores = Restores::new(args.max_restores);
+    let warm_pool = (args.warm_pool > 0 && bindings.is_empty())
+        .then(|| warm::WarmPool::new(fibers_dir.join("warm"), args.warm_pool, restores.clone()));
     // fiberd times its first CLONE after READY, the probe, to size the
     // deadlines it gives the rest, so the probe never waits for a slot.
     let mut probe = true;
@@ -337,6 +357,7 @@ fn main() -> Result<()> {
         let spec = Spec {
             bindings: bindings.clone(),
             ports: ports.clone(),
+            warm: (!probing).then(|| warm_pool.clone()).flatten(),
             scratch: fibers_dir.join(seq.to_string()),
             fence: fence.clone(),
             endpoint,
@@ -355,6 +376,9 @@ fn main() -> Result<()> {
     // End every fiber so each removes its endpoint and its directory, and
     // give them a moment to, since the process takes the rest with it.
     fleet.shutdown(SHUTDOWN_GRACE);
+    if let Some(pool) = &warm_pool {
+        pool.clear();
+    }
     let _ = std::fs::remove_dir_all(&fibers_dir);
     Ok(())
 }
@@ -394,8 +418,8 @@ mod tests {
     fn every_flag_takes_one_or_two_dashes_and_a_value_after_an_equals_or_a_space() {
         for dashes in ["-", "--"] {
             for line in [
-                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3",
-                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3",
+                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4",
+                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4",
             ] {
                 let line = line.replace("{d}", dashes);
                 let parsed = args(&line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
@@ -403,8 +427,11 @@ mod tests {
                 assert_eq!(parsed.port_range, 20000..=20009, "{line}");
                 assert_eq!(parsed.engine.as_deref(), Some("/e"), "{line}");
                 assert_eq!(parsed.max_restores, 3, "{line}");
+                assert_eq!(parsed.warm_pool, 4, "{line}");
             }
         }
+        let zero = args("--template-dir /t --warm-pool 0").unwrap();
+        assert_eq!(zero.warm_pool, 0);
     }
 
     #[test]
@@ -485,6 +512,15 @@ mod tests {
             (
                 "--template-dir /t --max-restores=-1",
                 "--max-restores \"-1\" is not",
+            ),
+            ("--template-dir /t --warm-pool", "--warm-pool needs a count"),
+            (
+                "--template-dir /t --warm-pool abc",
+                "--warm-pool \"abc\" is not",
+            ),
+            (
+                "--template-dir /t --warm-pool 65",
+                "--warm-pool \"65\" is not",
             ),
             ("--port-range 1-2", "--template-dir is required"),
         ] {
