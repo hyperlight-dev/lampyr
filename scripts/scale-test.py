@@ -164,6 +164,7 @@ def resource_sample_queries(namespace, revision, baseline, target, knative=None)
     inputs = resource_inputs(namespace, revision, baseline, knative)
     prefixes = {
         "lampyr": ("lampyrRouter", "lampyrHome"),
+        "lampyr-reuse": ("lampyrRouter", "lampyrHome"),
         "kubernetes": ("baseline",),
         "knative": ("knativeApp", "knativeQueueProxy"),
     }[target]
@@ -235,6 +236,7 @@ def resource_inventory(context, namespace, revision, baseline, target, knative=N
     inputs = resource_inputs(namespace, revision, baseline, knative)
     prefixes = {
         "lampyr": ("lampyrRouter", "lampyrHome"),
+        "lampyr-reuse": ("lampyrRouter", "lampyrHome"),
         "kubernetes": ("lampyrRouter", "baseline"),
         "knative": ("knativeApp", "knativeQueueProxy"),
     }[target]
@@ -568,6 +570,92 @@ def require_separate_knative(context, lampyr_context):
         "get", "configmap", "lampyr-install", "--ignore-not-found", "--output", "name",
     ):
         raise ValueError("Knative target cluster must not have Lampyr installed")
+
+
+def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
+    rev_annotations = dict(source_revision.get("metadata", {}).get("annotations", {}))
+    mode = rev_annotations.get("lampyr.dev/execution-mode") or "fresh"
+    if mode not in ("fresh", "fresh-per-request"):
+        raise ValueError(
+            f"source Lampyr Revision must run in fresh mode for --include-reuse (got {mode!r})"
+        )
+    clean_annotations = {
+        k: v for k, v in rev_annotations.items()
+        if not k.startswith("serving.knative.dev/")
+    }
+    clean_labels = {
+        k: v for k, v in source_revision.get("metadata", {}).get("labels", {}).items()
+        if not k.startswith("serving.knative.dev/")
+    }
+    template = {
+        "metadata": {
+            "annotations": clean_annotations,
+            "labels": clean_labels,
+        },
+        "spec": json.loads(json.dumps(source_revision["spec"])),
+    }
+    metadata = template.setdefault("metadata", {})
+    metadata.pop("name", None)
+    annotations = metadata.setdefault("annotations", {})
+    annotations["lampyr.dev/execution-mode"] = "reuse"
+    annotations["lampyr.dev/idle-timeout"] = "5m"
+    svc_meta = {"name": name, "namespace": namespace}
+    visibility = (
+        source_service.get("metadata", {})
+        .get("labels", {})
+        .get("networking.knative.dev/visibility")
+    )
+    if visibility:
+        svc_meta["labels"] = {"networking.knative.dev/visibility": visibility}
+    return {
+        "apiVersion": "serving.knative.dev/v1",
+        "kind": "Service",
+        "metadata": svc_meta,
+        "spec": {"template": template},
+    }
+
+
+@contextlib.contextmanager
+def lampyr_reuse_server(context, service_name, revision_name, namespace):
+    source_service = json.loads(command(
+        "kubectl", "--context", context, "--namespace", namespace,
+        "get", "services.serving.knative.dev", service_name, "--output", "json",
+    ))
+    source_revision = json.loads(command(
+        "kubectl", "--context", context, "--namespace", namespace,
+        "get", "revisions.serving.knative.dev", revision_name, "--output", "json",
+    ))
+    name = f"scale-reuse-{uuid.uuid4().hex[:24]}"
+    manifest = lampyr_reuse_manifest(source_service, namespace, name, source_revision)
+    created = False
+    try:
+        kubectl_manifest(context, "create", manifest)
+        created = True
+        subprocess.run([
+            "kubectl", "--context", context, "--namespace", namespace,
+            "wait", f"services.serving.knative.dev/{name}",
+            "--for=condition=Ready", "--timeout=300s",
+        ], check=True)
+        deployed = json.loads(command(
+            "kubectl", "--context", context, "--namespace", namespace,
+            "get", "services.serving.knative.dev", name, "--output", "json",
+        ))
+        yield {
+            "name": name,
+            "url": workload_url(deployed["status"]["url"]),
+            "revision": deployed["status"]["latestReadyRevisionName"],
+        }
+    finally:
+        original_error = sys.exc_info()[0] is not None
+        if created:
+            try:
+                kubectl_manifest(
+                    context, "delete", manifest, "--ignore-not-found=true", "--wait=true"
+                )
+            except subprocess.CalledProcessError as error:
+                if not original_error:
+                    raise
+                print(f"warning: Lampyr reuse cleanup failed: {error}", file=sys.stderr)
 
 
 def knative_manifest(image, namespace, name, min_scale=1):
@@ -957,7 +1045,7 @@ def add_metrics(*values):
 
 
 def target_resource_names(target):
-    if target == "lampyr":
+    if target in {"lampyr", "lampyr-reuse"}:
         return (
             "lampyrRouterCPU",
             "lampyrHomeCPU",
@@ -1040,7 +1128,7 @@ def write_report(result, path):
     for scenario in result["scenarios"]:
         client = scenario["client"]
         metrics = scenario["platform"]
-        if scenario["target"] == "lampyr":
+        if scenario["target"] in {"lampyr", "lampyr-reuse"}:
             cpu = add_metrics(
                 metrics["lampyrRouterCPU"], metrics["lampyrHomeCPU"]
             )
@@ -1147,6 +1235,7 @@ def main():
     parser.add_argument("--concurrency", default="1,4,16,64")
     parser.add_argument("--startup-runs", type=int, default=3)
     parser.add_argument("--startup-timeout", default="180s")
+    parser.add_argument("--include-reuse", action="store_true")
     parser.add_argument("--oha", default="build/tools/oha")
     parser.add_argument("--output", default="build/scale-results.json")
     args = parser.parse_args()
@@ -1225,21 +1314,38 @@ def main():
     with baseline_server(
         args.context, args.baseline_image, args.baseline_replicas, args.namespace
     ) as baseline, (
+        lampyr_reuse_server(args.context, args.service, revision, args.namespace)
+        if args.include_reuse else contextlib.nullcontext(None)
+    ) as lampyr_reuse, (
         knative_server(args.knative_context, args.baseline_image, args.namespace)
         if args.knative_context else contextlib.nullcontext(None)
     ) as knative, contextlib.ExitStack() as metrics_forwards:
         metadata["baselineName"] = baseline["name"]
         baseline_url = matching_url(urllib.parse.urlsplit(baseline["url"]), lampyr_url)
         targets = [
-            ("lampyr", lampyr_url.geturl(), args.context, None),
-            ("kubernetes", baseline_url, args.context, None),
+            ("lampyr", lampyr_url.geturl(), args.context, None, revision),
         ]
+        if lampyr_reuse:
+            reuse_host = lampyr_reuse["url"].netloc
+            targets.append((
+                "lampyr-reuse",
+                lampyr_url.geturl(),
+                args.context,
+                reuse_host,
+                lampyr_reuse["revision"],
+            ))
+            metadata["lampyrReuse"] = {
+                "service": lampyr_reuse["name"],
+                "revision": lampyr_reuse["revision"],
+            }
+        targets.append(("kubernetes", baseline_url, args.context, None, revision))
         if knative:
             route = knative["url"]
             native_url = matching_url(knative_ingress or route, lampyr_url)
             targets.append((
                 "knative", native_url, args.knative_context,
                 route.netloc if knative_ingress else None,
+                revision,
             ))
             metadata["knative"] = {
                 "context": args.knative_context,
@@ -1258,24 +1364,24 @@ def main():
             context: metrics_forwards.enter_context(prometheus_server(context))
             for context in dict.fromkeys(target[2] for target in targets)
         }
-        for target, url, context, host in targets:
+        for target, url, context, host, _ in targets:
             if target == "kubernetes":
                 require_running(baseline["process"], "baseline port-forward")
             warm_target(oha, url, **({"host": host} if host else {}))
         warmup_ended = datetime.datetime.now(datetime.timezone.utc).timestamp()
         time.sleep(6)
         for concurrency in concurrencies:
-            for target, url, context, host in targets:
+            for target, url, context, host, target_revision in targets:
                 metrics_endpoint = metrics_endpoints[context]
                 native_revision = knative["revision"] if target == "knative" else None
                 if target == "kubernetes":
                     require_running(baseline["process"], "baseline port-forward")
                 snapshot_queries = metric_queries(
-                    args.namespace, revision, "1s", baseline["name"], 1,
+                    args.namespace, target_revision, "1s", baseline["name"], 1,
                     knative=native_revision,
                 )
                 sample_queries = resource_sample_queries(
-                    args.namespace, revision, baseline["name"], target,
+                    args.namespace, target_revision, baseline["name"], target,
                     knative=native_revision,
                 )
                 for wait_seconds in (0, 5, 5, 5, 5, 5, 5):
@@ -1283,7 +1389,7 @@ def main():
                         time.sleep(wait_seconds)
                     snapshot_time = time.time()
                     before_inventory = resource_inventory(
-                        context, args.namespace, revision, baseline["name"], target,
+                        context, args.namespace, target_revision, baseline["name"], target,
                         knative=native_revision,
                     )
                     before_scrapes = (
@@ -1334,7 +1440,7 @@ def main():
                         continue
                     samples = resource_samples(metrics_endpoint, sample_queries, evaluated)
                     inventory = resource_inventory(
-                        context, args.namespace, revision, baseline["name"], target,
+                        context, args.namespace, target_revision, baseline["name"], target,
                         knative=native_revision,
                     )
                     if (
@@ -1351,7 +1457,7 @@ def main():
                     window = f"{math.ceil(measured_seconds * 1000)}ms"
                     queries = metric_queries(
                         args.namespace,
-                        revision,
+                        target_revision,
                         window,
                         baseline["name"],
                         measured_seconds,
