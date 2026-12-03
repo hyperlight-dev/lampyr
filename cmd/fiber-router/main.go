@@ -48,16 +48,51 @@ func apiClient() (dynamic.Interface, error) {
 	return dynamic.NewForConfig(config)
 }
 
+type routerFlags struct {
+	listen              string
+	routes              string
+	metrics             string
+	acquireTimeout      time.Duration
+	cacheReuseEndpoints bool
+	probe               string
+	probePort           int
+}
+
+func parseFlags(args []string) (routerFlags, error) {
+	return parseFlagsTo(args, os.Stderr)
+}
+
+func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
+	fs := flag.NewFlagSet("fiber-router", flag.ContinueOnError)
+	fs.SetOutput(output)
+	var cfg routerFlags
+	fs.StringVar(&cfg.listen, "listen", ":8080", "HTTP route address")
+	fs.StringVar(&cfg.routes, "routes-dir", "/var/lib/lampyr/routes", "projected route configuration")
+	fs.StringVar(&cfg.metrics, "metrics-listen", ":9090", "Prometheus metrics address; empty disables it")
+	fs.DurationVar(&cfg.acquireTimeout, "acquire-timeout", fiberdintegration.DefaultAcquireTimeout, "how long a request waits for its grant's home, and then for the clone")
+	fs.BoolVar(&cfg.cacheReuseEndpoints, "cache-reuse-endpoints", true, "reuse verified Fiber endpoints between requests without per-request Clone RPCs")
+	fs.StringVar(&cfg.probe, "probe", "", "GET a path from the running local router")
+	fs.IntVar(&cfg.probePort, "probe-port", 8080, "local router port for --probe")
+	if err := fs.Parse(args); err != nil {
+		return routerFlags{}, err
+	}
+	return cfg, nil
+}
+
+func flagExitCode(err error) int {
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
+	return 2
+}
+
 func main() {
-	listen := flag.String("listen", ":8080", "HTTP route address")
-	routes := flag.String("routes-dir", "/var/lib/lampyr/routes", "projected route configuration")
-	metrics := flag.String("metrics-listen", ":9090", "Prometheus metrics address; empty disables it")
-	acquireTimeout := flag.Duration("acquire-timeout", fiberdintegration.DefaultAcquireTimeout, "how long a request waits for its grant's home, and then for the clone")
-	probe := flag.String("probe", "", "GET a path from the running local router")
-	probePort := flag.Int("probe-port", 8080, "local router port for --probe")
-	flag.Parse()
-	if *probe != "" {
-		if err := writeProbeResponse(*probePort, *probe, os.Stdout); err != nil {
+	cfg, err := parseFlags(os.Args[1:])
+	if err != nil {
+		os.Exit(flagExitCode(err))
+	}
+	if cfg.probe != "" {
+		if err := writeProbeResponse(cfg.probePort, cfg.probe, os.Stdout); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -82,17 +117,18 @@ func main() {
 	}
 	router, err := fiberdintegration.NewRouter(&fiberdintegration.CallerGrants{
 		API: client, Issuer: issuerURL, CertFile: callerCertFile, KeyFile: callerKeyFile, CAFile: fiberdCAFile,
-	}, *routes)
+	}, cfg.routes)
 	if err != nil {
 		log.Fatal(err)
 	}
-	if *acquireTimeout <= 0 {
+	if cfg.acquireTimeout <= 0 {
 		router.Close()
 		log.Fatal("-acquire-timeout must be positive")
 	}
-	router.AcquireTimeout = *acquireTimeout
-	if *metrics != "" {
-		metricsServer := &http.Server{Addr: *metrics, Handler: fiberdintegration.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
+	router.AcquireTimeout = cfg.acquireTimeout
+	router.CacheReuseEndpoints = cfg.cacheReuseEndpoints
+	if cfg.metrics != "" {
+		metricsServer := &http.Server{Addr: cfg.metrics, Handler: fiberdintegration.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("metrics listener: %v", err)
@@ -110,12 +146,12 @@ func main() {
 	protocols.SetUnencryptedHTTP2(true)
 	handler := traceRouterHandler(router.Handler())
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, Protocols: protocols}
-	listener, err := net.Listen("tcp", *listen)
+	listener, err := net.Listen("tcp", cfg.listen)
 	if err != nil {
 		router.Close()
 		log.Fatal(err)
 	}
-	log.Printf("Lampyr protocol consumer on %s", *listen)
+	log.Printf("Lampyr protocol consumer on %s", cfg.listen)
 	if err := serve(ctx, listener, server, router); err != nil {
 		shutdownTracing()
 		log.Println(err)

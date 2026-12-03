@@ -118,6 +118,34 @@ func TestTraceRouterHandlerUsesStableServerSpanName(t *testing.T) {
 	t.Fatal("server span was not recorded")
 }
 
+func TestParseFlagsCacheReuseEndpoints(t *testing.T) {
+	cfg, err := parseFlags(nil)
+	if err != nil {
+		t.Fatalf("parseFlags(nil): %v", err)
+	}
+	if !cfg.cacheReuseEndpoints {
+		t.Fatal("default cacheReuseEndpoints = false, want true")
+	}
+
+	cfgOff, err := parseFlags([]string{"--cache-reuse-endpoints=false"})
+	if err != nil {
+		t.Fatalf("parseFlags(--cache-reuse-endpoints=false): %v", err)
+	}
+	if cfgOff.cacheReuseEndpoints {
+		t.Fatal("--cache-reuse-endpoints=false kept cacheReuseEndpoints = true")
+	}
+
+	var helpOut bytes.Buffer
+	_, err = parseFlagsTo([]string{"--help"}, &helpOut)
+	if got := flagExitCode(err); got != 0 {
+		t.Fatalf("flagExitCode(--help) = %d, want 0", got)
+	}
+	_, err = parseFlagsTo([]string{"--unknown-flag"}, &helpOut)
+	if got := flagExitCode(err); got != 2 {
+		t.Fatalf("flagExitCode(--unknown-flag) = %d, want 2", got)
+	}
+}
+
 // order records what a shutdown did, in order.
 type order struct {
 	mu     sync.Mutex
