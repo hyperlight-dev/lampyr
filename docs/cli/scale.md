@@ -34,13 +34,16 @@ ceiling plus 512 MiB. fiberd-k8s-controller makes the Pod's memory limit its
 request too, so the scheduler places the home only on a node with that memory
 free.
 
-The home's Pod also has a 10 GiB ephemeral-storage limit, whatever its Fiber
-limit, and the controller makes that its request too. So every home reserves
-10 GiB of its node's allocatable ephemeral storage, used or not, and a node
-fits at most its allocatable ephemeral storage divided by 10 GiB homes: a node
-with about 100 GB allocatable fits about nine. A home that fits no node stays
-Pending with `Insufficient ephemeral-storage`; give nodes larger disks, or add
-nodes.
+The home's Pod also reserves a flat 2 GiB of ephemeral storage for its zygote
+snapshot, fiberd's working space, and logs. It does not grow with the Fiber
+limit: a home's on-disk footprint is dominated by its one snapshot (about
+260-295 MiB for a Node.js template) and barely changes per Fiber. The
+controller makes that limit its request too, so every home reserves 2 GiB of
+its node's allocatable ephemeral storage, used or not, and a node fits at most
+its allocatable ephemeral storage divided by 2 GiB: a node with about 100 GB
+allocatable fits about forty-six homes, where a flat 10 GiB fit about nine. A
+home that fits no node stays Pending with `Insufficient ephemeral-storage`;
+give nodes larger disks, or add nodes.
 
 The home's CPU is only a request, never a limit, so a home is not throttled and
 may use every CPU its node has free while it restores Fibers. Up to 100 Fibers

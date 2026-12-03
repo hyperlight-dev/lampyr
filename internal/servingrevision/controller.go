@@ -77,6 +77,18 @@ const (
 	maxGrantCeiling = int64(64) << 30
 	// homeMemoryHeadroom is the Pod limit above the ceiling, for fiberd.
 	homeMemoryHeadroom = int64(512) << 20
+	// homeEphemeralStorage is the ephemeral-storage a grant Pod reserves.
+	// A home's on-disk footprint is dominated by its one zygote snapshot
+	// (measured ~260-295 MiB for a Node.js template across live homes),
+	// with grants on tmpfs and per-Fiber scratch and deltas negligible (no
+	// retained deltas even on mature homes) — so the cost is per-template,
+	// not per-Fiber. 2 GiB is about 7x the measured footprint, leaving room
+	// for a larger template, a transient restore and logs, and it replaces
+	// a fixed 10 GiB that made every home reserve a large slice of a node
+	// it never used (lampyr#50). The controller copies the limit to the
+	// request, so this is what the Pod reserves from the scheduler. Revisit
+	// if a parking workload is found to retain per-Fiber snapshots on disk.
+	homeEphemeralStorage = int64(2) << 30
 	// defaultHomeCPU is a grant Pod's CPU request up to defaultMaxFibers,
 	// and maxHomeCPU caps the request above it (homeCPURequest).
 	defaultHomeCPU = "10m"
@@ -744,7 +756,7 @@ func desiredCapacityGrant(
 	ceiling := homeMemoryCeiling(spec.maxFibers)
 	limits := map[string]any{
 		"memory":                    "2Gi",
-		"ephemeral-storage":         "10Gi",
+		"ephemeral-storage":         strconv.FormatInt(homeEphemeralStorage, 10),
 		"hyperlight.dev/hypervisor": int64(1),
 	}
 	// A grant of up to defaultMaxFibers keeps the default memory ceiling.
