@@ -367,9 +367,11 @@ release-disruption-gate service url:
 scale-baseline-image image:
     docker build --tag "$1" --file scripts/fixtures/scale-workload/Dockerfile .
 
-# Compare Lampyr with a Deployment and optionally stock Knative.
+# Compare Lampyr (both fresh and reuse modes by default) with a Deployment and optionally stock Knative.
 [positional-arguments]
-scale-test context service lampyr-url baseline-image duration="30s" concurrency="1,4,16,64" output="build/scale-results.json" knative-context="" knative-ingress-url="" startup-runs="3" startup-timeout="180s": install-oha
+scale-test context service lampyr-url baseline-image duration="30s" concurrency="1,4,16,64" output="build/scale-results.json" knative-context="" knative-ingress-url="" startup-runs="3" startup-timeout="180s" include-reuse="true": install-oha
+    extra=(); \
+    if [[ "${12}" == "true" ]]; then extra+=(--include-reuse); fi; \
     python3 scripts/scale-test.py \
         --context "$1" \
         --service "$2" \
@@ -381,7 +383,8 @@ scale-test context service lampyr-url baseline-image duration="30s" concurrency=
         --knative-context "$8" \
         --knative-ingress-url "$9" \
         --startup-runs "${10}" \
-        --startup-timeout "${11}"
+        --startup-timeout "${11}" \
+        "${extra[@]}"
 
 # Run the repository test suites used in CI.
 test: test-unit test-cli examples-check test-preview-release cli::test cli::test-intent helper::test azure::test kind::test k3d::test test-examples-local test-kind-integration test-k3d-integration test-existing-kind-integration test-knative-portability test-walkthrough

@@ -999,6 +999,49 @@ class ScaleTestTests(unittest.TestCase):
                 for name in result["scenarios"][-1]["platform"]
             ))
 
+    def test_lampyr_reuse_manifest_clones_template_with_reuse_annotations(self):
+        source = {
+            "metadata": {
+                "labels": {"networking.knative.dev/visibility": "cluster-local"}
+            },
+            "spec": {"template": {"spec": {"containerConcurrency": 1}}},
+        }
+        source_rev = {
+            "metadata": {
+                "name": "demo-fixed-rev",
+                "annotations": {
+                    "lampyr.dev/execution-mode": "fresh-per-request",
+                    "lampyr.dev/fiberd-template": "reg/t@sha256:" + "a" * 64,
+                    "serving.knative.dev/creator": "admin",
+                },
+                "labels": {
+                    "serving.knative.dev/service": "demo",
+                    "app": "demo",
+                },
+            },
+            "spec": {"containerConcurrency": 1},
+        }
+        reused = scale.lampyr_reuse_manifest(source, "default", "scale-reuse-1", source_rev)
+        self.assertEqual(
+            reused["metadata"]["labels"]["networking.knative.dev/visibility"],
+            "cluster-local",
+        )
+        template = reused["spec"]["template"]
+        self.assertNotIn("name", template["metadata"])
+        self.assertNotIn("serving.knative.dev/creator", template["metadata"]["annotations"])
+        self.assertEqual(template["metadata"]["labels"], {"app": "demo"})
+        self.assertEqual(
+            template["metadata"]["annotations"]["lampyr.dev/execution-mode"], "reuse"
+        )
+        self.assertEqual(
+            template["metadata"]["annotations"]["lampyr.dev/idle-timeout"], "5m"
+        )
+        self.assertEqual(
+            template["metadata"]["annotations"]["lampyr.dev/fiberd-template"],
+            "reg/t@sha256:" + "a" * 64,
+        )
+        self.assertEqual(template["spec"]["containerConcurrency"], 1)
+
     def test_knative_resources_include_both_containers_without_fiber_router(self):
         queries = scale.resource_sample_queries(
             "team-a", "lampyr-00001", "baseline-owned", "knative", "native-00001"

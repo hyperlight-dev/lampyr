@@ -83,9 +83,11 @@ The runner measures startup three times per target:
 | Deployment | Zero Pods to one Ready Pod; not request-triggered |
 | Knative | Zero replicas to first response |
 
-Images stay cached. The runner then tests warm traffic for 30 seconds at each
-concurrency: 1, 4, 16, and 64. Lampyr's default fresh mode still creates a Fiber
-per request.
+Images stay cached. The runner sends 20 serial warmup requests per target, then
+tests traffic for 30 seconds at each concurrency: 1, 4, 16, and 64.
+`just scale-test` measures both `lampyr` (default fresh mode) and
+`lampyr-reuse` (`execution.mode: reuse`, scaling additional reuse Fibers on
+demand as concurrency increases).
 
 Read `build/scale-results.md` for the comparison and `build/scale-results.json`
 for the full data. Client results come from oha; CPU and memory come from each
