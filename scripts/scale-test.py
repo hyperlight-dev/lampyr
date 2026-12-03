@@ -1326,7 +1326,7 @@ def main():
             ("lampyr", lampyr_url.geturl(), args.context, None, revision),
         ]
         if lampyr_reuse:
-            reuse_host = lampyr_reuse["url"].hostname
+            reuse_host = lampyr_reuse["url"].netloc
             targets.append((
                 "lampyr-reuse",
                 lampyr_url.geturl(),

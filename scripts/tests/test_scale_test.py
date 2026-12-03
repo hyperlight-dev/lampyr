@@ -1042,6 +1042,116 @@ class ScaleTestTests(unittest.TestCase):
         )
         self.assertEqual(template["spec"]["containerConcurrency"], 1)
 
+    def test_include_reuse_uses_reuse_host_and_temporary_revision_metrics(self):
+        reuse = {
+            "name": "scale-reuse-1",
+            "revision": "scale-reuse-1-00001",
+            "url": scale.workload_url("http://scale-reuse-1.default.example.test:8081"),
+        }
+        arguments = (
+            "--include-reuse",
+            "--lampyr-url", "https://example.test:18443/a%2Fb?size=64&value=a%26b",
+        )
+        with self.scenario_environment(
+            [{"router-1": 420}] * 20,
+            [{"container-1": 420}] * 20,
+            arguments=arguments,
+        ) as write, mock.patch.object(
+            scale, "lampyr_reuse_server", return_value=contextlib.nullcontext(reuse)
+        ) as server, mock.patch.object(
+            scale, "warm_target"
+        ) as warm, mock.patch.object(
+            scale,
+            "run_oha",
+            return_value={
+                "summary": {"requestsPerSec": 1},
+                "httpSuccessRate": 1,
+                "successfulLatencyMs": {"p95": 1},
+            },
+        ) as load, mock.patch.object(
+            scale, "metric_queries", wraps=scale.metric_queries
+        ) as queries:
+            scale.main()
+            server.assert_called_once_with("test", "demo", "demo-00001", "default")
+            for execute in (warm, load):
+                self.assertEqual(
+                    [(call.args[1], call.kwargs) for call in execute.call_args_list],
+                    [
+                        ("https://example.test:18443/a%2Fb?size=64&value=a%26b", {}),
+                        (
+                            "https://example.test:18443/a%2Fb?size=64&value=a%26b",
+                            {"host": "scale-reuse-1.default.example.test:8081"},
+                        ),
+                        ("http://localhost/a%2Fb?size=64&value=a%26b", {}),
+                    ],
+                )
+            self.assertEqual(
+                [
+                    (call.args[2], call.args[4])
+                    for call in scale.resource_inventory.call_args_list
+                ],
+                [
+                    ("demo-00001", "lampyr"),
+                    ("demo-00001", "lampyr"),
+                    ("scale-reuse-1-00001", "lampyr-reuse"),
+                    ("scale-reuse-1-00001", "lampyr-reuse"),
+                    ("demo-00001", "kubernetes"),
+                    ("demo-00001", "kubernetes"),
+                ],
+            )
+            query_revisions = [call.args[1] for call in queries.call_args_list]
+            self.assertEqual(
+                query_revisions,
+                [
+                    "demo-00001",
+                    "demo-00001",
+                    "scale-reuse-1-00001",
+                    "scale-reuse-1-00001",
+                    "demo-00001",
+                    "demo-00001",
+                ],
+            )
+            result = write.call_args.args[0]
+            self.assertEqual(
+                [scenario["target"] for scenario in result["scenarios"]],
+                ["lampyr", "lampyr-reuse", "kubernetes"],
+            )
+            self.assertEqual(
+                result["metadata"]["lampyrReuse"],
+                {"service": "scale-reuse-1", "revision": "scale-reuse-1-00001"},
+            )
+
+        oha_payload = json.dumps({
+            "summary": {"requestsPerSec": 1},
+            "statusCodeDistribution": {"200": 20},
+            "errorDistribution": {},
+            "latencyPercentilesSuccessful": {"p50": 0.001, "p95": 0.001, "p99": 0.001},
+        })
+        with mock.patch.object(
+            scale.subprocess, "check_output", return_value=oha_payload
+        ) as check_output:
+            scale.warm_target(
+                "oha",
+                "https://example.test:18443/a%2Fb?size=64&value=a%26b",
+                host="scale-reuse-1.default.example.test:8081",
+            )
+            scale.run_oha(
+                "oha",
+                "https://example.test:18443/a%2Fb?size=64&value=a%26b",
+                "5s",
+                4,
+                host="scale-reuse-1.default.example.test:8081",
+            )
+            for call in check_output.call_args_list:
+                argv = call.args[0]
+                host_idx = argv.index("--host")
+                self.assertEqual(
+                    argv[host_idx + 1], "scale-reuse-1.default.example.test:8081"
+                )
+                self.assertEqual(
+                    argv[-1], "https://example.test:18443/a%2Fb?size=64&value=a%26b"
+                )
+
     def test_knative_resources_include_both_containers_without_fiber_router(self):
         queries = scale.resource_sample_queries(
             "team-a", "lampyr-00001", "baseline-owned", "knative", "native-00001"
