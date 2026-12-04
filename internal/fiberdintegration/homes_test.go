@@ -38,6 +38,7 @@ import (
 	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
@@ -1350,5 +1351,127 @@ func TestAHomeThatNeverConnectsFailsTheCloneAsUnsent(t *testing.T) {
 	_, err = home.Clone(ctx, "token", "", 10*time.Second, nil)
 	if errors.As(err, &unsent) || status.Code(err) != grpccodes.Unimplemented {
 		t.Fatalf("clone on an answering home = %v, want its Unimplemented, not unsent", err)
+	}
+}
+
+type blockingWatchFibersServer struct {
+	grantv1.UnimplementedFibersServer
+	watches atomic.Int32
+}
+
+func (s *blockingWatchFibersServer) Watch(_ *emptypb.Empty, stream grantv1.Fibers_WatchServer) error {
+	s.watches.Add(1)
+	if err := stream.Send(&grantv1.Status{
+		GrantUid: "grant-1",
+		Latest:   &grantv1.Fence{GrantUid: "grant-1", Epoch: 1, Seq: 0},
+	}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func TestHomeConnectionWatchDoesNotBlockGracefulStop(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &blockingWatchFibersServer{}
+	grpcSrv := grpc.NewServer()
+	grantv1.RegisterFibersServer(grpcSrv, srv)
+	go grpcSrv.Serve(listener)
+	t.Cleanup(grpcSrv.Stop)
+
+	rawClient, err := dialHome(listener.Addr().String(), insecure.NewCredentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := &CallerGrants{}
+	conn := &homeConnection{FiberClient: rawClient, grants: grants}
+	t.Cleanup(func() {
+		grants.mu.Lock()
+		_ = conn.close()
+		grants.mu.Unlock()
+	})
+	if got := srv.watches.Load(); got != 0 {
+		t.Fatalf("Watch started before EnsureWatch: %d", got)
+	}
+	conn.EnsureWatch()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, live := conn.WatchSnapshot("grant-1"); live {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, live := conn.WatchSnapshot("grant-1"); !live {
+		t.Fatal("WatchSnapshot never became live")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		grpcSrv.GracefulStop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fiberd GracefulStop hung waiting on open homeConnection Watch stream")
+	}
+}
+
+type stalledWatchReturnClient struct {
+	FiberClient
+	entered chan struct{}
+	unblock chan struct{}
+}
+
+func (c *stalledWatchReturnClient) Watch(ctx context.Context, onStatus func(consumer.Status)) error {
+	onStatus(consumer.Status{
+		GrantUID: "grant-1",
+		Latest:   consumer.Fence{GrantUID: "grant-1", Epoch: 1, Seq: 1},
+		Running:  1,
+	})
+	select {
+	case c.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	// Hold Watch open after cycleCtx expires to simulate a stalled stream return.
+	<-c.unblock
+	return ctx.Err()
+}
+
+func TestWatchSnapshotRejectsExpiredCycleBeforeWatchReturns(t *testing.T) {
+	stalled := &stalledWatchReturnClient{
+		entered: make(chan struct{}, 1),
+		unblock: make(chan struct{}),
+	}
+	t.Cleanup(func() { close(stalled.unblock) })
+	grants := &CallerGrants{}
+	conn := &homeConnection{FiberClient: stalled, grants: grants}
+	t.Cleanup(func() {
+		grants.mu.Lock()
+		_ = conn.close()
+		grants.mu.Unlock()
+	})
+	conn.EnsureWatch()
+	<-stalled.entered
+
+	if _, live := conn.WatchSnapshot("grant-1"); !live {
+		t.Fatal("expected WatchSnapshot to be live while cycleCtx is active")
+	}
+
+	// Expire cycleCtx directly without calling interruptWatchCycle while
+	// Watch remains blocked inside <-c.unblock.
+	conn.statusMu.RLock()
+	cancel := conn.cycleCancel
+	conn.statusMu.RUnlock()
+	cancel()
+
+	if _, live := conn.WatchSnapshot("grant-1"); live {
+		t.Fatal("WatchSnapshot remained live after cycleCtx expired while Watch had not yet returned")
 	}
 }
