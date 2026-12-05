@@ -10,6 +10,7 @@
 //! a park, PARK writes the sandbox to disk, and KILL ends it.
 //!
 //!   lampyr-hluk-helper --template-dir <dir> [--max-restores N] [--warm-pool N]
+//!                      [--metrics-listen ADDR]
 //!                                             (fd 3 = control)
 //!   lampyr-hluk-helper --version              (the snapshot facts, then
 //!                                              the template-dir capability)
@@ -22,6 +23,7 @@ mod bridge;
 mod facts;
 mod fiber;
 mod fleet;
+mod metrics;
 mod nudge;
 mod ports;
 mod protocol;
@@ -57,6 +59,8 @@ struct Args {
     max_restores: usize,
     /// Maximum idle pre-restored sandboxes retained (`0` disables pooling).
     warm_pool: usize,
+    /// Prometheus metrics listener (`:9090` by default; empty or `off` disables).
+    metrics_listen: metrics::MetricsListen,
 }
 
 /// Splits a flag into its name and the value given with `=`, if any, as
@@ -94,6 +98,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut engine = None;
     let mut max_restores = restores::default_limit();
     let mut warm_pool = warm::DEFAULT_MAX_IDLE;
+    let mut metrics_listen = metrics::MetricsListen::Default;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let Some((name, inline)) = flag(&arg) else {
@@ -151,6 +156,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
                         )
                     })?;
             }
+            "metrics-listen" => {
+                let value = value(name, inline, &mut it, "[HOST]:PORT")?;
+                metrics_listen = metrics::parse_listen(&value)?;
+            }
             _ => bail!("unknown argument {arg}"),
         }
     }
@@ -160,6 +169,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
         engine,
         max_restores,
         warm_pool,
+        metrics_listen,
     })
 }
 
@@ -168,6 +178,15 @@ fn refuse(args: &Args) -> Result<()> {
     if let Some(engine) = &args.engine {
         bail!(
             "--engine {engine}: this helper's fibers cannot reach a device engine, so it does not run grants that have one"
+        );
+    }
+    if let Some(port) = args.metrics_listen.explicit_port()
+        && args.port_range.contains(&port)
+    {
+        bail!(
+            "--metrics-listen port {port} overlaps --port-range {}-{}",
+            args.port_range.start(),
+            args.port_range.end()
         );
     }
     Ok(())
@@ -213,26 +232,47 @@ fn main() -> Result<()> {
         let ports = ports::Ports::new(args.port_range.clone())?;
         let snapshot =
             hyperlight_unikraft::load_snapshot(&t.snapshot).context("load the snapshot")?;
-        Ok((t, Arc::new(bindings), ports, snapshot))
+        let fibers_dir = std::env::current_dir()?.join("fibers");
+        let _ = std::fs::remove_dir_all(&fibers_dir);
+        let restores = Restores::new(args.max_restores);
+        let warm_pool = (args.warm_pool > 0 && bindings.is_empty()).then(|| {
+            warm::WarmPool::new(fibers_dir.join("warm"), args.warm_pool, restores.clone())
+        });
+        let metrics_server = match metrics::MetricsServer::start(
+            args.metrics_listen,
+            &args.port_range,
+            warm_pool.clone(),
+        ) {
+            Ok(server) => server,
+            Err(err) => {
+                if let Some(pool) = &warm_pool {
+                    pool.clear();
+                }
+                return Err(err);
+            }
+        };
+        Ok((
+            t,
+            Arc::new(bindings),
+            ports,
+            snapshot,
+            fibers_dir,
+            restores,
+            warm_pool,
+            metrics_server,
+        ))
     });
-    let (template, bindings, ports, snapshot) = match warm {
-        Ok(w) => w,
-        Err(e) => {
-            ctl.say(format!("ERROR warm {e:#}"));
-            return Err(e);
-        }
-    };
+    let (template, bindings, ports, snapshot, fibers_dir, restores, warm_pool, _metrics_server) =
+        match warm {
+            Ok(w) => w,
+            Err(e) => {
+                ctl.say(format!("ERROR warm {e:#}"));
+                return Err(e);
+            }
+        };
     ctl.say(format!("READY {}", facts::line()));
 
-    // Fibers' own directories, under the helper's working directory, which
-    // fiberd makes per grant.
-    // fiberd ends a helper with SIGKILL, so a previous one's are cleared here.
-    let fibers_dir = std::env::current_dir()?.join("fibers");
-    let _ = std::fs::remove_dir_all(&fibers_dir);
     let mut fleet = Fleet::default();
-    let restores = Restores::new(args.max_restores);
-    let warm_pool = (args.warm_pool > 0 && bindings.is_empty())
-        .then(|| warm::WarmPool::new(fibers_dir.join("warm"), args.warm_pool, restores.clone()));
     // fiberd times its first CLONE after READY, the probe, to size the
     // deadlines it gives the rest, so the probe never waits for a slot.
     let mut probe = true;
@@ -376,6 +416,7 @@ fn main() -> Result<()> {
     // End every fiber so each removes its endpoint and its directory, and
     // give them a moment to, since the process takes the rest with it.
     fleet.shutdown(SHUTDOWN_GRACE);
+    drop(_metrics_server);
     if let Some(pool) = &warm_pool {
         pool.clear();
     }
@@ -418,8 +459,8 @@ mod tests {
     fn every_flag_takes_one_or_two_dashes_and_a_value_after_an_equals_or_a_space() {
         for dashes in ["-", "--"] {
             for line in [
-                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4",
-                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4",
+                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4 {d}metrics-listen 127.0.0.1:9100",
+                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4 {d}metrics-listen=127.0.0.1:9100",
             ] {
                 let line = line.replace("{d}", dashes);
                 let parsed = args(&line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
@@ -428,10 +469,19 @@ mod tests {
                 assert_eq!(parsed.engine.as_deref(), Some("/e"), "{line}");
                 assert_eq!(parsed.max_restores, 3, "{line}");
                 assert_eq!(parsed.warm_pool, 4, "{line}");
+                assert_eq!(
+                    parsed.metrics_listen,
+                    metrics::MetricsListen::Explicit("127.0.0.1:9100".parse().unwrap()),
+                    "{line}"
+                );
             }
         }
-        let zero = args("--template-dir /t --warm-pool 0").unwrap();
+        let zero = args("--template-dir /t --warm-pool 0 --metrics-listen off").unwrap();
         assert_eq!(zero.warm_pool, 0);
+        assert_eq!(zero.metrics_listen, metrics::MetricsListen::Disabled);
+        let overlap =
+            args("--template-dir /t --port-range 9000-9100 --metrics-listen :9090").unwrap();
+        assert!(refuse(&overlap).is_err());
     }
 
     #[test]

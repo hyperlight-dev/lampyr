@@ -99,6 +99,53 @@ clones miss once several start at once, and the clone then fails rather than
 waits. [Fiberd#97](https://github.com/Azure/fiberd/pull/97) sizes the default
 from a probe clone instead.
 
+## Warm sandbox pool
+
+For templates without service bindings, `lampyr-hluk-helper` retains up to
+`--warm-pool` (default `8`, `0` disables) pre-restored `AppSandbox` instances
+instead of destroying the KVM VM and unmapping guest memory after every fresh
+`KILL`.
+
+```mermaid
+flowchart TD
+accTitle: Warm sandbox pool lifecycle in lampyr-hluk-helper
+accDescr: A fresh CLONE checks out an idle pre-restored VM when available or cold-boots a new VM, serves traffic until KILL, reserves a background reset before answering EXITED when capacity and memory allow, and restores the VM in place back to the base snapshot.
+    Clone["CLONE arrives"] --> Take{"Idle warm slot ready\n(or finishes within 250 ms)?"}
+    Take -- "Yes (hit)" --> Prep["Write /run/fiberd incarnation + payload\nSet PORT & LAMPYR_FIBER_ID\nExec guest command"]
+    Take -- "No (miss)" --> Cold["Cold boot from template snapshot\nClaim free port (evict warm slot if full)"]
+    Prep --> Serve["Serve Fiber traffic"]
+    Cold --> Serve
+    Serve --> End{"PARK or KILL?"}
+    End -- "PARK" --> Parked["Write park delta + saved port\nNever pooled (RESUME evicts warm port)"]
+    End -- "KILL" --> Check{"Pool has capacity &\ncgroup working set < 75%?"}
+    Check -- "No (pressure_skip / full)" --> DropExit["Drop VM, port, and scratch dir\nSend EXITED to fiberd"]
+    Check -- "Yes" --> Reserve["Reserve background reset\nSend EXITED to fiberd"]
+    Reserve --> Reset["Clear /run/fiberd\nAppSandbox::restore(base_snapshot)"]
+    Reset --> Idle["Park in idle pool (ready)\n15s TTL · yields on RESUME, burst, or pressure"]
+    Idle -->|"CLONE checkout"| Prep
+    Idle -->|"15s TTL / >=75% working set / RESUME"| Drop["Drop VM, port, and scratch dir"]
+```
+
+Key invariants:
+
+- **Per-request isolation:** `AppSandbox::restore` resets guest memory and vCPU
+  state to the pre-application snapshot and reseeds kernel and userspace RNG
+  before the next `Exec::Guest` starts, while `write_incarnation` replaces
+  `/run/fiberd/incarnation` and `/run/fiberd/payload` and updates `PORT` and
+  `LAMPYR_FIBER_ID`.
+- **Foreground priority:** background resets take opportunistic restore slots
+  that `RESUME` preempts immediately and a waiting `CLONE` preempts after up to
+  250 ms, while warm checkouts (`Outcome::WarmHit`) do not dilute the
+  cold-restore queue estimate.
+- **Port and memory safety:** `RESUME` and narrow-range cold `CLONE`s evict
+  warm slots holding a needed port, checkout verifies the host port is still
+  unbound, and the reaper drains idle slots after 15 seconds or when the grant
+  cgroup's non-reclaimable working set (`memory.current - inactive_file`)
+  reaches 75% of `memory.high` / `memory.max` (or memory PSI `some avg10 >= 5%`).
+- **Metrics:** the helper serves `lampyr_helper_warm_slots`,
+  `lampyr_helper_warm_slot_limit`, and `lampyr_helper_warm_pool_events_total`
+  on `:9090/metrics` (`--metrics-listen`; see [Observability](../observability.md)).
+
 ## Bounded restores
 
 Fiberd's hyperlight backend does not cap concurrent restores (only its gVisor
