@@ -175,6 +175,25 @@ check_reported_url() {
   done
 }
 
+wait_service_certificate() {
+  local hostname=$1
+  for _ in $(seq 1 180); do
+    if kubectl --context "$context" get certificates.cert-manager.io \
+      --namespace default --output json |
+      jq -e --arg hostname "$hostname" '
+        any(.items[]?;
+          ((.spec.dnsNames // []) | index($hostname))
+          and any(.status.conditions[]?;
+            .type == "Ready" and .status == "True"))
+      ' >/dev/null; then
+      return
+    fi
+    sleep 1
+  done
+  echo "Exact Service certificate did not become ready for $hostname" >&2
+  exit 1
+}
+
 public_url="https://hello-nodejs.default.localhost"
 if [[ "$https_port" != 443 ]]; then
   public_url+=":$https_port"
@@ -203,6 +222,8 @@ if ! kubectl --context "$context" get revisions.serving.knative.dev \
   exit 1
 fi
 
+wait_service_certificate hello-nodejs.default.localhost
+
 response=$(curl --fail --silent --show-error --insecure \
   --retry 10 \
   --retry-all-errors \
@@ -219,10 +240,12 @@ sed -i 's/^name: hello-nodejs$/name: hello-internal/' "$internal/lampyr.yaml"
 deployed=$("$repo_root/build/ly" deploy --context "$context" \
   --image "localhost:$registry_port/ci/hello-internal:${GITHUB_SHA:-local}" "$internal")
 check_reported_url "$deployed" "$internal" 'http://hello-internal.default.svc.cluster.local'
-code=$(curl --silent --show-error --insecure --output "$project/internal-response" \
-  --write-out '%{http_code}' \
-  "https://hello-internal.default.localhost:$https_port/test")
-[[ "$code" == 404 ]]
+if curl --fail --silent --show-error --insecure \
+  --output "$project/internal-response" \
+  "https://hello-internal.default.localhost:$https_port/test"; then
+  echo "Internal Service was reachable through external ingress" >&2
+  exit 1
+fi
 kubectl --context "$context" run hostname-exposure-probe --restart=Never \
   --image=busybox:1.37.0 --command -- sh -ec \
   'wget -qO- http://hello-nodejs.default.svc.cluster.local/test; wget -qO- http://hello-internal.default.svc.cluster.local/test'
@@ -237,9 +260,11 @@ deployed=$("$repo_root/build/ly" deploy --context "$context" --image "$image" "$
 check_reported_url "$deployed" "$service" 'http://hello-nodejs.default.svc.cluster.local'
 [[ $(kubectl --context "$context" get ksvc hello-nodejs \
   -o jsonpath='{.status.url}') == http://hello-nodejs.default.svc.cluster.local ]]
-code=$(curl --silent --show-error --insecure --output /dev/null \
-  --write-out '%{http_code}' "https://hello-nodejs.default.localhost:$https_port/test")
-[[ "$code" == 404 ]]
+if curl --fail --silent --show-error --insecure --output /dev/null \
+  "https://hello-nodejs.default.localhost:$https_port/test"; then
+  echo "Unexposed Service remained reachable through external ingress" >&2
+  exit 1
+fi
 
 # A label outside the last-applied configuration must also be removed.
 kubectl --context "$context" annotate ksvc hello-nodejs kubectl.kubernetes.io/last-applied-configuration-
@@ -247,6 +272,7 @@ printf 'apiVersion: lampyr.dev/v1alpha1\nkind: Workspace\ningress:\n  services: 
   > "$project/lampyr.workspace.yaml"
 deployed=$("$repo_root/build/ly" deploy --context "$context" --image "$image" "$service")
 check_reported_url "$deployed" "$service" "$public_url"
+wait_service_certificate hello-nodejs.default.localhost
 curl --fail --silent --show-error --insecure \
   "https://hello-nodejs.default.localhost:$https_port/test" | grep -Fq 'hello from Hyperlight edge'
 [[ $(kubectl --context "$context" get revisions.serving.knative.dev \
