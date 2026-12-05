@@ -5,9 +5,11 @@ description: Scrape fiber-router's Prometheus metrics.
 
 # Observability
 
-fiber-router serves Prometheus metrics on port 9090 at `/metrics`. Every
-series is labelled with the Revision's `namespace` and `revision`. A Revision's
-series are removed when its route goes away.
+fiber-router and each Home Pod's `lampyr-hluk-helper` serve Prometheus metrics
+on port 9090 at `/metrics`. Every router series is labelled with the Revision's
+`namespace` and `revision`, and Prometheus attaches the same `namespace` and
+`revision` labels from Home Pod metadata when scraping `lampyr-hluk-helper`. A
+Revision's router series are removed when its route goes away.
 
 ## Install the optional add-on
 
@@ -76,12 +78,15 @@ Lampyr and Kubernetes comparisons.
 | `lampyr_router_reuse_slot_limit` | gauge | Maximum reuse slots permitted by the Revision's currently selected CapacityGrant home. |
 | `lampyr_router_shed_total` | counter | Requests the Revision's home refused, with a 503 and `Retry-After`: it was already running `fibers.max` Fibers, or it was under memory or task-limit (pids) pressure, or it still refused the request for now when its acquire deadline would pass: its clone rate limit, or its helper restoring so many Fibers that a new one couldn't start within the request's deadline. A request whose client went away first is counted as `canceled` in `lampyr_router_fiber_acquire_seconds` instead. fiberd-k8s-controller refusing for now to name the Revision's home also gets a 503 with `Retry-After`, but is not counted. |
 | `lampyr_router_clone_retries_total` | counter | Clones the router tried again within the request's acquire deadline, by `reason`: `rate_limit` after waiting out the home's clone rate limit, `restores_busy` after waiting 250ms to 1s when the home's helper was restoring too many Fibers to start one more in time, or `home_unreachable` after asking for the grant's homes again when the Clone reached no home, as when a rollout replaced the grant's Pod. A request that still gets no Fiber is counted where it fails, as a shed or an error. |
+| `lampyr_helper_warm_slots` | gauge | Warm VM pool sandboxes in the Home Pod's helper, by `state`: `idle` (pre-restored and ready for `CLONE`), `restoring` (resetting in place after `KILL`), or `draining` (dropping an expired, pressured, or port-evicted slot). |
+| `lampyr_helper_warm_slot_limit` | gauge | Maximum idle sandboxes configured for the helper's warm VM pool (`--warm-pool`, `0` when disabled or when the template declares service bindings). |
+| `lampyr_helper_warm_pool_events_total` | counter | Cumulative warm VM pool events in the Home Pod's helper, by `event`: `hit` (checked out a pre-restored VM), `miss` (fell back to cold boot), `ready` (completed an in-place reset into `idle`), or `pressure_skip` (skipped or drained a warm slot at >=75% cgroup working set or elevated memory PSI). |
 
 ## Use another Prometheus installation
 
-The platform NetworkPolicy only admits ingress traffic to fiber-router, so a
-scraper needs a policy of its own. With the Prometheus Operator running in a
-`monitoring` namespace:
+The platform NetworkPolicies block direct ingress to fiber-router and Home Pods,
+so an external scraper needs policies and monitors of its own. With the
+Prometheus Operator running in a `monitoring` namespace:
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -93,6 +98,26 @@ spec:
   podSelector:
     matchLabels:
       app: fiber-router
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lampyr-home-metrics
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      lampyr.dev/home: "true"
   policyTypes:
     - Ingress
   ingress:
@@ -118,6 +143,46 @@ spec:
       app: fiber-router
   podMetricsEndpoints:
     - port: metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: lampyr-helper
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - default
+  selector:
+    matchLabels:
+      lampyr.dev/home: "true"
+  podMetricsEndpoints:
+    - relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_phase]
+          regex: Running
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_container_init]
+          regex: "false"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_container_name]
+          regex: fiberd
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_container_port_number]
+          regex: "8484|"
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_ip]
+          regex: (.+)
+          action: keep
+        - sourceLabels: [__meta_kubernetes_pod_ip]
+          regex: ([^:]+)
+          targetLabel: __address__
+          replacement: $1:9090
+        - sourceLabels: [__meta_kubernetes_pod_ip]
+          regex: (.+:.+)
+          targetLabel: __address__
+          replacement: "[$1]:9090"
+        - sourceLabels: [__meta_kubernetes_pod_label_serving_knative_dev_revision]
+          targetLabel: revision
 ```
 
 To look without Prometheus:
@@ -128,7 +193,7 @@ curl -s localhost:9090/metrics | grep '^lampyr_router_'
 ```
 
 On a CNI that doesn't enforce NetworkPolicy, any Pod in the cluster can read
-these metrics, and with them the namespace and Revision names.
+router and helper metrics, and with them the namespace and Revision names.
 
 ## Export request traces
 

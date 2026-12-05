@@ -410,10 +410,17 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
     // ambient CI host cgroup utilization so warm pooling is deterministic.
     let mut helper = Helper::start_with_env(
         &template,
-        &["--port-range=19991-19991"],
+        &["--port-range=19991-19991", "--metrics-listen=127.0.0.1:0"],
         &[("LAMPYR_HELPER_WARM_IGNORE_CGROUP", "1")],
     );
     assert!(helper.line().starts_with("READY "));
+    let metrics_addr: std::net::SocketAddr = helper
+        .log()
+        .lines()
+        .find_map(|line| line.strip_prefix("helper: metrics listening on "))
+        .expect("helper did not log metrics address before READY")
+        .parse()
+        .unwrap();
 
     let a = runs.path().join("a");
     let payload = "hello, fiber";
@@ -574,6 +581,49 @@ fn a_fiber_reads_its_own_incarnation_and_payload() {
     );
     helper.send("KILL g/7/5");
     assert_eq!(helper.reply(), "EXITED g/7/5 exit:137");
+
+    let ready_deadline = std::time::Instant::now() + LINE_TIMEOUT;
+    while helper
+        .log()
+        .matches("helper: warm slot 19991 ready")
+        .count()
+        < 3
+    {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "third warm reset on 19991 did not become ready; log:\n{}",
+            helper.log()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut mconn = std::net::TcpStream::connect(metrics_addr).unwrap();
+    std::io::Write::write_all(
+        &mut mconn,
+        b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    let mut scraped = String::new();
+    std::io::Read::read_to_string(&mut mconn, &mut scraped).unwrap();
+    assert!(
+        scraped.contains("lampyr_helper_warm_slots{state=\"idle\"} 1\n"),
+        "{scraped}"
+    );
+    assert!(
+        scraped.contains("lampyr_helper_warm_slot_limit 8\n"),
+        "{scraped}"
+    );
+    assert!(
+        scraped.contains("lampyr_helper_warm_pool_events_total{event=\"hit\"} 2\n"),
+        "{scraped}"
+    );
+    assert!(
+        scraped.contains("lampyr_helper_warm_pool_events_total{event=\"miss\"} 1\n"),
+        "{scraped}"
+    );
+    assert!(
+        scraped.contains("lampyr_helper_warm_pool_events_total{event=\"ready\"} 3\n"),
+        "{scraped}"
+    );
 
     // RESUME must evict the warm slot holding port 19991 so the parked
     // fiber reclaims its saved port on a single-port helper.

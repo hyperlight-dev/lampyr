@@ -157,6 +157,18 @@ pub struct WarmStats {
     pub pressure_skips: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmMetricsSnapshot {
+    pub idle_slots: usize,
+    pub restoring_slots: usize,
+    pub draining_slots: usize,
+    pub slot_limit: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub ready: u64,
+    pub pressure_skips: u64,
+}
+
 struct Inner {
     root: PathBuf,
     max_idle: usize,
@@ -228,6 +240,29 @@ impl WarmPool {
             misses: self.inner.misses.load(Ordering::Relaxed),
             ready: self.inner.ready.load(Ordering::Relaxed),
             pressure_skips: self.inner.pressure_skips.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn metrics_snapshot(&self) -> WarmMetricsSnapshot {
+        let (idle_slots, restoring_slots, draining_slots, closed) = {
+            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                state.idle.len(),
+                state.restoring.len(),
+                state.draining_ports.len(),
+                state.closed,
+            )
+        };
+        let stats = self.stats();
+        WarmMetricsSnapshot {
+            idle_slots,
+            restoring_slots,
+            draining_slots,
+            slot_limit: if closed { 0 } else { self.inner.max_idle },
+            hits: stats.hits,
+            misses: stats.misses,
+            ready: stats.ready,
+            pressure_skips: stats.pressure_skips,
         }
     }
 

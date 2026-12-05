@@ -383,10 +383,17 @@ mod tests {
                 .as_array()
                 .unwrap();
             assert!(
-                matchers.iter().all(|matcher| matcher
+                matchers.iter().any(|matcher| matcher
                     .as_str()
                     .unwrap()
                     .contains("lampyr_router_requests_in_flight")),
+                "{variable}"
+            );
+            assert!(
+                matchers.iter().any(|matcher| matcher
+                    .as_str()
+                    .unwrap()
+                    .contains("lampyr_helper_warm_slot_limit")),
                 "{variable}"
             );
         }
@@ -407,6 +414,23 @@ mod tests {
         assert_eq!(
             query["seriesNameFormat"],
             "{{namespace}}/{{revision}} {{code}}"
+        );
+        for panel_name in ["Warm VM pool slots", "Warm VM pool activity"] {
+            assert!(
+                dashboard["spec"]["panels"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|panel| panel["spec"]["display"]["name"] == panel_name),
+                "missing Perses panel {panel_name}"
+            );
+        }
+        assert!(
+            objects.iter().any(|object| {
+                object["kind"] == "NetworkPolicy"
+                    && object["metadata"]["name"] == "lampyr-observability-scrape-homes"
+            }),
+            "missing Home Pod Prometheus scrape NetworkPolicy"
         );
     }
 

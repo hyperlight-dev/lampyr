@@ -27,7 +27,8 @@
             "spec": {
               "labelName": "namespace",
               "matchers": [
-                "lampyr_router_requests_in_flight"
+                "lampyr_router_requests_in_flight",
+                "lampyr_helper_warm_slot_limit"
               ]
             }
           },
@@ -49,7 +50,8 @@
             "spec": {
               "labelName": "revision",
               "matchers": [
-                "lampyr_router_requests_in_flight{namespace=~\"$namespace\"}"
+                "lampyr_router_requests_in_flight{namespace=~\"$namespace\"}",
+                "lampyr_helper_warm_slot_limit{namespace=~\"$namespace\"}"
               ]
             }
           },
@@ -244,6 +246,85 @@
                   "spec": {
                     "query": "sum by (namespace,revision,code)(rate(lampyr_router_request_duration_seconds_count{namespace=~\"$namespace\",revision=~\"$revision\"}[1m]))",
                     "seriesNameFormat": "{{namespace}}/{{revision}} {{code}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "14": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Warm VM pool slots"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "mode": "list",
+                "position": "bottom"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "query": "sum by (state)(lampyr_helper_warm_slots{namespace=~\"$namespace\",revision=~\"$revision\"})",
+                    "seriesNameFormat": "{{state}} slots"
+                  }
+                }
+              }
+            },
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "query": "sum(lampyr_helper_warm_slot_limit{namespace=~\"$namespace\",revision=~\"$revision\"})",
+                    "seriesNameFormat": "slot limit"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "15": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Warm VM pool activity"
+          },
+          "plugin": {
+            "kind": "TimeSeriesChart",
+            "spec": {
+              "legend": {
+                "mode": "list",
+                "position": "bottom"
+              },
+              "yAxis": {
+                "format": {
+                  "unit": "ops/sec"
+                }
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "TimeSeriesQuery",
+              "spec": {
+                "plugin": {
+                  "kind": "PrometheusTimeSeriesQuery",
+                  "spec": {
+                    "query": "sum by (event)(rate(lampyr_helper_warm_pool_events_total{namespace=~\"$namespace\",revision=~\"$revision\"}[1m]))",
+                    "seriesNameFormat": "{{event}}"
                   }
                 }
               }
@@ -743,6 +824,24 @@
               "height": 6,
               "content": {
                 "$ref": "#/spec/panels/12"
+              }
+            },
+            {
+              "x": 0,
+              "y": 14,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/14"
+              }
+            },
+            {
+              "x": 12,
+              "y": 14,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/15"
               }
             }
           ]
