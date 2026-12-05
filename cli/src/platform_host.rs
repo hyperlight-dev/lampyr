@@ -1061,6 +1061,13 @@ pub(crate) mod tests {
             }
         })))
         .unwrap();
+        validate_settings(&platform_settings(json!({
+            "tls":{
+                "mode":"issuer",
+                "issuerRef":{"name":"corporate.ca"}
+            }
+        })))
+        .unwrap();
         let error = validate_settings(&platform_settings(json!({
             "tls":{
                 "mode":"issuer",
@@ -1099,6 +1106,14 @@ pub(crate) mod tests {
             }
         });
         validate_settings(&platform_settings(acme.clone())).unwrap();
+        let mut dns01 = acme.clone();
+        dns01["tls"]["solver"] = json!({"dns01":{"azureDNS":{"hostedZoneName":"example.com"}}});
+        assert!(
+            validate_settings(&platform_settings(dns01))
+                .unwrap_err()
+                .to_string()
+                .contains("HTTP-01")
+        );
         let mut missing_service = acme;
         missing_service.as_object_mut().unwrap().remove("service");
         assert!(
@@ -1139,7 +1154,11 @@ pub(crate) mod tests {
         assert!(validate_install_inputs(&trusted_single_label).is_err());
         assert!(validate_install_inputs(&settings("localhost")).is_ok());
         let mut valid_acme = settings("apps.example.com");
-        valid_acme["ingress"] = json!({"tls":{"mode":"acme","email":"platform@example.com"}});
+        valid_acme["ingress"] = json!({"tls":{
+            "mode":"acme",
+            "email":"platform@example.com",
+            "solver":{"http01":{"ingress":{"serviceType":"ClusterIP"}}}
+        }});
         assert!(validate_install_inputs(&valid_acme).is_ok());
         let mut invalid_ingress = settings("apps.example.com");
         invalid_ingress["ingress"] = json!({"tls":{"mode":"acmee"}});

@@ -1517,6 +1517,16 @@ mod tests {
         let mut first = json!({});
         keep_platform_inputs(&mut first, &json!({}));
         assert_eq!(first, json!({}));
+
+        let mut service_update = json!({
+            "ingress":{"service":{"annotations":{"example.dev/profile":"private"}}}
+        });
+        keep_platform_inputs(&mut service_update, &given);
+        assert_eq!(service_update["ingress"]["tls"], given["ingress"]["tls"]);
+        assert_eq!(
+            service_update["ingress"]["service"]["annotations"]["example.dev/profile"],
+            "private"
+        );
     }
 
     #[test]

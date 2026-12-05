@@ -2519,6 +2519,47 @@ metadata: {name: lampyr-grant-homes, namespace: default}
     }
 
     #[test]
+    fn acme_account_secret_uses_the_created_namespace_without_claiming_customer_state() {
+        let name = acme_account_secret_name("0123456789abcdef0123456789abcdef").unwrap();
+        let before = json!({"items":[{
+            "metadata":{"name":name,"namespace":"customer","uid":"customer"}
+        }]});
+        let after = json!({"items":[
+            {"metadata":{"name":name,"namespace":"customer","uid":"customer"}},
+            {"metadata":{"name":name,"namespace":"cert-manager","uid":"created"}}
+        ]});
+        assert_eq!(
+            new_secret_location(&before, &after, &name).unwrap(),
+            Some(("cert-manager".into(), name))
+        );
+    }
+
+    #[test]
+    fn tls_secret_inventory_preserves_prior_generations() {
+        let mut inventory = vec![json!({
+            "apiVersion":"v1",
+            "kind":"Secret",
+            "metadata":{
+                "name":"old-tls",
+                "namespace":"default",
+                "annotations":{"lampyr.dev/ingress-tls":"true"}
+            }
+        })];
+        record_tls_secret_inventory(&mut inventory, &[("default".into(), "current-tls".into())])
+            .unwrap();
+        assert!(
+            inventory
+                .iter()
+                .any(|item| item["metadata"]["name"] == "old-tls")
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|item| item["metadata"]["name"] == "current-tls")
+        );
+    }
+
+    #[test]
     fn external_service_tls_matches_the_selected_issuer_and_generation() {
         let services = vec![json!({
             "metadata":{"name":"app","namespace":"default"},
