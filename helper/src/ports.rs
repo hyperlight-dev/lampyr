@@ -169,7 +169,7 @@ pub fn test_port() -> Claim {
 /// either would fail the ownership check (`Listeners::of`) later on. One
 /// family at a time, since a dual-stack `[::]` conflicts with `0.0.0.0`.
 /// A host without IPv6 has nothing listening there.
-fn unbound(port: u16) -> bool {
+pub(crate) fn unbound(port: u16) -> bool {
     if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
         return false;
     }

@@ -70,13 +70,21 @@ struct Inner {
 /// burst's thousand, which would each take the lock only to wait again.
 type Turn = Arc<Condvar>;
 
+type PreemptFn = Arc<dyn Fn() + Send + Sync>;
+
+struct Running {
+    id: u64,
+    at: Instant,
+    preempt: Option<PreemptFn>,
+}
+
 #[derive(Default)]
 struct State {
     next: u64,
     /// The waiting restores, in arrival order.
     queue: VecDeque<(u64, Turn)>,
     /// When each restore holding a slot took it.
-    running: Vec<(u64, Instant)>,
+    running: Vec<Running>,
     /// How long a restore takes, once one has said.
     estimate: Option<Duration>,
     /// How many waiters are asleep on their turn: a test that frees a slot
@@ -88,8 +96,11 @@ struct State {
 /// How a restore that held a slot ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Its app listened: its time is a sample.
+    /// Its app listened after a cold or resumed restore: its time is a sample.
     Ready,
+    /// It started from an already-restored warm slot: free the slot without
+    /// diluting the cold-restore estimate that bounds bursts beyond the pool.
+    WarmHit,
     /// Its deadline passed first: its time is a lower bound.
     TimedOut,
     /// It failed or was killed: its time says nothing.
@@ -144,9 +155,19 @@ impl Restores {
         let mut s = self.lock();
         let id = s.next;
         s.next += 1;
-        let idle = s.running.is_empty() && s.queue.is_empty();
+        let fg_started: Vec<Instant> = s
+            .running
+            .iter()
+            .filter(|r| r.preempt.is_none())
+            .map(|r| r.at)
+            .collect();
+        let idle = fg_started.is_empty() && s.queue.is_empty();
         if probe {
-            s.running.push((id, Instant::now()));
+            s.running.push(Running {
+                id,
+                at: Instant::now(),
+                preempt: None,
+            });
             return Ok(Ticket {
                 restores: self.clone(),
                 id,
@@ -157,13 +178,12 @@ impl Restores {
         }
         if let Some(estimate) = s.estimate.filter(|_| !idle) {
             let now = Instant::now();
-            let started: Vec<Instant> = s.running.iter().map(|&(_, at)| at).collect();
-            let wait = slot_wait(now, self.0.limit, &started, s.queue.len(), estimate);
+            let wait = slot_wait(now, self.0.limit, &fg_started, s.queue.len(), estimate);
             if until.saturating_duration_since(now) < wait + estimate {
                 return Err(format!(
                     "{BUSY} {} restores running and {} queued, about {estimate:?} each: \
                      too many for the deadline",
-                    s.running.len(),
+                    fg_started.len(),
                     s.queue.len()
                 ));
             }
@@ -181,11 +201,41 @@ impl Restores {
 
     fn release(&self, id: u64, outcome: Outcome) {
         let mut s = self.lock();
-        if let Some(i) = s.running.iter().position(|&(held, _)| held == id) {
-            let (_, started) = s.running.swap_remove(i);
-            s.estimate = next_estimate(s.estimate, started.elapsed(), outcome);
+        if let Some(i) = s.running.iter().position(|r| r.id == id) {
+            let ended = s.running.swap_remove(i);
+            if ended.preempt.is_none() {
+                s.estimate = next_estimate(s.estimate, ended.at.elapsed(), outcome);
+            }
         }
         s.wake_head(self.0.limit);
+    }
+
+    /// Claim an uncontended restore slot for opportunistic background work
+    /// (such as resetting a warm sandbox after `EXITED`). Returns `None`
+    /// whenever foreground restores are queued or all slots are busy, and
+    /// invokes `preempt` when a foreground waiter needs the slot back.
+    pub fn try_background_preemptible(&self, preempt: PreemptFn) -> Option<Slot> {
+        let mut s = self.lock();
+        if !s.queue.is_empty() || s.running.len() >= self.0.limit {
+            return None;
+        }
+        let id = s.next;
+        s.next += 1;
+        s.running.push(Running {
+            id,
+            at: Instant::now(),
+            preempt: Some(preempt),
+        });
+        Some(Slot {
+            restores: self.clone(),
+            id,
+            outcome: Outcome::Failed,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn try_background(&self) -> Option<Slot> {
+        self.try_background_preemptible(Arc::new(|| {}))
     }
 
     /// A waiter leaves the queue. Only the head's leaving lets another
@@ -207,7 +257,8 @@ impl State {
     /// take a slot is always woken: a waiter that has not waited yet
     /// misses the signal, but looks before it waits.
     fn wake_head(&self, limit: usize) {
-        if self.running.len() < limit
+        let can_preempt = self.running.iter().any(|r| r.preempt.is_some());
+        if (self.running.len() < limit || can_preempt)
             && let Some((_, turn)) = self.queue.front()
         {
             turn.notify_one();
@@ -265,7 +316,20 @@ impl Ticket {
     /// queue's lock whenever the waiter wakes, so a KILL followed by
     /// Waker::wake is never missed; it must only read, as every
     /// restore's admission waits on that lock meanwhile.
-    pub fn wait(mut self, until: Instant, mut cancelled: impl FnMut() -> bool) -> Waited {
+    #[cfg(test)]
+    pub fn wait(self, until: Instant, cancelled: impl FnMut() -> bool) -> Waited {
+        self.wait_preempting(until, Duration::ZERO, cancelled)
+    }
+
+    /// Wait for a slot until `until`, preempting any running background
+    /// resets once the head waiter has waited `preempt_after` (clamped to
+    /// half the remaining budget).
+    pub fn wait_preempting(
+        mut self,
+        until: Instant,
+        preempt_after: Duration,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Waited {
         let restores = self.restores.clone();
         if self.holding {
             self.holding = false;
@@ -276,14 +340,17 @@ impl Ticket {
             });
         }
         let limit = restores.0.limit;
+        let arrived = Instant::now();
+        let grace = preempt_after.min(until.saturating_duration_since(arrived) / 2);
+        let preempt_at = arrived + grace;
         let mut s = restores.lock();
         loop {
             if cancelled() {
                 return Waited::Cancelled;
             }
             let now = Instant::now();
-            if s.queue.front().is_some_and(|(head, _)| *head == self.id) && s.running.len() < limit
-            {
+            let is_head = s.queue.front().is_some_and(|(head, _)| *head == self.id);
+            if is_head && s.running.len() < limit {
                 s.queue.pop_front();
                 // One that waited may no longer have time for a restore,
                 // by the estimate the restores that finished meanwhile
@@ -296,7 +363,11 @@ impl Ticket {
                          and a restore takes about {estimate:?}"
                     ));
                 }
-                s.running.push((self.id, now));
+                s.running.push(Running {
+                    id: self.id,
+                    at: now,
+                    preempt: None,
+                });
                 // Another slot may be free for the next in line.
                 s.wake_head(limit);
                 return Waited::Slot(Slot {
@@ -310,13 +381,42 @@ impl Ticket {
                     "{BUSY} the deadline passed while waiting for one of {limit} restore slots"
                 ));
             }
+            let mut step = until - now;
+            if is_head {
+                let preemptible: Vec<PreemptFn> =
+                    s.running.iter().filter_map(|r| r.preempt.clone()).collect();
+                if !preemptible.is_empty() {
+                    if now >= preempt_at {
+                        drop(s);
+                        for preempt in preemptible {
+                            preempt();
+                        }
+                        s = restores.lock();
+                        if cancelled() {
+                            return Waited::Cancelled;
+                        }
+                        let after = Instant::now();
+                        if s.queue.front().is_some_and(|(head, _)| *head == self.id)
+                            && s.running.len() < limit
+                        {
+                            continue;
+                        }
+                        if after >= until {
+                            continue;
+                        }
+                        step = (until - after).min(Duration::from_millis(10));
+                    } else {
+                        step = step.min(preempt_at - now);
+                    }
+                }
+            }
             #[cfg(test)]
             {
                 s.asleep += 1;
             }
             s = self
                 .turn
-                .wait_timeout(s, until - now)
+                .wait_timeout(s, step)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
             #[cfg(test)]
@@ -384,7 +484,7 @@ fn slot_wait(
 /// estimate rises instead of staying at the speed of quieter times.
 fn next_estimate(estimate: Option<Duration>, took: Duration, outcome: Outcome) -> Option<Duration> {
     match (estimate, outcome) {
-        (_, Outcome::Failed) => estimate,
+        (_, Outcome::Failed | Outcome::WarmHit) => estimate,
         (None, Outcome::Ready) => Some(took.min(FIRST_SAMPLE_CAP)),
         (None, Outcome::TimedOut) if took >= TIMEOUT_SEED_FLOOR => Some(took.min(FIRST_SAMPLE_CAP)),
         (None, Outcome::TimedOut) => None,
@@ -417,6 +517,21 @@ mod tests {
 
     fn with_estimate(r: &Restores, e: Duration) {
         r.lock().estimate = Some(e);
+    }
+
+    #[test]
+    fn a_warm_hit_frees_its_slot_without_diluting_the_cold_estimate() {
+        let r = Restores::new(1);
+        with_estimate(&r, Duration::from_millis(250));
+        for _ in 0..10 {
+            take(&r).finish(Outcome::WarmHit);
+        }
+        let _busy = take(&r);
+        let err = r
+            .admit(Instant::now() + Duration::from_millis(100), false)
+            .err()
+            .expect("warm hits diluted cold estimate below 100ms");
+        assert!(err.starts_with(BUSY), "{err}");
     }
 
     #[test]
@@ -812,5 +927,86 @@ mod tests {
         // A faster restore lowers it, by a fifth of the difference.
         let lowered = next_estimate(Some(SECOND), Duration::ZERO, Outcome::Ready).unwrap();
         assert_eq!(lowered, Duration::from_millis(800));
+    }
+
+    #[test]
+    fn a_background_reset_never_causes_admit_to_refuse_a_foreground_restore() {
+        let r = Restores::new(1);
+        with_estimate(&r, Duration::from_millis(200));
+        let _bg = r.try_background().expect("background slot");
+        let until = Instant::now() + Duration::from_millis(250);
+        assert!(
+            r.admit(until, false).is_ok(),
+            "background reset must not cause admit to refuse a foreground restore"
+        );
+    }
+
+    #[test]
+    fn a_foreground_waiter_preempts_a_slow_background_reset() {
+        let r = Restores::new(1);
+        let preempted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&preempted);
+        let bg_slot = Arc::new(Mutex::new(None));
+        let slot_holder = Arc::clone(&bg_slot);
+        let slot = r
+            .try_background_preemptible(Arc::new(move || {
+                flag.store(true, Ordering::SeqCst);
+                let _ = slot_holder.lock().unwrap().take();
+            }))
+            .expect("background slot");
+        *bg_slot.lock().unwrap() = Some(slot);
+
+        let until = Instant::now() + Duration::from_secs(5);
+        let ticket = r.admit(until, false).unwrap();
+        let started = Instant::now();
+        let got = ticket.wait_preempting(until, Duration::from_millis(30), || false);
+        assert!(matches!(got, Waited::Slot(_)));
+        assert!(preempted.load(Ordering::SeqCst));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "foreground wait took {:?} instead of preempting promptly",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_head_wakes_the_next_waiter_to_preempt_background_reset() {
+        let r = Restores::new(1);
+        let bg_slot = Arc::new(Mutex::new(None));
+        let slot_holder = Arc::clone(&bg_slot);
+        let slot = r
+            .try_background_preemptible(Arc::new(move || {
+                let _ = slot_holder.lock().unwrap().take();
+            }))
+            .expect("background slot");
+        *bg_slot.lock().unwrap() = Some(slot);
+
+        let until = Instant::now() + Duration::from_secs(5);
+        let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let head = r.admit(until, false).unwrap();
+        let waker = head.waker();
+        let next = r.admit(until, false).unwrap();
+
+        let head_flag = Arc::clone(&cancelled_flag);
+        let head_thread = thread::spawn(move || {
+            head.wait_preempting(until, Duration::from_secs(2), || {
+                head_flag.load(Ordering::SeqCst)
+            })
+        });
+        let next_thread =
+            thread::spawn(move || next.wait_preempting(until, Duration::ZERO, || false));
+
+        r.until_asleep(2);
+        let started = Instant::now();
+        cancelled_flag.store(true, Ordering::SeqCst);
+        waker.wake();
+
+        assert!(matches!(head_thread.join().unwrap(), Waited::Cancelled));
+        assert!(matches!(next_thread.join().unwrap(), Waited::Slot(_)));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "next waiter took {:?} to wake and preempt after head cancelled",
+            started.elapsed()
+        );
     }
 }
