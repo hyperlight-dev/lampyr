@@ -160,6 +160,37 @@ func (c *cancelBoundConn) Close() error {
 	return c.Conn.Close()
 }
 
+type writeTrackedWriter struct {
+	http.ResponseWriter
+	failed *atomic.Bool
+}
+
+func (wt *writeTrackedWriter) Unwrap() http.ResponseWriter {
+	return wt.ResponseWriter
+}
+
+func (wt *writeTrackedWriter) Flush() {
+	if f, ok := wt.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (wt *writeTrackedWriter) Write(p []byte) (int, error) {
+	n, err := wt.ResponseWriter.Write(p)
+	if err != nil {
+		wt.failed.Store(true)
+	}
+	return n, err
+}
+
+func (wt *writeTrackedWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := wt.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	return hj.Hijack()
+}
+
 func (h *WebSocketHandler) http1Transport() http.RoundTripper {
 	if h.Transport != nil {
 		return h.Transport
@@ -350,18 +381,6 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			svcProxy.Transport = h.http1Transport()
 		}
 		svcProxy.FlushInterval = -1
-		if h.BaseCtx != nil {
-			baseCtx := h.BaseCtx
-			svcProxy.ModifyResponse = func(resp *http.Response) error {
-				if resp.StatusCode == http.StatusSwitchingProtocols {
-					if conn, ok := resp.Body.(io.ReadWriteCloser); ok {
-						stop := context.AfterFunc(baseCtx, func() { _ = conn.Close() })
-						resp.Body = &cancelBoundBody{ReadWriteCloser: conn, stop: stop}
-					}
-				}
-				return nil
-			}
-		}
 		svcClientCtx := request.Context()
 		svcReqCtx := traceCtx
 		var svcDeadline time.Time
@@ -371,7 +390,40 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			svcReqCtx, cancelSvc = context.WithDeadline(svcReqCtx, svcDeadline)
 			defer cancelSvc()
 		}
+		var svcWriteFailed atomic.Bool
+		var svcUpgraded atomic.Bool
+		svcRC := http.NewResponseController(w)
+		if !svcDeadline.IsZero() {
+			_ = svcRC.SetWriteDeadline(svcDeadline.Add(2 * time.Second))
+			defer func() {
+				if !svcWriteFailed.Load() && !svcUpgraded.Load() {
+					_ = svcRC.SetWriteDeadline(time.Time{})
+				}
+			}()
+		}
+		svcProxy.ModifyResponse = func(resp *http.Response) error {
+			if resp.StatusCode == http.StatusSwitchingProtocols {
+				svcUpgraded.Store(true)
+				if !svcDeadline.IsZero() {
+					_ = svcRC.SetWriteDeadline(time.Time{})
+				}
+				if h.BaseCtx != nil {
+					if conn, ok := resp.Body.(io.ReadWriteCloser); ok {
+						stop := context.AfterFunc(h.BaseCtx, func() { _ = conn.Close() })
+						resp.Body = &cancelBoundBody{ReadWriteCloser: conn, stop: stop}
+					}
+				}
+				return nil
+			}
+			if !svcDeadline.IsZero() {
+				_ = svcRC.SetWriteDeadline(svcDeadline)
+			}
+			return nil
+		}
 		svcProxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+			if !svcDeadline.IsZero() {
+				_ = svcRC.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			}
 			if !svcDeadline.IsZero() && svcClientCtx.Err() == nil && (errors.Is(svcReqCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(svcDeadline)) {
 				http.Error(w, "upstream service timed out", http.StatusGatewayTimeout)
 				return
@@ -390,8 +442,11 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		}
 		defer stopClient()
 		svcWriter := w
+		if !svcDeadline.IsZero() {
+			svcWriter = &writeTrackedWriter{ResponseWriter: svcWriter, failed: &svcWriteFailed}
+		}
 		if h.BaseCtx != nil && isWSUpgrade {
-			svcWriter = &hijackBoundWriter{ResponseWriter: w, baseCtx: h.BaseCtx}
+			svcWriter = &hijackBoundWriter{ResponseWriter: svcWriter, baseCtx: h.BaseCtx}
 		}
 		svcProxy.ServeHTTP(svcWriter, request.WithContext(svcReqCtx))
 		return
@@ -471,6 +526,18 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	defer stopClient()
 	defer cancelProxy()
 
+	var downstreamWriteFailed atomic.Bool
+	var revUpgraded atomic.Bool
+	revRC := http.NewResponseController(w)
+	if !effectiveDeadline.IsZero() {
+		_ = revRC.SetWriteDeadline(effectiveDeadline.Add(2 * time.Second))
+		defer func() {
+			if !downstreamWriteFailed.Load() && !revUpgraded.Load() {
+				_ = revRC.SetWriteDeadline(time.Time{})
+			}
+		}()
+	}
+
 	defer func() {
 		if failure := recover(); failure != nil {
 			if failure == http.ErrAbortHandler {
@@ -528,12 +595,18 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			headersSent.Store(true)
 			recordedStatus = response.StatusCode
 			if response.StatusCode == http.StatusSwitchingProtocols {
+				revUpgraded.Store(true)
+				if !effectiveDeadline.IsZero() {
+					_ = revRC.SetWriteDeadline(time.Time{})
+				}
 				lease.OnWebSocketSwitch()
 				if conn, ok := response.Body.(io.ReadWriteCloser); ok {
 					observed := observeWSBody(conn, &upgradeCopyFailed)
 					stop := context.AfterFunc(proxyBaseCtx, func() { _ = observed.Close() })
 					response.Body = &cancelBoundBody{ReadWriteCloser: observed, stop: stop}
 				}
+			} else if !effectiveDeadline.IsZero() {
+				_ = revRC.SetWriteDeadline(effectiveDeadline)
 			}
 			if _, present := response.Header["Content-Type"]; !present {
 				w.Header()["Content-Type"] = nil
@@ -546,6 +619,9 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			if idleOnly && !headersSent.Load() && !wasRead() && fiberdintegration.IsCachedPoolMiss(err) {
 				needsReverify = true
 				return
+			}
+			if !effectiveDeadline.IsZero() {
+				_ = revRC.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			}
 			if errors.Is(proxyBaseCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(effectiveDeadline) {
 				if lease.AllowConcurrent {
@@ -567,8 +643,11 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
 		}
 		revWriter := w
+		if !effectiveDeadline.IsZero() {
+			revWriter = &writeTrackedWriter{ResponseWriter: revWriter, failed: &downstreamWriteFailed}
+		}
 		if isWSUpgrade {
-			revWriter = &hijackBoundWriter{ResponseWriter: w, baseCtx: proxyBaseCtx}
+			revWriter = &hijackBoundWriter{ResponseWriter: revWriter, baseCtx: proxyBaseCtx}
 		}
 		proxy.ServeHTTP(revWriter, proxyReq)
 		return needsReverify

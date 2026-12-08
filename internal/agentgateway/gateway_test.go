@@ -1484,6 +1484,91 @@ func TestWave3ConfigDurationOrderProbeExtProcRecvAndWSDrain(t *testing.T) {
 	if err := wsh.Wait(waitCtx); err != nil {
 		t.Fatalf("expected WebSocketHandler.Wait to finish once BaseCtx closed hijacked Service WebSocket: %v", err)
 	}
+
+	// 4. Stalled downstream TCP client on a large non-upgrade response must not hold Fiber lease past deadline.
+	bigChunk := strings.Repeat("X", 4<<20)
+	bigRouter, bigFC := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, bigChunk)
+	}))
+	bigTable := NewTable()
+	bigTable.Replace([]RouteRule{{
+		ID:         "stalled-downstream",
+		External:   true,
+		PathPrefix: "/",
+		Timeout:    80 * time.Millisecond,
+		Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+	}})
+	bigSrv := httptest.NewServer(&WebSocketHandler{Router: bigRouter, Table: bigTable})
+	t.Cleanup(bigSrv.Close)
+
+	rawConn, err := net.Dial("tcp", strings.TrimPrefix(bigSrv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	if tcpConn, ok := rawConn.(*net.TCPConn); ok {
+		_ = tcpConn.SetReadBuffer(1024)
+	}
+	_, _ = io.WriteString(rawConn, "GET /big HTTP/1.1\r\nHost: localhost\r\nX-Lampyr-Route-Id: stalled-downstream\r\n\r\n")
+
+	relDeadline := time.Now().Add(700 * time.Millisecond)
+	released := false
+	for time.Now().Before(relDeadline) {
+		bigFC.mu.Lock()
+		n := len(bigFC.released)
+		bigFC.mu.Unlock()
+		if n == 1 {
+			released = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !released {
+		t.Fatal("stalled downstream reader held Fiber lease past route write deadline")
+	}
+
+	// 5. H2C timeout through WebSocketHandler must still deliver clean HTTP 504 (not RST_STREAM).
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetHTTP1(true)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2cLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slowH2CUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(time.Second):
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(slowH2CUpstream.Close)
+	h2cTable := NewTable()
+	h2cTable.Replace([]RouteRule{{
+		ID:         "h2c-timeout",
+		External:   true,
+		PathPrefix: "/",
+		Timeout:    60 * time.Millisecond,
+		Splits:     []WeightedSplit{{ServiceHost: strings.TrimPrefix(slowH2CUpstream.URL, "http://"), Percent: 100}},
+	}})
+	h2cSrv := &http.Server{Handler: &WebSocketHandler{Router: bigRouter, Table: h2cTable}, Protocols: h2cProtocols}
+	go func() { _ = h2cSrv.Serve(h2cLis) }()
+	t.Cleanup(func() { _ = h2cSrv.Close() })
+
+	onlyH2C := new(http.Protocols)
+	onlyH2C.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{Transport: &http.Transport{Protocols: onlyH2C}, Timeout: 2 * time.Second}
+	h2cReq, _ := http.NewRequest(http.MethodGet, "http://"+h2cLis.Addr().String()+"/slow-h2c", nil)
+	h2cReq.Header.Set("X-Lampyr-Route-Id", "h2c-timeout")
+	h2cResp, err := h2cClient.Do(h2cReq)
+	if err != nil {
+		t.Fatalf("H2C timeout request reset stream instead of returning 504: %v", err)
+	}
+	_ = h2cResp.Body.Close()
+	if h2cResp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("H2C timeout status = %d, want 504", h2cResp.StatusCode)
+	}
 }
 
 

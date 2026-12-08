@@ -500,7 +500,7 @@ func writeSelfSignedCert(t *testing.T, dir, prefix, dnsName string) (string, str
 
 func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker not installed")
+		t.Fatalf("docker is required for agentgateway_e2e: %v", err)
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, "ok:"+r.Host+":"+r.Header.Get("X-Chosen"))
