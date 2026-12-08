@@ -365,17 +365,20 @@ func (c *Controller) Sync(ctx context.Context) error {
 	var toMarkPending []pendingIngress
 
 	opts := c.Options
+	var defaultCertHosts []string
 	if fileExists(c.DefaultCert) && fileExists(c.DefaultKey) {
 		opts.DefaultCert = c.DefaultCert
 		opts.DefaultKey = c.DefaultKey
+		defaultCertHosts = parseCertFileHosts(c.DefaultCert, c.DefaultKey)
 	} else {
-		cert, key, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
+		cert, key, fbHosts, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
 		if transientErr != nil {
 			return transientErr
 		}
 		if ok {
 			opts.DefaultCert = cert
 			opts.DefaultKey = key
+			defaultCertHosts = dedupeTLSNames(fbHosts)
 			activeCertDirs[dirName] = true
 		}
 	}
@@ -418,7 +421,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 			addRule(r)
 		}
 		sniTLS = append(sniTLS, tlsEntries...)
-		if !redirectRulesCoveredByTLS(ingRules, hasDefaultTLS, tlsEntries) {
+		if !redirectRulesCoveredByTLS(ingRules, defaultCertHosts, tlsEntries) {
 			toMarkPending = append(toMarkPending, pendingIngress{
 				ing:     &ing,
 				reason:  "TLSNotReady",
@@ -669,58 +672,53 @@ func (c *Controller) kourierControllerActive(ctx context.Context) bool {
 	return true
 }
 
-func redirectRulesCoveredByTLS(rules []RouteRule, hasDefaultTLS bool, tlsEntries []SNITLS) bool {
-	if hasDefaultTLS {
-		return true
+func parseCertFileHosts(certPath, keyPath string) []string {
+	certBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil
 	}
-	var extTLS []SNITLS
+	keyBytes, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil
+	}
+	pair, err := tls.X509KeyPair(certBytes, keyBytes)
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, dns := range leaf.DNSNames {
+		if trimmed := strings.TrimSpace(dns); trimmed != "" && trimmed != "*" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		if cn := strings.TrimSpace(leaf.Subject.CommonName); cn != "" && cn != "*" && strings.Contains(cn, ".") && !strings.ContainsAny(cn, " \t/") {
+			out = append(out, cn)
+		}
+	}
+	return dedupeTLSNames(out)
+}
+
+func redirectRulesCoveredByTLS(rules []RouteRule, defaultCertHosts []string, tlsEntries []SNITLS) bool {
+	availCertHosts := slices.Clone(defaultCertHosts)
 	for _, te := range tlsEntries {
-		if !te.InternalOnly {
-			extTLS = append(extTLS, te)
+		if !te.InternalOnly && strings.TrimSpace(te.Hostname) != "" {
+			availCertHosts = append(availCertHosts, te.Hostname)
 		}
 	}
 	for _, r := range rules {
 		if !r.External || !r.HTTPRedirect {
 			continue
 		}
-		if len(extTLS) == 0 {
+		if len(availCertHosts) == 0 || len(r.Hostnames) == 0 {
 			return false
 		}
-		if len(r.Hostnames) == 0 {
-			hasCatchAllCert := false
-			for _, te := range extTLS {
-				if te.Hostname == "" {
-					hasCatchAllCert = true
-					break
-				}
-			}
-			if !hasCatchAllCert {
-				return false
-			}
-			continue
-		}
 		for _, rh := range r.Hostnames {
-			rn := strings.ToLower(strings.TrimSpace(rh))
-			covered := false
-			for _, te := range extTLS {
-				tn := strings.ToLower(strings.TrimSpace(te.Hostname))
-				if tn == "" {
-					covered = true
-					break
-				}
-				if rn == "*" || strings.HasPrefix(rn, "*.") {
-					if tn == rn {
-						covered = true
-						break
-					}
-					continue
-				}
-				if x509WildcardMatches(tn, rn) {
-					covered = true
-					break
-				}
-			}
-			if !covered {
+			if !certCoversRequestedHost(availCertHosts, rh) {
 				return false
 			}
 		}
@@ -1322,12 +1320,11 @@ func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 	return !hasExternalCatchAll
 }
 
-func (c *Controller) syncFallbackKourierTLS(ctx context.Context) (string, string, string, error, bool) {
+func (c *Controller) syncFallbackKourierTLS(ctx context.Context) (string, string, []string, string, error, bool) {
 	if c.CertsDir == "" {
-		return "", "", "", nil, false
+		return "", "", nil, "", nil, false
 	}
-	certPath, keyPath, _, dirName, transientErr, ok := c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
-	return certPath, keyPath, dirName, transientErr, ok
+	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
 }
 
 func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string) (string, string, []string, string, error, bool) {

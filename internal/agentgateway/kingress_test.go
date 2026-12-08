@@ -1867,6 +1867,68 @@ func TestWave8ExplicitTLSHostMismatchProbeTimeoutAndNumericServicePortValidation
 	case <-time.After(600 * time.Millisecond):
 		t.Fatal("waitAgentgatewayReady hung past ProbeWaitTimeout when HTTPClient.Timeout == 0")
 	}
+
+	// 5. DefaultCert covering *.example.com must NOT mark a redirected Ingress for custom.example.net Ready!
+	defCert, defKey := generateTestCert(t, "*.example.com")
+	defCertFile := filepath.Join(dir, "def.crt")
+	defKeyFile := filepath.Join(dir, "def.key")
+	if err := os.WriteFile(defCertFile, defCert, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defKeyFile, defKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unmatchedDefIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "redir-unmatched-default", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"custom.example.net"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	matchedDefIng := unmatchedDefIng.DeepCopy()
+	matchedDefIng.Name = "redir-matched-default"
+	matchedDefIng.Spec.Rules[0].Hosts = []string{"app.example.com"}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(unmatchedDefIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(matchedDefIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.DefaultCert = defCertFile
+	ctrl.DefaultKey = defKeyFile
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotUnmatched, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-unmatched-default", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curUnmatched netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotUnmatched.Object, &curUnmatched)
+	if curUnmatched.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-unmatched-default marked Ready under *.example.com default cert: %+v", curUnmatched.Status)
+	}
+	gotMatched, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-matched-default", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curMatched netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotMatched.Object, &curMatched)
+	if !curMatched.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-matched-default should be Ready under *.example.com default cert: %+v", curMatched.Status)
+	}
 }
 
 
