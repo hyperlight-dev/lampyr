@@ -1,0 +1,719 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+package agentgateway
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// IngressClass is the Knative ingress.class value handled by Lampyr's
+// agentgateway control plane. KourierIngressClass is also accepted so
+// existing Knative configurations and tests continue to reconcile cleanly.
+const (
+	IngressClass        = "lampyr.ingress.networking.knative.dev"
+	KourierIngressClass = "kourier.ingress.networking.knative.dev"
+
+	PublicServiceDomain  = "lampyr-gateway.lampyr-system.svc.cluster.local"
+	PrivateServiceDomain = "lampyr-gateway-internal.lampyr-system.svc.cluster.local"
+	ConfigProbeHost      = "lampyr-config-probe.internal"
+
+	retiredRouteGrace = 60 * time.Second
+)
+
+// WeightedSplit is one Revision or Kubernetes Service target within a route rule.
+type WeightedSplit struct {
+	Namespace     string
+	Revision      string
+	ServiceHost   string
+	H2C           bool
+	Percent       int
+	AppendHeaders map[string]string
+}
+
+// RouteRule describes one matched HTTP route and its weighted Revision targets.
+type RouteRule struct {
+	ID           string
+	External     bool
+	HTTPRedirect bool
+	Hostnames    []string
+	PathPrefix   string
+	Headers      map[string]string
+	Append       map[string]string
+	RewriteHost  string
+	Splits       []WeightedSplit
+	Timeout      time.Duration
+	H2C          bool
+}
+
+// SelectSplit chooses one Revision target according to Knative split weights.
+func (rule *RouteRule) SelectSplit() (WeightedSplit, bool) {
+	if len(rule.Splits) == 0 {
+		return WeightedSplit{}, false
+	}
+	if len(rule.Splits) == 1 {
+		return rule.Splits[0], true
+	}
+	total := 0
+	for _, split := range rule.Splits {
+		w := split.Percent
+		if w < 0 {
+			w = 0
+		}
+		total += w
+	}
+	if total <= 0 {
+		return rule.Splits[0], true
+	}
+	pick := rand.IntN(total)
+	acc := 0
+	for _, split := range rule.Splits {
+		if split.Percent <= 0 {
+			continue
+		}
+		acc += split.Percent
+		if pick < acc {
+			return split, true
+		}
+	}
+	return rule.Splits[len(rule.Splits)-1], true
+}
+
+func cloneRouteRule(rule RouteRule) RouteRule {
+	rule.Hostnames = slices.Clone(rule.Hostnames)
+	if rule.Headers != nil {
+		hdrs := make(map[string]string, len(rule.Headers))
+		for k, v := range rule.Headers {
+			hdrs[k] = v
+		}
+		rule.Headers = hdrs
+	}
+	if rule.Append != nil {
+		app := make(map[string]string, len(rule.Append))
+		for k, v := range rule.Append {
+			app[k] = v
+		}
+		rule.Append = app
+	}
+	if rule.Splits != nil {
+		splits := make([]WeightedSplit, len(rule.Splits))
+		for i, sp := range rule.Splits {
+			if sp.AppendHeaders != nil {
+				sa := make(map[string]string, len(sp.AppendHeaders))
+				for k, v := range sp.AppendHeaders {
+					sa[k] = v
+				}
+				sp.AppendHeaders = sa
+			}
+			splits[i] = sp
+		}
+		rule.Splits = splits
+	}
+	return rule
+}
+
+type retiredRule struct {
+	rule      RouteRule
+	expiresAt time.Time
+}
+
+// Table stores the active route rules indexed by content-addressed route ID
+// for ext_proc and WebSocket handlers, retaining superseded IDs briefly so
+// requests matched before agentgateway finishes hot-reloading still resolve.
+type Table struct {
+	mu      sync.RWMutex
+	rules   map[string]RouteRule
+	retired map[string]retiredRule
+}
+
+func NewTable() *Table {
+	return &Table{
+		rules:   make(map[string]RouteRule),
+		retired: make(map[string]retiredRule),
+	}
+}
+
+func (t *Table) Replace(rules []RouteRule) {
+	now := time.Now()
+	next := make(map[string]RouteRule, len(rules))
+	for _, rule := range rules {
+		next[rule.ID] = cloneRouteRule(rule)
+	}
+	t.mu.Lock()
+	for id, old := range t.rules {
+		if _, kept := next[id]; !kept {
+			t.retired[id] = retiredRule{
+				rule:      old,
+				expiresAt: now.Add(retiredRouteGrace),
+			}
+		}
+	}
+	for id, entry := range t.retired {
+		if _, active := next[id]; active || !now.Before(entry.expiresAt) {
+			delete(t.retired, id)
+		}
+	}
+	t.rules = next
+	t.mu.Unlock()
+}
+
+func (t *Table) Lookup(id string) (RouteRule, bool) {
+	t.mu.RLock()
+	rule, ok := t.rules[id]
+	if !ok {
+		if entry, found := t.retired[id]; found && time.Now().Before(entry.expiresAt) {
+			rule, ok = entry.rule, true
+		}
+	}
+	t.mu.RUnlock()
+	if !ok {
+		return RouteRule{}, false
+	}
+	return cloneRouteRule(rule), true
+}
+
+// StableRouteID derives a deterministic, NUL-delimited content-addressed route
+// identifier so neither hyphenated namespace/name pairs nor rule reordering can
+// alias two distinct routes to the same ID.
+func StableRouteID(kind, namespace, name string, rule RouteRule) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%t\x00%s\x00%s\x00%d\x00%t\x00",
+		kind, namespace, name, rule.External, rule.HTTPRedirect, rule.PathPrefix, rule.RewriteHost, rule.Timeout, rule.H2C)
+	hosts := slices.Clone(rule.Hostnames)
+	slices.Sort(hosts)
+	for _, host := range hosts {
+		_, _ = fmt.Fprintf(h, "h:%s\x00", host)
+	}
+	writeSortedMap(h, "m", rule.Headers)
+	writeSortedMap(h, "a", rule.Append)
+	for _, split := range rule.Splits {
+		_, _ = fmt.Fprintf(h, "s:%s\x00%s\x00%s\x00%t:%d\x00", split.Namespace, split.Revision, split.ServiceHost, split.H2C, split.Percent)
+		writeSortedMap(h, "sa", split.AppendHeaders)
+	}
+	sum := hex.EncodeToString(h.Sum(nil))[:20]
+	return fmt.Sprintf("lampyr-%s-%s", kind, sum)
+}
+
+func writeSortedMap(h interface{ Write([]byte) (int, error) }, tag string, m map[string]string) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		_, _ = fmt.Fprintf(h, "%s:%s=%s\x00", tag, k, m[k])
+	}
+}
+
+// ConfigGeneration hashes rendered config bytes into a short probe token.
+func ConfigGeneration(rendered []byte) string {
+	sum := sha256.Sum256(rendered)
+	return hex.EncodeToString(sum[:8])
+}
+
+// SNITLS holds a TLS certificate/key pair for an optional SNI hostname set.
+type SNITLS struct {
+	Name     string
+	Hostname string
+	CertFile string
+	KeyFile  string
+}
+
+// ConfigOptions configures the standalone agentgateway YAML document.
+type ConfigOptions struct {
+	AdminAddr       string
+	StatsAddr       string
+	ReadinessAddr   string
+	HTTPPort        int
+	HTTPSPort       int
+	InternalPort    int
+	ExtProcAddr     string
+	WebSocketAddr   string
+	RouterProbeAddr string
+	DefaultCert     string
+	DefaultKey      string
+	ExtraTLS        []SNITLS
+	Generation      string
+}
+
+func (o ConfigOptions) withDefaults() ConfigOptions {
+	if o.AdminAddr == "" {
+		o.AdminAddr = "127.0.0.1:15000"
+	}
+	if o.StatsAddr == "" {
+		o.StatsAddr = "0.0.0.0:15020"
+	}
+	if o.ReadinessAddr == "" {
+		o.ReadinessAddr = "0.0.0.0:15021"
+	}
+	if o.HTTPPort == 0 {
+		o.HTTPPort = 8080
+	}
+	if o.HTTPSPort == 0 {
+		o.HTTPSPort = 8443
+	}
+	if o.InternalPort == 0 {
+		o.InternalPort = 8090
+	}
+	if o.ExtProcAddr == "" {
+		o.ExtProcAddr = "127.0.0.1:18080"
+	}
+	if o.WebSocketAddr == "" {
+		o.WebSocketAddr = "127.0.0.1:18081"
+	}
+	if o.RouterProbeAddr == "" {
+		o.RouterProbeAddr = "127.0.0.1:18090"
+	}
+	return o
+}
+
+// RenderConfig produces a deterministic standalone agentgateway YAML config.
+func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
+	opts = opts.withDefaults()
+	hasDefaultTLS := opts.DefaultCert != "" && opts.DefaultKey != ""
+	hasTLS := hasDefaultTLS || len(opts.ExtraTLS) > 0
+
+	gateways := map[string]any{
+		"external-http": map[string]any{
+			"port":     opts.HTTPPort,
+			"protocol": "HTTP",
+		},
+		"internal-http": map[string]any{
+			"port":     opts.InternalPort,
+			"protocol": "HTTP",
+		},
+	}
+	if hasTLS {
+		if len(opts.ExtraTLS) == 0 {
+			gateways["external-https"] = map[string]any{
+				"port":     opts.HTTPSPort,
+				"protocol": "HTTPS",
+				"tls": map[string]any{
+					"cert": opts.DefaultCert,
+					"key":  opts.DefaultKey,
+				},
+			}
+		} else {
+			listeners := make([]any, 0, len(opts.ExtraTLS)+1)
+			for _, sni := range opts.ExtraTLS {
+				listener := map[string]any{
+					"name":     sni.Name,
+					"protocol": "HTTPS",
+					"tls": map[string]any{
+						"cert": sni.CertFile,
+						"key":  sni.KeyFile,
+					},
+				}
+				if sni.Hostname != "" {
+					listener["hostname"] = sni.Hostname
+				}
+				listeners = append(listeners, listener)
+			}
+			if hasDefaultTLS {
+				listeners = append(listeners, map[string]any{
+					"name":     "default-tls",
+					"protocol": "HTTPS",
+					"tls": map[string]any{
+						"cert": opts.DefaultCert,
+						"key":  opts.DefaultKey,
+					},
+				})
+			}
+			gateways["external-https"] = map[string]any{
+				"port":      opts.HTTPSPort,
+				"listeners": listeners,
+			}
+		}
+	}
+
+	sorted := slices.Clone(rules)
+	slices.SortFunc(sorted, func(a, b RouteRule) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	routes := make([]any, 0, len(sorted)*3+1)
+	if opts.Generation != "" {
+		routes = append(routes, map[string]any{
+			"name":      "lampyr-config-gen",
+			"gateways":  []string{"internal-http"},
+			"hostnames": []string{ConfigProbeHost},
+			"matches": []any{
+				map[string]any{"path": map[string]any{"pathPrefix": "/__lampyr_config_gen/" + opts.Generation + "/"}},
+			},
+			"backends": []any{map[string]any{
+				"weight": 1,
+				"host":   opts.RouterProbeAddr,
+			}},
+		})
+	}
+	for _, rule := range sorted {
+		attached := []string{"internal-http"}
+		redirectHTTP := false
+		if rule.External {
+			if hasTLS {
+				if rule.HTTPRedirect {
+					attached = []string{"external-https", "internal-http"}
+					redirectHTTP = true
+				} else {
+					attached = []string{"external-http", "external-https", "internal-http"}
+				}
+			} else {
+				attached = []string{"external-http", "internal-http"}
+			}
+		}
+		pathPrefix := rule.PathPrefix
+		if pathPrefix == "" {
+			pathPrefix = "/"
+		}
+		baseHeaders := make([]any, 0, len(rule.Headers))
+		headerKeys := make([]string, 0, len(rule.Headers))
+		for k := range rule.Headers {
+			headerKeys = append(headerKeys, k)
+		}
+		slices.Sort(headerKeys)
+		for _, k := range headerKeys {
+			baseHeaders = append(baseHeaders, map[string]any{
+				"name":  k,
+				"value": map[string]any{"exact": rule.Headers[k]},
+			})
+		}
+
+		if redirectHTTP {
+			redirMatch := map[string]any{
+				"path": map[string]any{"pathPrefix": pathPrefix},
+			}
+			if len(baseHeaders) > 0 {
+				redirMatch["headers"] = baseHeaders
+			}
+			redirRoute := map[string]any{
+				"name":     rule.ID + "-http-redirect",
+				"gateways": []string{"external-http"},
+				"matches":  []any{redirMatch},
+				"policies": map[string]any{
+					"requestRedirect": map[string]any{
+						"scheme": "https",
+						"status": 301,
+					},
+				},
+			}
+			if len(rule.Hostnames) > 0 {
+				redirRoute["hostnames"] = rule.Hostnames
+			}
+			routes = append(routes, redirRoute)
+		}
+
+		hasService := false
+		hasFiber := false
+		for _, split := range rule.Splits {
+			if split.ServiceHost != "" {
+				hasService = true
+			} else {
+				hasFiber = true
+			}
+		}
+		isServiceOnly := hasService && !hasFiber
+		if isServiceOnly {
+			matchEntry := map[string]any{
+				"path": map[string]any{"pathPrefix": pathPrefix},
+			}
+			if len(baseHeaders) > 0 {
+				matchEntry["headers"] = baseHeaders
+			}
+			totalPositive := 0
+			for _, split := range rule.Splits {
+				if split.Percent > 0 {
+					totalPositive += split.Percent
+				}
+			}
+			activeSplits := make([]WeightedSplit, 0, len(rule.Splits))
+			for _, split := range rule.Splits {
+				if totalPositive > 0 && split.Percent <= 0 {
+					continue
+				}
+				activeSplits = append(activeSplits, split)
+			}
+			svcHeaders := map[string]string{}
+			for k, v := range rule.Append {
+				svcHeaders[k] = v
+			}
+			if len(activeSplits) == 1 {
+				for k, v := range activeSplits[0].AppendHeaders {
+					svcHeaders[k] = v
+				}
+			}
+			svcBackends := make([]any, 0, len(activeSplits))
+			for _, split := range activeSplits {
+				w := split.Percent
+				if w <= 0 {
+					w = 1
+				}
+				be := map[string]any{
+					"weight": w,
+					"host":   split.ServiceHost,
+				}
+				if len(activeSplits) > 1 && len(split.AppendHeaders) > 0 {
+					be["policies"] = map[string]any{
+						"requestHeaderModifier": map[string]any{
+							"set": split.AppendHeaders,
+						},
+					}
+				}
+				svcBackends = append(svcBackends, be)
+			}
+			svcPolicies := map[string]any{}
+			if rule.RewriteHost != "" {
+				svcPolicies["urlRewrite"] = map[string]any{
+					"authority": map[string]any{"full": rule.RewriteHost},
+				}
+			}
+			if len(svcHeaders) > 0 {
+				svcPolicies["requestHeaderModifier"] = map[string]any{
+					"set": svcHeaders,
+				}
+			}
+			svcRoute := map[string]any{
+				"name":     rule.ID,
+				"gateways": attached,
+				"matches":  []any{matchEntry},
+				"backends": svcBackends,
+			}
+			if len(svcPolicies) > 0 {
+				svcRoute["policies"] = svcPolicies
+			}
+			if len(rule.Hostnames) > 0 {
+				svcRoute["hostnames"] = rule.Hostnames
+			}
+			routes = append(routes, svcRoute)
+			continue
+		}
+
+		// 1. WebSocket upgrade sub-route: tunnels 101 upgrades with exact
+		// close tracking so fresh Fibers stay alive for the full session.
+		wsHeaders := slices.Clone(baseHeaders)
+		wsHeaders = append(wsHeaders, map[string]any{
+			"name":  "Upgrade",
+			"value": map[string]any{"regex": "(?i)^websocket$"},
+		})
+		wsPolicies := map[string]any{
+			"requestHeaderModifier": map[string]any{
+				"set": map[string]string{
+					"x-lampyr-route-id": rule.ID,
+				},
+			},
+		}
+		if rule.RewriteHost != "" {
+			wsPolicies["urlRewrite"] = map[string]any{
+				"authority": map[string]any{"full": rule.RewriteHost},
+			}
+		}
+		wsRoute := map[string]any{
+			"name":     rule.ID + "-ws",
+			"gateways": attached,
+			"matches": []any{map[string]any{
+				"path":    map[string]any{"pathPrefix": pathPrefix},
+				"headers": wsHeaders,
+			}},
+			"policies": wsPolicies,
+			"backends": []any{map[string]any{
+				"weight": 1,
+				"host":   opts.WebSocketAddr,
+			}},
+		}
+		if len(rule.Hostnames) > 0 {
+			wsRoute["hostnames"] = rule.Hostnames
+		}
+		routes = append(routes, wsRoute)
+
+		hasH1 := false
+		hasH2C := false
+		for _, split := range rule.Splits {
+			if split.H2C {
+				hasH2C = true
+			} else {
+				hasH1 = true
+			}
+		}
+		mixedProtocols := (hasH1 && hasH2C) || (hasService && hasFiber)
+
+		matchEntry := map[string]any{
+			"path": map[string]any{"pathPrefix": pathPrefix},
+		}
+		if len(baseHeaders) > 0 {
+			matchEntry["headers"] = baseHeaders
+		}
+
+		if mixedProtocols {
+			// A single route mixing HTTP/1.1 and h2c Revision splits selects the
+			// per-split protocol in WebSocketHandler's local HTTP/h2c proxy.
+			mixedPolicies := map[string]any{
+				"requestHeaderModifier": map[string]any{
+					"set": map[string]string{
+						"x-lampyr-route-id": rule.ID,
+					},
+				},
+			}
+			if rule.RewriteHost != "" {
+				mixedPolicies["urlRewrite"] = map[string]any{
+					"authority": map[string]any{"full": rule.RewriteHost},
+				}
+			}
+			mixedRoute := map[string]any{
+				"name":     rule.ID,
+				"gateways": attached,
+				"matches":  []any{matchEntry},
+				"policies": mixedPolicies,
+				"backends": []any{map[string]any{
+					"weight": 1,
+					"host":   opts.WebSocketAddr,
+				}},
+			}
+			if len(rule.Hostnames) > 0 {
+				mixedRoute["hostnames"] = rule.Hostnames
+			}
+			routes = append(routes, mixedRoute)
+			continue
+		}
+
+		// 2. Direct HTTP / SSE / gRPC route: agentgateway dials the leased
+		// Home Pod Fiber port directly via extproc.fiberTarget.
+		// agentgateway evaluates metadataContext entries as CEL expressions,
+		// so rule.ID is formatted as a quoted CEL string literal.
+		routePolicies := map[string]any{
+			"transformations": map[string]any{
+				"response": map[string]any{
+					"set": map[string]string{
+						":status": `default(proxy.error.reason, "") == "UpstreamFailure" && response.code == 503 ? 502 : response.code`,
+					},
+				},
+			},
+			"extProc": map[string]any{
+				"host":        opts.ExtProcAddr,
+				"failureMode": "failClosed",
+				"processingOptions": map[string]any{
+					"requestHeaderMode":   "send",
+					"responseHeaderMode":  "send",
+					"requestBodyMode":     "none",
+					"responseBodyMode":    "none",
+					"requestTrailerMode":  "skip",
+					"responseTrailerMode": "skip",
+					"allowModeOverride":   true,
+				},
+				"metadataContext": map[string]any{
+					"lampyr.route": map[string]any{
+						"id": fmt.Sprintf("%q", rule.ID),
+					},
+				},
+			},
+		}
+		if rule.RewriteHost != "" {
+			routePolicies["urlRewrite"] = map[string]any{
+				"authority": map[string]any{"full": rule.RewriteHost},
+			}
+		}
+
+		httpPolicy := map[string]any{}
+		if rule.Timeout > 0 {
+			httpPolicy["requestTimeout"] = fmt.Sprintf("%ds", max(int(rule.Timeout.Seconds()), 1))
+		}
+		if rule.H2C || (hasH2C && !hasH1) {
+			httpPolicy["version"] = "HTTP/2.0"
+		}
+		backendEntry := map[string]any{
+			"weight": 1,
+			"dynamic": map[string]any{
+				"target": "extproc.fiberTarget",
+			},
+		}
+		if len(httpPolicy) > 0 {
+			backendEntry["policies"] = map[string]any{"http": httpPolicy}
+		}
+
+		httpRoute := map[string]any{
+			"name":     rule.ID,
+			"gateways": attached,
+			"matches":  []any{matchEntry},
+			"policies": routePolicies,
+			"backends": []any{backendEntry},
+		}
+		if len(rule.Hostnames) > 0 {
+			httpRoute["hostnames"] = rule.Hostnames
+		}
+		routes = append(routes, httpRoute)
+	}
+
+	doc := map[string]any{
+		"config": map[string]any{
+			"adminAddr":     opts.AdminAddr,
+			"statsAddr":     opts.StatsAddr,
+			"readinessAddr": opts.ReadinessAddr,
+		},
+		"gateways": gateways,
+		"routes":   routes,
+	}
+
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return nil, fmt.Errorf("encode agentgateway config: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		return nil, fmt.Errorf("close agentgateway config encoder: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// WriteAtomic writes data to path with mode 0644 via an atomic rename in the
+// same directory, skipping the write when the existing file already matches.
+func WriteAtomic(path string, data []byte) (bool, error) {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		return false, nil
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(dir, ".agw-cfg-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return false, err
+	}
+	cleanup = false
+	return true, nil
+}
