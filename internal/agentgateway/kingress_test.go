@@ -1315,5 +1315,175 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 	}
 }
 
+func TestWave3KingressProbeHostAliasH2CEmptyHeaderOrderAndExpandedHosts(t *testing.T) {
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	// Revision backend ExternalName Service uses fiber-router-h2c (SyncRevisions=false omits rev.H2C in route JSON!).
+	h2cRevSvc := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "hello-00001", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Type:         corev1.ServiceTypeExternalName,
+			ExternalName: "fiber-router-h2c.lampyr-system.svc.cluster.local",
+			Ports: []corev1.ServicePort{{
+				Name: networking.ServicePortNameH2C,
+				Port: 81,
+			}},
+		},
+	}
+
+	makeOrderedIngress := func(specialFirst bool) *netv1alpha1.Ingress {
+		specialPath := netv1alpha1.HTTPIngressPath{
+			Path: "/special",
+			Headers: map[string]netv1alpha1.HeaderMatch{
+				"X-Empty-Guard": {Exact: ""},
+			},
+			Splits: []netv1alpha1.IngressBackendSplit{{
+				IngressBackend: netv1alpha1.IngressBackend{
+					ServiceNamespace: "default",
+					ServiceName:      "hello-00001",
+					ServicePort:      intstr.FromInt(81),
+				},
+				Percent: 100,
+			}},
+		}
+		rootPath := netv1alpha1.HTTPIngressPath{
+			Path: "/",
+			Splits: []netv1alpha1.IngressBackendSplit{{
+				IngressBackend: netv1alpha1.IngressBackend{
+					ServiceNamespace: "default",
+					ServiceName:      "hello-00001",
+					ServicePort:      intstr.FromInt(81),
+				},
+				Percent: 100,
+			}},
+		}
+		paths := []netv1alpha1.HTTPIngressPath{rootPath, specialPath}
+		if specialFirst {
+			paths = []netv1alpha1.HTTPIngressPath{specialPath, rootPath}
+		}
+		return &netv1alpha1.Ingress{
+			TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ordered-ing",
+				Namespace: "default",
+				Annotations: map[string]string{
+					networking.IngressClassAnnotationKey: IngressClass,
+				},
+			},
+			Spec: netv1alpha1.IngressSpec{
+				Rules: []netv1alpha1.IngressRule{{
+					Hosts: []string{
+						"hello.default.svc.cluster.local",
+						ConfigProbeHost,
+						"*.internal",
+					},
+					Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+					HTTP:       &netv1alpha1.HTTPIngressRuleValue{Paths: paths},
+				}},
+			},
+		}
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(h2cRevSvc), toU(makeOrderedIngress(true)),
+	)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      false,
+		ConfigPath:         cfgPath,
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cfgFirst, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Exact ConfigProbeHost must never be accepted onto user KIngress rules, while *.internal stays allowed
+	// (shadowed for ConfigProbeHost itself by RenderConfig's exact-host lampyr-config-probe-reject route).
+	for _, r := range ctrl.liveRules {
+		for _, h := range r.Hostnames {
+			if strings.EqualFold(h, ConfigProbeHost) {
+				t.Fatalf("reserved probe host %q leaked into user route %+v", h, r)
+			}
+		}
+	}
+
+	// 2. Knative ExpandedHosts must expand hello.default.svc.cluster.local to hello.default and hello.default.svc.
+	var specialRule *RouteRule
+	var aliasRule *RouteRule
+	for i := range ctrl.liveRules {
+		r := &ctrl.liveRules[i]
+		if r.PathPrefix == "/special" {
+			specialRule = r
+		}
+		if strings.HasPrefix(r.ID, "lampyr-rev-") {
+			aliasRule = r
+		}
+	}
+	if specialRule == nil {
+		t.Fatalf("missing /special rule: %+v", ctrl.liveRules)
+	}
+	for _, wantHost := range []string{"hello.default", "hello.default.svc", "hello.default.svc.cluster.local"} {
+		if !strings.Contains(strings.Join(specialRule.Hostnames, ","), wantHost) {
+			t.Fatalf("ExpandedHosts missing %q in %v", wantHost, specialRule.Hostnames)
+		}
+	}
+
+	// 3. Empty exact header match ("") must be preserved.
+	if v, ok := specialRule.Headers["X-Empty-Guard"]; !ok || v != "" {
+		t.Fatalf("empty exact header match dropped: headers=%#v", specialRule.Headers)
+	}
+
+	// 4. Synthetic Revision alias with SyncRevisions=false must detect H2C from backend Service.
+	if aliasRule == nil || !aliasRule.H2C || !aliasRule.Splits[0].H2C {
+		t.Fatalf("synthetic Revision alias failed to detect H2C with SyncRevisions=false: %+v", aliasRule)
+	}
+
+	// 5. Swapping path order (/ before /special) must produce distinct rendered config!
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Update(context.Background(), toU(makeOrderedIngress(false)), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cfgSecond, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(cfgFirst) == string(cfgSecond) {
+		t.Fatalf("swapping Ingress path order produced identical config:\n%s", cfgFirst)
+	}
+}
+
+
 
 
