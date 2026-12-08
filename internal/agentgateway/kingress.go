@@ -114,6 +114,7 @@ type Controller struct {
 	Options            ConfigOptions
 	ReadinessURL       string
 	GenerationProbeURL string
+	ProbeWaitTimeout   time.Duration
 	PublicDomain       string
 	PrivateDomain      string
 	HTTPClient         *http.Client
@@ -793,18 +794,12 @@ func (c *Controller) resolveServicePort(ctx context.Context, namespace, serviceN
 	raw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, serviceName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			if sp.Type == intstr.Int && sp.IntVal > 0 {
-				return int(sp.IntVal), false, nil, true
-			}
 			return 0, false, nil, false
 		}
 		return 0, false, fmt.Errorf("get Service %s/%s: %w", namespace, serviceName, err), false
 	}
 	var svc corev1.Service
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &svc); err != nil {
-		if sp.Type == intstr.Int && sp.IntVal > 0 {
-			return int(sp.IntVal), false, nil, true
-		}
 		return 0, false, nil, false
 	}
 	if sp.Type == intstr.String && sp.StrVal != "" {
@@ -822,6 +817,9 @@ func (c *Controller) resolveServicePort(ctx context.Context, namespace, serviceN
 	if wantPort <= 0 {
 		wantPort = 80
 	}
+	if svc.Spec.Type == corev1.ServiceTypeExternalName && len(svc.Spec.Ports) == 0 {
+		return wantPort, false, nil, true
+	}
 	for _, p := range svc.Spec.Ports {
 		if p.Protocol != "" && p.Protocol != corev1.ProtocolTCP {
 			continue
@@ -830,7 +828,7 @@ func (c *Controller) resolveServicePort(ctx context.Context, namespace, serviceN
 			return wantPort, isServicePortH2C(p), nil, true
 		}
 	}
-	return wantPort, false, nil, true
+	return 0, false, nil, false
 }
 
 func (c *Controller) extractIngressRules(
@@ -1099,6 +1097,14 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		if hasExplicitTLSHosts && len(hosts) == 0 {
 			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s specifies only reserved hostnames", idx, ing.Namespace, ing.Name)
 		}
+		if hasExplicitTLSHosts {
+			validCertHosts := dedupeTLSNames(certHosts)
+			for _, h := range hosts {
+				if !certCoversRequestedHost(validCertHosts, h) {
+					return nil, nil, nil, fmt.Errorf("TLS secret %s/%s does not cover requested host %q", ns, tlsSpec.SecretName, h)
+				}
+			}
+		}
 		if len(hosts) == 0 {
 			hasCatchAllRule := false
 			hasExternalRule := false
@@ -1171,6 +1177,30 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		}
 	}
 	return out, dirs, nil, nil
+}
+
+func certCoversRequestedHost(certHosts []string, requested string) bool {
+	rn := strings.ToLower(strings.TrimSpace(requested))
+	if rn == "" {
+		return false
+	}
+	if rn == "*" {
+		return false
+	}
+	rWild := strings.HasPrefix(rn, "*.")
+	for _, ch := range certHosts {
+		cn := strings.ToLower(strings.TrimSpace(ch))
+		if cn == "" {
+			continue
+		}
+		if rn == cn {
+			return true
+		}
+		if !rWild && strings.HasPrefix(cn, "*.") && x509WildcardMatches(cn, rn) {
+			return true
+		}
+	}
+	return false
 }
 
 func x509WildcardMatches(certWildcard, exactHost string) bool {
@@ -1379,12 +1409,20 @@ func (c *Controller) waitAgentgatewayReady(ctx context.Context, gen string) erro
 	if client == nil {
 		client = &http.Client{Timeout: 2 * time.Second}
 	}
-	deadline := time.Now().Add(10 * time.Second)
+	waitBudget := c.ProbeWaitTimeout
+	if waitBudget <= 0 {
+		waitBudget = 10 * time.Second
+	}
+	deadline := time.Now().Add(waitBudget)
+	waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
+	defer cancelWait()
 	for {
 		readyOK := c.ReadinessURL == ""
 		if !readyOK {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.ReadinessURL, nil)
+			reqCtx, cancelReq := context.WithTimeout(waitCtx, 2*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.ReadinessURL, nil)
 			if err != nil {
+				cancelReq()
 				return err
 			}
 			resp, err := client.Do(req)
@@ -1392,13 +1430,16 @@ func (c *Controller) waitAgentgatewayReady(ctx context.Context, gen string) erro
 				_ = resp.Body.Close()
 				readyOK = resp.StatusCode == http.StatusOK
 			}
+			cancelReq()
 		}
 		genOK := c.GenerationProbeURL == "" || gen == ""
 		var lastErr error
 		if readyOK && !genOK {
 			probeURL := strings.TrimRight(c.GenerationProbeURL, "/") + "/__lampyr_config_gen/" + gen + "/"
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+			reqCtx, cancelReq := context.WithTimeout(waitCtx, 2*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, probeURL, nil)
 			if err != nil {
+				cancelReq()
 				return err
 			}
 			req.Host = ConfigProbeHost
@@ -1409,19 +1450,29 @@ func (c *Controller) waitAgentgatewayReady(ctx context.Context, gen string) erro
 			} else {
 				lastErr = err
 			}
+			cancelReq()
 		}
 		if readyOK && genOK {
 			return nil
 		}
 		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if lastErr != nil {
 				return fmt.Errorf("agentgateway config %s is not active yet: %w", gen, lastErr)
 			}
 			return fmt.Errorf("agentgateway is not ready (gen=%s)", gen)
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if lastErr != nil {
+				return fmt.Errorf("agentgateway config %s is not active yet: %w", gen, lastErr)
+			}
+			return fmt.Errorf("agentgateway is not ready (gen=%s)", gen)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

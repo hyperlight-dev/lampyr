@@ -1705,6 +1705,171 @@ func TestWave5RedirectTLSGuardOmittedHostsAndProjectedNonLampyrRevision(t *testi
 	}
 }
 
+func TestWave8ExplicitTLSHostMismatchProbeTimeoutAndNumericServicePortValidation(t *testing.T) {
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	// 1. Secret valid only for b.example.com paired with explicit Hosts: [a.example.com] must fail with TLSNotReady!
+	bCert, bKey := generateTestCert(t, "b.example.com")
+	bSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "b-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: bCert, corev1.TLSPrivateKeyKey: bKey},
+	}
+	mismatchIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "mismatch-tls", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			TLS:        []netv1alpha1.IngressTLS{{Hosts: []string{"a.example.com"}, SecretName: "b-tls"}},
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"a.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	// 2 & 3. Missing numeric-port Service AND wrong-port Service (port 8080 on Service exposing only TCP 80 / UDP 8080) must NOT mark Ready!
+	port80OnlySvc := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "svc-only-80", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Type: corev1.ServiceTypeClusterIP,
+			Ports: []corev1.ServicePort{
+				{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP},
+				{Name: "udp", Port: 8080, Protocol: corev1.ProtocolUDP},
+			},
+		},
+	}
+	missingSvcIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "missing-svc", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"missing.default.svc.cluster.local"},
+				Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "does-not-exist", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	wrongPortIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "wrong-port-svc", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"wrongport.default.svc.cluster.local"},
+				Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "svc-only-80", ServicePort: intstr.FromInt(8080)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(bSecret), toU(mismatchIng), toU(port80OnlySvc), toU(missingSvcIng), toU(wrongPortIng),
+	)
+
+	dir := t.TempDir()
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      false,
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           filepath.Join(dir, "certs"),
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ingName := range []string{"mismatch-tls", "missing-svc", "wrong-port-svc"} {
+		got, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), ingName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur netv1alpha1.Ingress
+		_ = runtime.DefaultUnstructuredConverter.FromUnstructured(got.Object, &cur)
+		if cur.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+			t.Fatalf("Ingress %s unexpectedly marked Ready: %+v", ingName, cur.Status)
+		}
+	}
+
+	// 4. Hung probe listener with zero-timeout HTTPClient must still return promptly at ProbeWaitTimeout.
+	hungUnblock := make(chan struct{})
+	t.Cleanup(func() { close(hungUnblock) })
+	hungSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-hungUnblock:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(hungSrv.Close)
+
+	hungCtrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         filepath.Join(dir, "config-hung.yaml"),
+		CertsDir:           filepath.Join(dir, "certs"),
+		GenerationProbeURL: hungSrv.URL,
+		ProbeWaitTimeout:   80 * time.Millisecond,
+		HTTPClient:         &http.Client{}, // Timeout == 0!
+	}
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- hungCtrl.Sync(context.Background()) }()
+	select {
+	case sErr := <-syncDone:
+		if sErr == nil {
+			t.Fatal("expected Sync against hung probe listener to fail")
+		}
+	case <-time.After(600 * time.Millisecond):
+		t.Fatal("waitAgentgatewayReady hung past ProbeWaitTimeout when HTTPClient.Timeout == 0")
+	}
+}
+
+
 
 
 
