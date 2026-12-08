@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -672,6 +673,70 @@ func (c *Controller) kourierControllerActive(ctx context.Context) bool {
 	return true
 }
 
+func isValidDNSLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		if c == '-' && i != 0 {
+			continue
+		}
+		if c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func usableCertDNSNames(dnsNames []string) []string {
+	var out []string
+	for _, dns := range dnsNames {
+		if dns == "" || dns == "*" || isReservedProbeHost(dns) {
+			continue
+		}
+		if net.ParseIP(dns) != nil {
+			continue
+		}
+		if strings.HasPrefix(dns, ".") || strings.HasSuffix(dns, ".") {
+			continue
+		}
+		labels := strings.Split(dns, ".")
+		if strings.Contains(dns, "*") {
+			if len(labels) < 2 || labels[0] != "*" {
+				continue
+			}
+			valid := true
+			for _, l := range labels[1:] {
+				if !isValidDNSLabel(l) {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+		} else {
+			valid := true
+			for _, l := range labels {
+				if !isValidDNSLabel(l) {
+					valid = false
+					break
+				}
+			}
+			if !valid {
+				continue
+			}
+		}
+		out = append(out, dns)
+	}
+	return dedupeTLSNames(out)
+}
+
 func parseCertFileHosts(certPath, keyPath string) []string {
 	certBytes, err := os.ReadFile(certPath)
 	if err != nil {
@@ -689,18 +754,7 @@ func parseCertFileHosts(certPath, keyPath string) []string {
 	if err != nil {
 		return nil
 	}
-	var out []string
-	for _, dns := range leaf.DNSNames {
-		if trimmed := strings.TrimSpace(dns); trimmed != "" && trimmed != "*" {
-			out = append(out, trimmed)
-		}
-	}
-	if len(out) == 0 {
-		if cn := strings.TrimSpace(leaf.Subject.CommonName); cn != "" && cn != "*" && strings.Contains(cn, ".") && !strings.ContainsAny(cn, " \t/") {
-			out = append(out, cn)
-		}
-	}
-	return dedupeTLSNames(out)
+	return usableCertDNSNames(leaf.DNSNames)
 }
 
 func redirectRulesCoveredByTLS(rules []RouteRule, defaultCertHosts []string, tlsEntries []SNITLS) bool {
@@ -976,7 +1030,13 @@ func (c *Controller) extractIngressRules(
 				})
 			}
 			if pathIncomplete || len(splits) == 0 {
-				continue
+				// Preserve a rejecting RouteRule (Splits == nil -> 503) at this exact
+				// rule/path precedence position so requests matching an unresolved path
+				// never fall through to a broader later rule while targetsReady=false.
+				targetsReady = false
+				splits = nil
+				anyH2C = false
+				allH2C = false
 			}
 			h2c := anyH2C && allH2C
 			headers := make(map[string]string, len(httpPath.Headers))
@@ -1105,64 +1165,38 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		}
 		if len(hosts) == 0 {
 			hasCatchAllRule := false
-			hasExternalRule := false
-			hasInternalRule := false
 			var ruleHosts []string
 			for _, rule := range ing.Spec.Rules {
 				hadSpecified := hasNonEmptyString(rule.Hosts)
-				rh := dedupeTLSNames(rule.Hosts)
+				rh := expandHosts(rule.Hosts)
 				if hadSpecified && len(rh) == 0 {
 					continue
 				}
-				if rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal {
-					hasExternalRule = true
-				} else {
-					hasInternalRule = true
-				}
-				if len(rh) == 0 || slices.Contains(rh, "*") {
+				if !hadSpecified || slices.Contains(rh, "*") {
 					hasCatchAllRule = true
 				}
 				ruleHosts = append(ruleHosts, rh...)
 			}
 			ruleHosts = dedupeTLSNames(ruleHosts)
-			hadCertSANs := hasNonEmptyString(certHosts)
-			certHosts = dedupeTLSNames(certHosts)
-			if hadCertSANs && len(certHosts) == 0 {
-				return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s certificate covers only reserved hostnames", idx, ing.Namespace, ing.Name)
-			}
-			if len(certHosts) > 0 {
-				var covered []string
-				for _, rh := range ruleHosts {
-					if rh == "*" {
-						continue
-					}
-					for _, ch := range certHosts {
-						if narrow, ok := narrowerHostIntersection(rh, ch); ok {
-							covered = append(covered, narrow)
-						}
+			var covered []string
+			for _, rh := range ruleHosts {
+				if rh == "*" {
+					continue
+				}
+				for _, ch := range certHosts {
+					if narrow, ok := narrowerHostIntersection(rh, ch); ok {
+						covered = append(covered, narrow)
 					}
 				}
-				covered = dedupeTLSNames(covered)
-				if len(covered) > 0 {
-					hosts = covered
-				} else {
-					hosts = certHosts
-				}
-			} else if !hasCatchAllRule && !(hasExternalRule && hasInternalRule) {
-				hosts = ruleHosts
 			}
-		}
-		if len(hosts) == 0 {
-			if hasDefaultTLS {
-				return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s has no hosts or certificate DNS SANs and conflicts with the default gateway certificate", idx, ing.Namespace, ing.Name)
+			covered = dedupeTLSNames(covered)
+			if len(covered) > 0 {
+				hosts = covered
+			} else if hasCatchAllRule {
+				hosts = certHosts
+			} else {
+				return nil, nil, nil, fmt.Errorf("TLS secret %s/%s does not cover any rule host on %s/%s", ns, tlsSpec.SecretName, ing.Namespace, ing.Name)
 			}
-			out = append(out, SNITLS{
-				Name:         stableSNIName(ing.Namespace, ing.Name, idx, -1),
-				CertFile:     certPath,
-				KeyFile:      keyPath,
-				InternalOnly: sniHostIsInternalOnly(ing, ""),
-			})
-			continue
 		}
 		for hostIdx, host := range hosts {
 			out = append(out, SNITLS{
@@ -1351,18 +1385,13 @@ func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name s
 	if err != nil || len(pair.Certificate) == 0 {
 		return "", "", nil, "", nil, false
 	}
-	var certHosts []string
-	if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil {
-		for _, dns := range leaf.DNSNames {
-			if trimmed := strings.TrimSpace(dns); trimmed != "" && trimmed != "*" {
-				certHosts = append(certHosts, trimmed)
-			}
-		}
-		if len(certHosts) == 0 {
-			if cn := strings.TrimSpace(leaf.Subject.CommonName); cn != "" && cn != "*" && strings.Contains(cn, ".") && !strings.ContainsAny(cn, " \t/") {
-				certHosts = append(certHosts, cn)
-			}
-		}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return "", "", nil, "", nil, false
+	}
+	certHosts := usableCertDNSNames(leaf.DNSNames)
+	if len(certHosts) == 0 {
+		return "", "", nil, "", nil, false
 	}
 	dirName := certDirKey(namespace, name, certBytes, keyBytes)
 	dir := filepath.Join(c.CertsDir, dirName)
