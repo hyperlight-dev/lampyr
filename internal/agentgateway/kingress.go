@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -113,11 +114,13 @@ type Controller struct {
 	PublicDomain       string
 	PrivateDomain      string
 	HTTPClient         *http.Client
+	Now                func() time.Time
 
 	syncMu          sync.Mutex
 	hasConfirmedGen bool
 	lastReadyGen    string
 	readyUIDs       map[string]string
+	kourierGenSeen  map[string]time.Time
 	liveRules       []RouteRule
 	liveCertDirs    map[string]bool
 	liveReferenced  map[string]bool
@@ -177,9 +180,6 @@ func (c *Controller) buildClusterRevisions(
 		readyNow := rev.IsReady() || (previouslyReady && metadataPending)
 		if readyNow && uidStr != "" {
 			nextReadyUIDs[key] = uidStr
-		}
-		if !readyNow && !metadataPending {
-			continue
 		}
 		snap.ready[key] = readyNow
 		execPolicy := project.ExecutionPolicy{
@@ -351,6 +351,23 @@ func (c *Controller) Sync(ctx context.Context) error {
 	var toMarkReady []*netv1alpha1.Ingress
 	var toMarkPending []pendingIngress
 
+	opts := c.Options
+	if fileExists(c.DefaultCert) && fileExists(c.DefaultKey) {
+		opts.DefaultCert = c.DefaultCert
+		opts.DefaultKey = c.DefaultKey
+	} else {
+		cert, key, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
+		if transientErr != nil {
+			return transientErr
+		}
+		if ok {
+			opts.DefaultCert = cert
+			opts.DefaultKey = key
+			activeCertDirs[dirName] = true
+		}
+	}
+	hasDefaultTLS := opts.DefaultCert != "" && opts.DefaultKey != ""
+
 	for i := range list.Items {
 		item := &list.Items[i]
 		if !acceptsIngressClass(item.GetAnnotations()) {
@@ -364,7 +381,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 			log.Printf("decode Knative Ingress %s/%s: %v", item.GetNamespace(), item.GetName(), err)
 			continue
 		}
-		tlsEntries, certDirs, transientErr, tlsErr := c.syncIngressTLS(ctx, &ing)
+		tlsEntries, certDirs, transientErr, tlsErr := c.syncIngressTLS(ctx, &ing, hasDefaultTLS)
 		if transientErr != nil {
 			return transientErr
 		}
@@ -408,7 +425,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 	slices.Sort(revKeys)
 	for _, key := range revKeys {
 		rev := revisions[key]
-		if !rev.Routed {
+		if !rev.Routed && !(c.SyncRevisions && (revSnap.active[key] || desiredReferenced[key])) {
 			continue
 		}
 		timeout, _ := time.ParseDuration(rev.Timeout)
@@ -434,21 +451,6 @@ func (c *Controller) Sync(ctx context.Context) error {
 		addRule(revRule)
 	}
 
-	opts := c.Options
-	if fileExists(c.DefaultCert) && fileExists(c.DefaultKey) {
-		opts.DefaultCert = c.DefaultCert
-		opts.DefaultKey = c.DefaultKey
-	} else {
-		cert, key, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
-		if transientErr != nil {
-			return transientErr
-		}
-		if ok {
-			opts.DefaultCert = cert
-			opts.DefaultKey = key
-			activeCertDirs[dirName] = true
-		}
-	}
 	opts.ExtraTLS = sniTLS
 	opts.Generation = ""
 
@@ -556,17 +558,88 @@ func (c *Controller) Sync(ctx context.Context) error {
 	publicLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: pubDomain}}
 	privateLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: privDomain}}
 
+	nowFn := c.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	if c.kourierGenSeen == nil {
+		c.kourierGenSeen = make(map[string]time.Time)
+	}
+	activeGenKeys := make(map[string]bool)
+
+	kourierActiveChecked := false
+	kourierActive := false
+	statusOwnedByLampyr := func(ing *netv1alpha1.Ingress) bool {
+		return (ing.Status.PublicLoadBalancer != nil && slices.Equal(ing.Status.PublicLoadBalancer.Ingress, publicLB)) ||
+			(ing.Status.PrivateLoadBalancer != nil && slices.Equal(ing.Status.PrivateLoadBalancer.Ingress, privateLB))
+	}
+	skipKourierStatus := func(ing *netv1alpha1.Ingress) bool {
+		if strings.TrimSpace(ing.Annotations[networking.IngressClassAnnotationKey]) != KourierIngressClass {
+			return false
+		}
+		if statusOwnedByLampyr(ing) {
+			return false
+		}
+		if !kourierActiveChecked {
+			kourierActiveChecked = true
+			kourierActive = c.kourierControllerActive(ctx)
+		}
+		if !kourierActive {
+			return false
+		}
+		genKey := fmt.Sprintf("%s/%s/%s/%d", ing.Namespace, ing.Name, ing.UID, ing.Generation)
+		if ing.Status.ObservedGeneration == ing.Generation &&
+			ing.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+			delete(c.kourierGenSeen, genKey)
+			return true
+		}
+		activeGenKeys[genKey] = true
+		firstSeen, ok := c.kourierGenSeen[genKey]
+		if !ok {
+			firstSeen = now
+			c.kourierGenSeen[genKey] = firstSeen
+		}
+		return now.Sub(firstSeen) < 30*time.Second
+	}
+
 	for _, ing := range toMarkReady {
+		if skipKourierStatus(ing) {
+			continue
+		}
 		if err := c.ensureIngressReady(ctx, ing, publicLB, privateLB); err != nil {
 			log.Printf("update Knative Ingress status %s/%s: %v", ing.Namespace, ing.Name, err)
 		}
 	}
 	for _, p := range toMarkPending {
-		if err := c.ensureIngressPending(ctx, p.ing, p.reason, p.message); err != nil {
+		if skipKourierStatus(p.ing) {
+			continue
+		}
+		if err := c.ensureIngressPending(ctx, p.ing, p.reason, p.message, publicLB, privateLB); err != nil {
 			log.Printf("update pending Knative Ingress status %s/%s: %v", p.ing.Namespace, p.ing.Name, err)
 		}
 	}
+	for k := range c.kourierGenSeen {
+		if !activeGenKeys[k] {
+			delete(c.kourierGenSeen, k)
+		}
+	}
 	return nil
+}
+
+func (c *Controller) kourierControllerActive(ctx context.Context) bool {
+	if c.API == nil {
+		return false
+	}
+	_, err := c.API.Resource(serviceGVR).Namespace("knative-serving").Get(ctx, "net-kourier-controller", metav1.GetOptions{})
+	if err == nil {
+		return true
+	}
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	log.Printf("check legacy net-kourier-controller Service: %v", err)
+	return true
 }
 
 func isServicePortH2C(p corev1.ServicePort) bool {
@@ -772,7 +845,7 @@ func certDirKey(namespace, name string, certBytes, keyBytes []byte) string {
 	return "tls-" + hex.EncodeToString(h.Sum(nil)[:12])
 }
 
-func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingress) ([]SNITLS, []string, error, error) {
+func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingress, hasDefaultTLS bool) ([]SNITLS, []string, error, error) {
 	if len(ing.Spec.TLS) == 0 {
 		return nil, nil, nil, nil
 	}
@@ -792,7 +865,7 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		if tlsSpec.SecretName == "" {
 			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s has an empty secretName", idx, ing.Namespace, ing.Name)
 		}
-		certPath, keyPath, dirName, transientErr, ok := c.materializeTLSSecret(ctx, ns, tlsSpec.SecretName)
+		certPath, keyPath, certHosts, dirName, transientErr, ok := c.materializeTLSSecret(ctx, ns, tlsSpec.SecretName)
 		if transientErr != nil {
 			return nil, nil, transientErr, nil
 		}
@@ -800,67 +873,179 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 			return nil, nil, nil, fmt.Errorf("TLS secret %s/%s is missing or invalid", ns, tlsSpec.SecretName)
 		}
 		dirs = append(dirs, dirName)
-		if len(tlsSpec.Hosts) == 0 {
+		hosts := expandHosts(tlsSpec.Hosts)
+		if len(hosts) == 0 {
+			hasCatchAllRule := false
+			hasExternalRule := false
+			hasInternalRule := false
+			var ruleHosts []string
+			for _, rule := range ing.Spec.Rules {
+				if rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal {
+					hasExternalRule = true
+				} else {
+					hasInternalRule = true
+				}
+				rh := expandHosts(rule.Hosts)
+				if len(rh) == 0 || slices.Contains(rh, "*") {
+					hasCatchAllRule = true
+				}
+				ruleHosts = append(ruleHosts, rh...)
+			}
+			ruleHosts = expandHosts(ruleHosts)
+			certHosts = expandHosts(certHosts)
+			if len(certHosts) > 0 {
+				var covered []string
+				for _, rh := range ruleHosts {
+					if rh != "*" && sniPatternOverlapsRuleHosts(rh, certHosts) {
+						covered = append(covered, rh)
+					}
+				}
+				if len(covered) > 0 {
+					hosts = covered
+				} else {
+					hosts = certHosts
+				}
+			} else if !hasCatchAllRule && !(hasExternalRule && hasInternalRule) {
+				hosts = ruleHosts
+			}
+		}
+		if len(hosts) == 0 {
+			if hasDefaultTLS {
+				return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s has no hosts or certificate DNS SANs and conflicts with the default gateway certificate", idx, ing.Namespace, ing.Name)
+			}
 			out = append(out, SNITLS{
-				Name:     stableSNIName(ing.Namespace, ing.Name, idx, -1),
-				CertFile: certPath,
-				KeyFile:  keyPath,
+				Name:         stableSNIName(ing.Namespace, ing.Name, idx, -1),
+				CertFile:     certPath,
+				KeyFile:      keyPath,
+				InternalOnly: sniHostIsInternalOnly(ing, ""),
 			})
 			continue
 		}
-		for hostIdx, host := range tlsSpec.Hosts {
+		for hostIdx, host := range hosts {
 			out = append(out, SNITLS{
-				Name:     stableSNIName(ing.Namespace, ing.Name, idx, hostIdx),
-				Hostname: host,
-				CertFile: certPath,
-				KeyFile:  keyPath,
+				Name:         stableSNIName(ing.Namespace, ing.Name, idx, hostIdx),
+				Hostname:     host,
+				CertFile:     certPath,
+				KeyFile:      keyPath,
+				InternalOnly: sniHostIsInternalOnly(ing, host),
 			})
 		}
 	}
 	return out, dirs, nil, nil
 }
 
+func dnsPatternMatches(pattern, candidate string) bool {
+	if pattern == "" || candidate == "" {
+		return false
+	}
+	if pattern == "*" || candidate == "*" || pattern == candidate {
+		return true
+	}
+	if strings.HasPrefix(pattern, "*.") {
+		suffix := pattern[1:]
+		return strings.HasSuffix(candidate, suffix) && len(candidate) > len(suffix)
+	}
+	return false
+}
+
+func sniPatternOverlapsRuleHosts(sniHost string, ruleHosts []string) bool {
+	sniNorm := strings.ToLower(strings.TrimSpace(sniHost))
+	for _, raw := range ruleHosts {
+		rh := strings.ToLower(strings.TrimSpace(raw))
+		if dnsPatternMatches(sniNorm, rh) || dnsPatternMatches(rh, sniNorm) {
+			return true
+		}
+	}
+	return false
+}
+
+func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
+	var externalHosts, internalHosts []string
+	hasExternalRule := false
+	hasExternalCatchAll := false
+	for _, rule := range ing.Spec.Rules {
+		rh := expandHosts(rule.Hosts)
+		if rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal {
+			hasExternalRule = true
+			if len(rh) == 0 || slices.Contains(rh, "*") {
+				hasExternalCatchAll = true
+			}
+			externalHosts = append(externalHosts, rh...)
+		} else {
+			internalHosts = append(internalHosts, rh...)
+		}
+	}
+	if !hasExternalRule {
+		return true
+	}
+	if strings.TrimSpace(host) == "" {
+		return !hasExternalCatchAll && len(internalHosts) > 0
+	}
+	if sniPatternOverlapsRuleHosts(host, externalHosts) {
+		return false
+	}
+	if sniPatternOverlapsRuleHosts(host, internalHosts) {
+		return true
+	}
+	return !hasExternalCatchAll
+}
+
 func (c *Controller) syncFallbackKourierTLS(ctx context.Context) (string, string, string, error, bool) {
 	if c.CertsDir == "" {
 		return "", "", "", nil, false
 	}
-	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
+	certPath, keyPath, _, dirName, transientErr, ok := c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
+	return certPath, keyPath, dirName, transientErr, ok
 }
 
-func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string) (string, string, string, error, bool) {
+func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string) (string, string, []string, string, error, bool) {
 	if namespace == "" || name == "" {
-		return "", "", "", nil, false
+		return "", "", nil, "", nil, false
 	}
 	raw, err := c.API.Resource(secretGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", "", "", nil, false
+			return "", "", nil, "", nil, false
 		}
-		return "", "", "", fmt.Errorf("get TLS secret %s/%s: %w", namespace, name, err), false
+		return "", "", nil, "", fmt.Errorf("get TLS secret %s/%s: %w", namespace, name, err), false
 	}
 	var secret corev1.Secret
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &secret); err != nil {
-		return "", "", "", nil, false
+		return "", "", nil, "", nil, false
 	}
 	certBytes := secret.Data[corev1.TLSCertKey]
 	keyBytes := secret.Data[corev1.TLSPrivateKeyKey]
 	if len(certBytes) == 0 || len(keyBytes) == 0 {
-		return "", "", "", nil, false
+		return "", "", nil, "", nil, false
 	}
-	if _, err := tls.X509KeyPair(certBytes, keyBytes); err != nil {
-		return "", "", "", nil, false
+	pair, err := tls.X509KeyPair(certBytes, keyBytes)
+	if err != nil || len(pair.Certificate) == 0 {
+		return "", "", nil, "", nil, false
+	}
+	var certHosts []string
+	if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil {
+		for _, dns := range leaf.DNSNames {
+			if trimmed := strings.TrimSpace(dns); trimmed != "" && trimmed != "*" {
+				certHosts = append(certHosts, trimmed)
+			}
+		}
+		if len(certHosts) == 0 {
+			if cn := strings.TrimSpace(leaf.Subject.CommonName); cn != "" && cn != "*" && strings.Contains(cn, ".") && !strings.ContainsAny(cn, " \t/") {
+				certHosts = append(certHosts, cn)
+			}
+		}
 	}
 	dirName := certDirKey(namespace, name, certBytes, keyBytes)
 	dir := filepath.Join(c.CertsDir, dirName)
 	certPath := filepath.Join(dir, "tls.crt")
 	keyPath := filepath.Join(dir, "tls.key")
 	if _, err := writeAtomicMode(certPath, certBytes, 0o644, 0o700); err != nil {
-		return "", "", "", fmt.Errorf("write TLS cert %s/%s: %w", namespace, name, err), false
+		return "", "", nil, "", fmt.Errorf("write TLS cert %s/%s: %w", namespace, name, err), false
 	}
 	if _, err := writeAtomicMode(keyPath, keyBytes, 0o600, 0o700); err != nil {
-		return "", "", "", fmt.Errorf("write TLS key %s/%s: %w", namespace, name, err), false
+		return "", "", nil, "", fmt.Errorf("write TLS key %s/%s: %w", namespace, name, err), false
 	}
-	return certPath, keyPath, dirName, nil, true
+	return certPath, keyPath, certHosts, dirName, nil, true
 }
 
 func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
@@ -975,18 +1160,25 @@ func (c *Controller) ensureIngressPending(
 	ctx context.Context,
 	ing *netv1alpha1.Ingress,
 	reason, message string,
+	publicLB, privateLB []netv1alpha1.LoadBalancerIngressStatus,
 ) error {
 	cond := ing.Status.GetCondition(netv1alpha1.IngressConditionReady)
 	if cond != nil &&
 		!cond.IsTrue() &&
 		cond.Reason == reason &&
 		cond.Message == message &&
-		ing.Status.ObservedGeneration == ing.Generation {
+		ing.Status.ObservedGeneration == ing.Generation &&
+		ing.Status.PublicLoadBalancer != nil &&
+		ing.Status.PrivateLoadBalancer != nil &&
+		slices.Equal(ing.Status.PublicLoadBalancer.Ingress, publicLB) &&
+		slices.Equal(ing.Status.PrivateLoadBalancer.Ingress, privateLB) {
 		return nil
 	}
 	desired := ing.DeepCopy()
 	desired.Status.InitializeConditions()
 	desired.Status.ObservedGeneration = desired.Generation
+	desired.Status.PublicLoadBalancer = &netv1alpha1.LoadBalancerStatus{Ingress: publicLB}
+	desired.Status.PrivateLoadBalancer = &netv1alpha1.LoadBalancerStatus{Ingress: privateLB}
 	desired.Status.MarkLoadBalancerNotReady()
 	desired.Status.MarkIngressNotReady(reason, message)
 	objMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
