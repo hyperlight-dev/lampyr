@@ -1034,13 +1034,13 @@ func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 		session: "sess-1",
 		fiber:   fiber,
 		client:  client,
-		busy:    true,
+		active:  1,
 	}
 	pool.slots = []*routerSlot{slot}
 	pool.busy = 1
 
 	// 1. With a waiter queued, the handed slot transfers directly to that waiter.
-	waiter := &slotWaiter{ch: make(chan *routerSlot, 1)}
+	waiter := &slotWaiter{ch: make(chan *routerSlot, 1), client: client}
 	pool.waiters = []*slotWaiter{waiter}
 	router.returnHandedSlot(pool, slot)
 	select {
@@ -1051,24 +1051,24 @@ func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	default:
 		t.Fatal("expected waiter to receive handed slot")
 	}
-	if !slot.busy || pool.busy != 1 {
-		t.Fatalf("after waiter handoff slot.busy=%v pool.busy=%d, want true/1", slot.busy, pool.busy)
+	if slot.active != 1 || pool.busy != 1 {
+		t.Fatalf("after waiter handoff slot.active=%d pool.busy=%d, want 1/1", slot.active, pool.busy)
 	}
 
 	// 2. With no waiters and an open pool, the slot returns to idle in pool.slots.
 	router.returnHandedSlot(pool, slot)
-	if slot.busy || pool.busy != 0 || len(pool.slots) != 1 {
-		t.Fatalf("after idle return slot.busy=%v pool.busy=%d slots=%d, want false/0/1", slot.busy, pool.busy, len(pool.slots))
+	if slot.active != 0 || pool.busy != 0 || len(pool.slots) != 1 {
+		t.Fatalf("after idle return slot.active=%d pool.busy=%d slots=%d, want 0/0/1", slot.active, pool.busy, len(pool.slots))
 	}
 
 	// 3. When the pool is closed, the slot is removed and its Fiber is released.
-	slot.busy = true
+	slot.active = 1
 	pool.busy = 1
 	pool.closed = true
 	router.returnHandedSlot(pool, slot)
 	router.releases.Wait()
-	if slot.busy || pool.busy != 0 || len(pool.slots) != 0 {
-		t.Fatalf("after closed return slot.busy=%v pool.busy=%d slots=%d, want false/0/0", slot.busy, pool.busy, len(pool.slots))
+	if slot.active != 0 || pool.busy != 0 || len(pool.slots) != 0 {
+		t.Fatalf("after closed return slot.active=%d pool.busy=%d slots=%d, want 0/0/0", slot.active, pool.busy, len(pool.slots))
 	}
 	client.mu.Lock()
 	_, stillPresent := client.sessions["sess-1"]
@@ -1917,3 +1917,590 @@ func TestRequestCancelledWhileQueuedInFIFO(t *testing.T) {
 		t.Fatalf("post-cancel warm request failed or missed cache: code=%d clones=%d->%d", rec3.Code, beforeReq3, home.clones.Load())
 	}
 }
+
+func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	poolKey := revision.Namespace + "/" + revision.Revision
+	zero := int64(0)
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &zero
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	releaseColdClones := make(chan struct{})
+	var coldClonesEntered atomic.Int32
+	bothColdEntered := make(chan struct{})
+	home := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			if coldClonesEntered.Add(1) == 2 {
+				close(bothColdEntered)
+			}
+			select {
+			case <-releaseColdClones:
+			case <-ctx.Done():
+			}
+		},
+	}
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 2, Client: home},
+	}
+
+	const concurrency = 16
+	var inWave1, inWave2 atomic.Int32
+	allInWave1 := make(chan struct{})
+	releaseWave1 := make(chan struct{})
+	allInWave2 := make(chan struct{})
+	releaseWave2 := make(chan struct{})
+	client.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/wave1":
+			if inWave1.Add(1) == concurrency {
+				close(allInWave1)
+			}
+			<-releaseWave1
+		case "/wave2":
+			if inWave2.Add(1) == concurrency {
+				close(allInWave2)
+			}
+			<-releaseWave2
+		}
+		fmt.Fprint(w, "ok")
+	})
+
+	// Wave 1: 16 concurrent cold requests across MaxFibers=2 (8 seats per Fiber)
+	// must coalesce onto 2 Fibers and issue only 2 Clone(CREATE) RPCs total.
+	var wg1 sync.WaitGroup
+	errs1 := make(chan int, concurrency)
+	for range concurrency {
+		wg1.Go(func() {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/wave1", revision))
+			if rec.Code != http.StatusOK {
+				errs1 <- rec.Code
+			}
+		})
+	}
+	<-bothColdEntered
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for {
+		router.mu.RLock()
+		pool := router.pools[poolKey]
+		router.mu.RUnlock()
+		var totalActive int
+		if pool != nil {
+			pool.mu.Lock()
+			for _, s := range pool.slots {
+				totalActive += s.active
+			}
+			pool.mu.Unlock()
+		}
+		if totalActive == concurrency {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			close(releaseColdClones)
+			close(releaseWave1)
+			t.Fatalf("timed out waiting for %d concurrent seats to join 2 cold slots (got %d)", concurrency, totalActive)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseColdClones)
+
+	select {
+	case <-allInWave1:
+	case <-time.After(2 * time.Second):
+		close(releaseWave1)
+		t.Fatalf("only %d/%d concurrent requests reached Fibers simultaneously", inWave1.Load(), concurrency)
+	}
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 2 {
+		close(releaseWave1)
+		t.Fatalf("fibers_busy during 16 concurrent requests on 2 Fibers = %v, want 2", busy)
+	}
+	close(releaseWave1)
+	wg1.Wait()
+	close(errs1)
+	for code := range errs1 {
+		t.Fatalf("wave 1 request failed with %d", code)
+	}
+	if got := baseHome.clones.Load(); got != 2 {
+		t.Fatalf("cold wave Clone RPCs = %d, want 2", got)
+	}
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 0 {
+		t.Fatalf("fibers_busy after wave 1 drained = %v, want 0", busy)
+	}
+
+	// Wave 2: 16 concurrent warm requests reuse the 16 keep-alive sockets with 0 Clones.
+	var wg2 sync.WaitGroup
+	errs2 := make(chan int, concurrency)
+	for range concurrency {
+		wg2.Go(func() {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/wave2", revision))
+			if rec.Code != http.StatusOK {
+				errs2 <- rec.Code
+			}
+		})
+	}
+	select {
+	case <-allInWave2:
+	case <-time.After(2 * time.Second):
+		close(releaseWave2)
+		t.Fatalf("only %d/%d warm requests reached Fibers simultaneously", inWave2.Load(), concurrency)
+	}
+	close(releaseWave2)
+	wg2.Wait()
+	close(errs2)
+	for code := range errs2 {
+		t.Fatalf("wave 2 request failed with %d", code)
+	}
+	if got := baseHome.clones.Load(); got != 2 {
+		t.Fatalf("warm wave issued extra Clone RPCs: total = %d, want 2", got)
+	}
+}
+
+func TestMultiConcurrentReverifyAndLeaderCancelSingleFlight(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	poolKey := revision.Namespace + "/" + revision.Revision
+	cc := int64(8)
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &cc
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	const followers = 3
+	var followersInHandler atomic.Int32
+	allFollowersInHandler := make(chan struct{})
+	releaseFollowers := make(chan struct{})
+	var burstInHandler atomic.Int32
+	allBurst := make(chan struct{})
+	releaseBurst := make(chan struct{})
+	client.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/follower-"):
+			if followersInHandler.Add(1) == followers {
+				close(allFollowersInHandler)
+			}
+			<-releaseFollowers
+		case r.URL.Path == "/burst8":
+			if burstInHandler.Add(1) == 8 {
+				close(allBurst)
+			}
+			<-releaseBurst
+		}
+		fmt.Fprint(w, "ok")
+	})
+
+	cloneEntered := make(chan struct{})
+	releaseClone := make(chan struct{})
+	var cloneSeq atomic.Int32
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	gatedHome := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			switch cloneSeq.Add(1) {
+			case 1:
+				close(cloneEntered)
+				select {
+				case <-releaseClone:
+				case <-ctx.Done():
+				}
+			case 2:
+				// Wait until all 8 burst callers hold seats on the slot (3 in
+				// /burst8 via pooled connections, 1 leader here, 4 followers
+				// coalesced onto readyCh) before completing reverify.
+				for ctx.Err() == nil {
+					router.mu.RLock()
+					pool := router.pools[poolKey]
+					router.mu.RUnlock()
+					var active int
+					if pool != nil {
+						pool.mu.Lock()
+						if len(pool.slots) == 1 {
+							active = pool.slots[0].active
+						}
+						pool.mu.Unlock()
+					}
+					if active == 8 && burstInHandler.Load() == 3 {
+						time.Sleep(5 * time.Millisecond)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}
+		},
+	}
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 1, Client: gatedHome},
+	}
+
+	// Leader starts cold Clone then cancels its client context while 3 followers
+	// wait on selected.ready; followers must still succeed via the shared Clone.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		req := revisionRequest(http.MethodGet, "/leader", revision).WithContext(leaderCtx)
+		router.ServeHTTP(rec, req)
+		leaderDone <- rec.Code
+	}()
+	<-cloneEntered
+
+	var fwg sync.WaitGroup
+	followerCodes := make(chan int, followers)
+	for i := range followers {
+		fwg.Go(func() {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, revisionRequest(http.MethodGet, fmt.Sprintf("/follower-%d", i), revision))
+			followerCodes <- rec.Code
+		})
+	}
+	waitFollowers := time.Now().Add(2 * time.Second)
+	for {
+		router.mu.RLock()
+		pool := router.pools[poolKey]
+		router.mu.RUnlock()
+		var active int
+		if pool != nil {
+			pool.mu.Lock()
+			if len(pool.slots) == 1 {
+				active = pool.slots[0].active
+			}
+			pool.mu.Unlock()
+		}
+		if active == 1+followers {
+			break
+		}
+		if time.Now().After(waitFollowers) {
+			cancelLeader()
+			close(releaseClone)
+			close(releaseFollowers)
+			t.Fatalf("timed out waiting for followers to join cold slot (active=%d)", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// While Clone is still blocked, fibers_busy must remain 0 (acquiring, not proxying).
+	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 0 {
+		cancelLeader()
+		close(releaseClone)
+		close(releaseFollowers)
+		t.Fatalf("fibers_busy while cold-cloning = %v, want 0", busy)
+	}
+	cancelLeader()
+	close(releaseClone)
+	<-allFollowersInHandler
+	close(releaseFollowers)
+
+	<-leaderDone
+	fwg.Wait()
+	close(followerCodes)
+	for code := range followerCodes {
+		if code != http.StatusOK {
+			t.Fatalf("follower failed with %d after leader canceled", code)
+		}
+	}
+	if got := baseHome.clones.Load(); got != 1 {
+		t.Fatalf("cold Clone RPCs = %d, want 1", got)
+	}
+
+	// Now expand from 3 warm connections to 8 concurrent requests on the single
+	// cached Fiber: the 5 unpooled seats must coalesce onto 1 reverify Clone.
+	var bwg sync.WaitGroup
+	burstErrs := make(chan int, 8)
+	for range 8 {
+		bwg.Go(func() {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/burst8", revision))
+			if rec.Code != http.StatusOK {
+				burstErrs <- rec.Code
+			}
+		})
+	}
+	select {
+	case <-allBurst:
+	case <-time.After(2 * time.Second):
+		close(releaseBurst)
+		t.Fatalf("only %d/8 burst requests reached Fiber simultaneously", burstInHandler.Load())
+	}
+	close(releaseBurst)
+	bwg.Wait()
+	close(burstErrs)
+	for code := range burstErrs {
+		t.Fatalf("burst request failed with %d", code)
+	}
+	if got := baseHome.clones.Load(); got != 2 {
+		t.Fatalf("total Clone RPCs after 8-way cached expansion = %d, want 2 (1 create + 1 single-flight reverify)", got)
+	}
+}
+
+type gatedCloneHome struct {
+	*watchedCountingHome
+	onClone func(context.Context)
+}
+
+func (g *gatedCloneHome) Clone(ctx context.Context, token, session string, deadline time.Duration, payload []byte) (consumer.Fiber, error) {
+	if g.onClone != nil {
+		g.onClone(ctx)
+	}
+	return g.watchedCountingHome.Clone(ctx, token, session, deadline, payload)
+}
+
+type refTrackedHome struct {
+	*watchedCountingHome
+	refs atomic.Int32
+}
+
+func (r *refTrackedHome) Hold() error {
+	r.refs.Add(1)
+	return nil
+}
+
+func (r *refTrackedHome) Drop() {
+	if r.refs.Add(-1) < 0 {
+		panic("negative home connection refcount")
+	}
+}
+
+type gatedResolveSwitch struct {
+	mu        sync.Mutex
+	current   HomeGrant
+	onResolve func()
+}
+
+func (g *gatedResolveSwitch) Resolve(_ context.Context, _, _ string) (HomeGrant, error) {
+	g.mu.Lock()
+	grant := g.current
+	g.mu.Unlock()
+	if g.onResolve != nil {
+		g.onResolve()
+	}
+	return grant, nil
+}
+
+func (*gatedResolveSwitch) Forget(string, string, string) {}
+func (*gatedResolveSwitch) Retain(map[string]bool)        {}
+func (*gatedResolveSwitch) Close() error                  { return nil }
+
+func TestCrossHomeWaiterHandoffRacedByOldHomeJoinNeverClonesAcrossHomes(t *testing.T) {
+	router, clientB, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	poolKey := revision.Namespace + "/" + revision.Revision
+	cc := int64(8)
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &cc
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	clientA := &testFiberClient{
+		sessions: map[string]consumer.Fiber{},
+		servers:  map[string]*httptest.Server{},
+	}
+	t.Cleanup(func() {
+		clientA.mu.Lock()
+		defer clientA.mu.Unlock()
+		for _, srv := range clientA.servers {
+			srv.Close()
+		}
+	})
+
+	r1InHandler := make(chan struct{})
+	releaseR1 := make(chan struct{})
+	r2InHandler := make(chan struct{})
+	releaseR2 := make(chan struct{})
+	clientB.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/r1":
+			close(r1InHandler)
+			<-releaseR1
+		case "/r2":
+			close(r2InHandler)
+			<-releaseR2
+		}
+		fmt.Fprint(w, "from-B")
+	})
+	clientA.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "from-A")
+	})
+
+	homeB := &refTrackedHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: clientB},
+			status:            consumer.Status{GrantUID: "grant-b", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+	}
+	homeA := &refTrackedHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: clientA},
+			status:            consumer.Status{GrantUID: "grant-a", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+	}
+
+	var resolveCalls atomic.Int32
+	r2ResolvedB := make(chan struct{})
+	allowR2EnterClone := make(chan struct{})
+	wRefreshEntered := make(chan struct{})
+	allowWRefreshReturn := make(chan struct{})
+
+	resolver := &gatedResolveSwitch{
+		current: HomeGrant{UID: "grant-b", Token: "tok-b", MaxFibers: 1, Client: homeB},
+	}
+	resolver.onResolve = func() {
+		switch resolveCalls.Add(1) {
+		case 2:
+			// R2 resolves Home B before the switch, then pauses before entering clone().
+			close(r2ResolvedB)
+			<-allowR2EnterClone
+		case 4:
+			// W's post-wait refresh Resolve: pause while R2 joins Slot S on Home B.
+			close(wRefreshEntered)
+			<-allowWRefreshReturn
+		}
+	}
+	router.homes = resolver
+
+	// 1. R1 warms Slot S on Home B (active=1).
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/r1", revision))
+	})
+	<-r1InHandler
+
+	// 2. R2 resolves Home B (call #2) and pauses before clone().
+	r2Done := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/r2", revision))
+		r2Done <- rec.Code
+	}()
+	<-r2ResolvedB
+
+	// 3. Switch resolver to Home A; W arrives (call #3), sees Slot S active on B
+	// with MaxFibers=1, and queues in pool.waiters with client=homeA.
+	resolver.mu.Lock()
+	resolver.current = HomeGrant{UID: "grant-a", Token: "tok-a", MaxFibers: 1, Client: homeA}
+	resolver.mu.Unlock()
+
+	wDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/w", revision))
+		wDone <- rec
+	}()
+	waitQueued := time.Now().Add(time.Second)
+	for {
+		router.mu.RLock()
+		pool := router.pools[poolKey]
+		router.mu.RUnlock()
+		var n int
+		if pool != nil {
+			pool.mu.Lock()
+			n = len(pool.waiters)
+			pool.mu.Unlock()
+		}
+		if n == 1 {
+			break
+		}
+		if time.Now().After(waitQueued) {
+			t.Fatal("timed out waiting for W to queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 4. R1 finishes, handing Slot S (active=1, client=homeB) to W. W enters
+	// post-wait resolveHeld (call #4). While W is paused there, let R2 join S!
+	close(releaseR1)
+	<-wRefreshEntered
+	close(allowR2EnterClone)
+	<-r2InHandler
+
+	// 5. Resume W's refresh (returning Home A while S now has active=2 on Home B).
+	// W must release its seat on S, re-queue for Home A, and switch cleanly once R2 exits.
+	close(allowWRefreshReturn)
+	time.Sleep(10 * time.Millisecond)
+	close(releaseR2)
+
+	if code := <-r2Done; code != http.StatusOK {
+		t.Fatalf("R2 status = %d, want 200", code)
+	}
+	wRec := <-wDone
+	wg.Wait()
+	if wRec.Code != http.StatusOK || wRec.Body.String() != "from-A" {
+		t.Fatalf("W response = %d %q, want 200 from-A", wRec.Code, wRec.Body.String())
+	}
+
+	// Verify Home A never received a session name belonging to grant-b.
+	clientA.mu.Lock()
+	for sess := range clientA.sessions {
+		if strings.HasPrefix(sess, "grant-b-") {
+			clientA.mu.Unlock()
+			t.Fatalf("Home A cloned grant-b session %q across homes", sess)
+		}
+	}
+	clientA.mu.Unlock()
+
+	if err := router.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if gotB, gotA := homeB.refs.Load(), homeA.refs.Load(); gotB != 0 || gotA != 0 {
+		t.Fatalf("home connection ref leak after Close: homeB=%d homeA=%d, want 0/0", gotB, gotA)
+	}
+}
+
+func TestReturnHandedDeadSlotWakesRemainingWaiterWithReplacement(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	pool := &routerPool{
+		namespace: revision.Namespace,
+		revision:  revision.Revision,
+		idle:      time.Minute,
+		limit:     1,
+		slotCap:   2,
+	}
+	router.mu.Lock()
+	router.pools[revision.Namespace+"/"+revision.Revision] = pool
+	router.mu.Unlock()
+
+	fiber, err := client.Clone(context.Background(), "token", "grant-1-1", time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := &routerSlot{
+		session:  "grant-1-1",
+		grantUID: "grant-1",
+		fiber:    fiber,
+		client:   client,
+		active:   1,
+		dead:     true,
+	}
+	pool.slots = []*routerSlot{slot}
+	w2 := &slotWaiter{ch: make(chan *routerSlot, 1), client: client}
+	pool.waiters = []*slotWaiter{w2}
+
+	router.returnHandedSlot(pool, slot)
+	select {
+	case replacement := <-w2.ch:
+		if replacement == nil || replacement == slot || replacement.dead || replacement.active != 1 {
+			t.Fatalf("unexpected replacement handed to W2: %+v", replacement)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("W2 was not woken with a replacement slot when dead handed slot drained")
+	}
+}
+
+

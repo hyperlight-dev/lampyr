@@ -71,13 +71,21 @@ func tokenDigest(token []byte) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(token))
 }
 
+// DefaultReuseSlotConcurrency is the concurrent HTTP request cap per warm
+// reuse Fiber when containerConcurrency is 0 (unlimited in Knative).
+const (
+	DefaultReuseSlotConcurrency = 8
+	MaxReuseSlotConcurrency     = 32
+)
+
 type RevisionRoute struct {
-	Kind      string                  `json:"kind"`
-	Namespace string                  `json:"namespace"`
-	Revision  string                  `json:"revision"`
-	Execution project.ExecutionPolicy `json:"execution"`
-	Timeout   string                  `json:"timeout"`
-	Routed    bool                    `json:"routed"`
+	Kind                 string                  `json:"kind"`
+	Namespace            string                  `json:"namespace"`
+	Revision             string                  `json:"revision"`
+	Execution            project.ExecutionPolicy `json:"execution"`
+	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+	Timeout              string                  `json:"timeout"`
+	Routed               bool                    `json:"routed"`
 }
 
 func (revision RevisionRoute) Version() string {
@@ -91,14 +99,42 @@ func (revision RevisionRoute) Validate() error {
 		!grantName.MatchString(revision.Revision) {
 		return fmt.Errorf("Revision route kind, namespace and revision are required")
 	}
-	if _, err := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution(); err != nil {
+	effective, err := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution()
+	if err != nil {
 		return err
+	}
+	if revision.ContainerConcurrency != nil {
+		cc := *revision.ContainerConcurrency
+		if cc < 0 || cc > MaxReuseSlotConcurrency {
+			return fmt.Errorf("Revision route containerConcurrency must be in 0..%d", MaxReuseSlotConcurrency)
+		}
+		if effective.Mode == project.ExecutionFresh && cc != 1 {
+			return fmt.Errorf("Revision route containerConcurrency must be 1 for fresh execution")
+		}
 	}
 	timeout, err := time.ParseDuration(revision.Timeout)
 	if err != nil || timeout <= 0 {
 		return fmt.Errorf("Revision route timeout must be a positive duration")
 	}
 	return nil
+}
+
+// SlotConcurrency returns the maximum concurrent active requests per Fiber
+// slot for this Revision. Fresh execution always isolates 1 request per Fiber;
+// reuse defaults to 1 when ContainerConcurrency is unset,
+// DefaultReuseSlotConcurrency when 0, or min(ContainerConcurrency, 32).
+func (revision RevisionRoute) SlotConcurrency(execution project.ExecutionPolicy) int {
+	if execution.Mode != project.ExecutionReuse || revision.ContainerConcurrency == nil {
+		return 1
+	}
+	c := *revision.ContainerConcurrency
+	if c == 0 {
+		return DefaultReuseSlotConcurrency
+	}
+	if c < 1 {
+		return 1
+	}
+	return int(min(c, MaxReuseSlotConcurrency))
 }
 
 type FiberClient interface {
@@ -112,9 +148,17 @@ type slotOutcome int
 
 const (
 	slotOK slotOutcome = iota
+	slotClientCanceled
 	slotUpstreamFailed
 	slotDestroy
 )
+
+type cloneFlight struct {
+	done  chan struct{}
+	fiber consumer.Fiber
+	err   error
+	keep  bool
+}
 
 type routerSlot struct {
 	session          string
@@ -128,7 +172,11 @@ type routerSlot struct {
 	departures       uint64
 	departuresKnown  bool
 	endpointVerified bool
-	busy             bool
+	verifyGen        uint64
+	active           int
+	proxying         int
+	flight           *cloneFlight
+	dead             bool
 	lastUse          time.Time
 }
 
@@ -159,7 +207,8 @@ func (pool *routerPool) releaseForLocked(slot *routerSlot) slotRelease {
 }
 
 type slotWaiter struct {
-	ch chan *routerSlot
+	ch     chan *routerSlot
+	client FiberClient
 }
 
 type watchSeqKey struct {
@@ -175,9 +224,32 @@ type routerPool struct {
 	waiters             []*slotWaiter
 	minWatchSeq         map[watchSeqKey]uint64
 	busy                int
+	slotCap             int
 	idle                time.Duration
 	limit               int
 	closed              bool
+}
+
+func (pool *routerPool) syncBusyLocked() int {
+	busy := 0
+	for _, s := range pool.slots {
+		if s.active > 0 || s.flight != nil {
+			busy++
+		}
+	}
+	pool.busy = busy
+	return busy
+}
+
+func (pool *routerPool) popWaiterLocked(slot *routerSlot, addingSeat bool) *slotWaiter {
+	requireSameHome := addingSeat || slot.active > 1 || slot.flight != nil
+	for i, w := range pool.waiters {
+		if !requireSameHome || (slot.client != nil && w.client == slot.client) {
+			pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
+			return w
+		}
+	}
+	return nil
 }
 
 type Router struct {
@@ -401,7 +473,7 @@ func newHTTP1Transport() http.RoundTripper {
 	transport.Proxy = nil
 	transport.DialContext = newCachedSafeDialer()
 	transport.MaxIdleConns = 2048
-	transport.MaxIdleConnsPerHost = 16
+	transport.MaxIdleConnsPerHost = MaxReuseSlotConcurrency
 	transport.IdleConnTimeout = 90 * time.Second
 	return transport
 }
@@ -525,7 +597,7 @@ func newH2CTransport() http.RoundTripper {
 	transport.Proxy = nil
 	transport.DialContext = newCachedSafeDialer()
 	transport.MaxIdleConns = 2048
-	transport.MaxIdleConnsPerHost = 16
+	transport.MaxIdleConnsPerHost = MaxReuseSlotConcurrency
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
@@ -627,12 +699,14 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 	retain := map[string]bool{}
 	routed := map[string]bool{}
 	idle := map[string]time.Duration{}
+	slotCaps := map[string]int{}
 	for key, revision := range revisions {
 		if revision.Routed {
 			retain[key] = true
 			routed[key] = true
 			execution, _ := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution()
 			idle[key], _ = time.ParseDuration(execution.IdleTimeout)
+			slotCaps[key] = revision.SlotConcurrency(execution)
 		}
 	}
 	router.mu.Lock()
@@ -657,12 +731,19 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 				reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(0)
 				reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(0)
 				reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(0)
+				pool.mu.Lock()
+				wasConcurrent := pool.slotCap > 1
+				pool.mu.Unlock()
+				if wasConcurrent {
+					fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(0)
+				}
 			}
 			removed = append(removed, pool)
 			continue
 		}
 		pool.mu.Lock()
 		pool.idle = idle[key]
+		pool.slotCap = slotCaps[key]
 		pool.mu.Unlock()
 	}
 	router.mu.Unlock()
@@ -731,7 +812,7 @@ func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 	var released []slotRelease
 	retained := pool.slots[:0]
 	for _, slot := range pool.slots {
-		if !slot.busy && (pool.closed || now.Sub(slot.lastUse) >= pool.idle) {
+		if slot.active == 0 && slot.flight == nil && (pool.closed || slot.dead || now.Sub(slot.lastUse) >= pool.idle) {
 			released = append(released, pool.releaseForLocked(slot))
 		} else {
 			retained = append(retained, slot)
@@ -739,6 +820,7 @@ func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 	}
 	pool.slots = retained
 	pruneWatchWatermarksLocked(pool)
+	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	for _, waiter := range waiters {
 		close(waiter.ch)
@@ -934,7 +1016,7 @@ func (router *Router) nextRetryGrant(
 	return fresh, nil, true
 }
 
-func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCacheMiss func()) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
@@ -944,7 +1026,7 @@ func (router *Router) acquireSlot(ctx, request context.Context, namespace, revis
 	}
 	deadline := time.Now().Add(router.AcquireTimeout)
 	for attempt := 0; ; attempt++ {
-		fiber, finish, reverify, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant, onCacheMiss)
+		fiber, finish, reverify, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant, onCache)
 		if err == nil {
 			return fiber, finish, reverify, nil
 		}
@@ -1032,6 +1114,38 @@ func pause(request context.Context, deadline time.Time, d time.Duration) bool {
 // the client turns it back into deadline before it waits, and fiberd
 // measures what is left of that from when the Clone arrives, so a slow
 // connect does not give the helper more time than the request has.
+func (router *Router) releaseAndWakeReplacement(pool *routerPool, destroyRel slotRelease, replacement *routerSlot, syncRelease bool) {
+	if syncRelease || replacement != nil {
+		router.endSlot(destroyRel)
+	} else {
+		router.endSlotLater(destroyRel)
+	}
+	if replacement == nil {
+		return
+	}
+	var cleanup bool
+	pool.mu.Lock()
+	if !pool.closed && len(pool.waiters) > 0 {
+		waiter := pool.waiters[0]
+		pool.waiters = pool.waiters[1:]
+		waiter.ch <- replacement
+	} else {
+		replacement.active = 0
+		for index, slot := range pool.slots {
+			if slot == replacement {
+				pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+				break
+			}
+		}
+		cleanup = true
+	}
+	pool.syncBusyLocked()
+	pool.mu.Unlock()
+	if cleanup {
+		router.observeReusePool(pool)
+	}
+}
+
 func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 	if handed == nil {
 		return
@@ -1039,34 +1153,48 @@ func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 	var handoffDone bool
 	var destroyStale bool
 	var staleRel slotRelease
+	var replacement *routerSlot
 	pool.mu.Lock()
-	if !pool.closed && len(pool.waiters) > 0 {
-		next := pool.waiters[0]
-		pool.waiters = pool.waiters[1:]
-		next.ch <- handed
-		handoffDone = true
-	} else {
-		if handed.busy {
-			handed.busy = false
-			pool.busy--
+	if !pool.closed && !handed.dead {
+		if next := pool.popWaiterLocked(handed, false); next != nil {
+			next.ch <- handed
+			handoffDone = true
 		}
-		if pool.closed {
+	}
+	if !handoffDone {
+		if handed.active > 0 {
+			handed.active--
+		}
+		if (pool.closed || handed.dead) && handed.active == 0 && handed.flight == nil {
+			staleRel = pool.releaseForLocked(handed)
+			prefix := handed.grantUID
+			if prefix == "" {
+				prefix = pool.revision
+			}
 			for idx, slot := range pool.slots {
 				if slot == handed {
-					pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+					if !pool.closed && len(pool.waiters) > 0 && len(pool.slots) <= pool.limit {
+						replacement = &routerSlot{
+							session: fmt.Sprintf("%s-%d", prefix, router.sequence.Add(1)),
+							active:  1,
+						}
+						pool.slots[idx] = replacement
+					} else {
+						pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+					}
 					break
 				}
 			}
 			destroyStale = true
-			staleRel = pool.releaseForLocked(handed)
 			pruneWatchWatermarksLocked(pool)
 		}
+		pool.syncBusyLocked()
 	}
 	pool.mu.Unlock()
 	if !handoffDone {
 		router.observeReusePool(pool)
 		if destroyStale {
-			router.endSlotLater(staleRel)
+			router.releaseAndWakeReplacement(pool, staleRel, replacement, false)
 		}
 	}
 }
@@ -1076,6 +1204,7 @@ func (router *Router) cloneReuseSlot(
 	deadline time.Time,
 	whole bool,
 	waited bool,
+	slotCap int,
 	namespace, revision string,
 	grant HomeGrant,
 	pool *routerPool,
@@ -1090,19 +1219,26 @@ func (router *Router) cloneReuseSlot(
 			preOK = true
 		}
 	}
-	cloneCtx, cancel := context.WithDeadline(request, deadline)
+	cloneParent := request
+	if slotCap > 1 {
+		// Shared reuse slots may have concurrent followers waiting on ready;
+		// prevent one early-disconnecting caller from canceling their shared Clone.
+		cloneParent = context.Background()
+	}
+	cloneCtx, cancel := context.WithDeadline(cloneParent, deadline)
 	fiber, cloneErr := grant.Client.Clone(cloneCtx, grant.Token, selected.session, time.Until(deadline), nil)
 	waitExhausted := waited && cloneCtx.Err() != nil
-	cut := (!whole || waited) && cloneCtx.Err() != nil
+	cut := (!whole || waited || request.Err() != nil) && (cloneCtx.Err() != nil || request.Err() != nil)
 	cancel()
 	if cloneErr != nil {
 		pool.mu.Lock()
+		hasExistingFiber := selected.fiber.ID != ""
 		pruneWatchWatermarksLocked(pool)
 		pool.mu.Unlock()
 		if !cut {
 			router.forgetHome(request, namespace, revision, grant.UID, cloneErr)
 		}
-		keepRunning := backpressure(cloneErr) || (waitExhausted && selected.fiber.ID != "")
+		keepRunning := backpressure(cloneErr) || (waitExhausted && hasExistingFiber)
 		return consumer.Fiber{}, keepRunning, cloneErr
 	}
 	pool.mu.Lock()
@@ -1127,12 +1263,13 @@ func (router *Router) cloneReuseSlot(
 	selected.departures = preDepartures
 	selected.departuresKnown = preOK && preEpoch == fiber.Fence.Epoch
 	selected.endpointVerified = true
+	selected.verifyGen++
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
 	return fiber, true, nil
 }
 
-func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCacheMiss func()) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
@@ -1159,9 +1296,13 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		}
 	}
 	router.mu.Lock()
+	slotCap := 1
+	if rev, ok := router.revisions[poolKey]; ok {
+		slotCap = rev.SlotConcurrency(execution)
+	}
 	pool := router.pools[poolKey]
 	if pool == nil {
-		pool = &routerPool{namespace: namespace, revision: revision, idle: idle}
+		pool = &routerPool{namespace: namespace, revision: revision, idle: idle, slotCap: slotCap}
 		router.pools[poolKey] = pool
 	}
 	router.mu.Unlock()
@@ -1171,45 +1312,62 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		drop(grant.Client)
 		return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
 	}
-	pool.limit = grant.MaxFibers
-	for !pool.closed && len(pool.waiters) > 0 && len(pool.slots) < grant.MaxFibers {
-		head := pool.waiters[0]
-		pool.waiters = pool.waiters[1:]
-		grown := &routerSlot{
-			session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
-			busy:    true,
-		}
-		pool.slots = append(pool.slots, grown)
-		pool.busy++
-		head.ch <- grown
-	}
 	var selected *routerSlot
 	waited := false
-	for _, slot := range pool.slots {
-		if !slot.busy {
-			selected = slot
-			break
+selectSlot:
+	for {
+		if pool.closed {
+			pool.mu.Unlock()
+			drop(grant.Client)
+			return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
 		}
-	}
-	if selected != nil {
-		selected.busy = true
-		pool.busy++
-	} else if len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers {
-		selected = &routerSlot{
-			session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
-			busy:    true,
+		pool.limit = grant.MaxFibers
+		pool.slotCap = slotCap
+		for !pool.closed && len(pool.waiters) > 0 && len(pool.slots) < grant.MaxFibers {
+			head := pool.waiters[0]
+			pool.waiters = pool.waiters[1:]
+			grown := &routerSlot{
+				session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
+				active:  1,
+			}
+			pool.slots = append(pool.slots, grown)
+			head.ch <- grown
 		}
-		pool.slots = append(pool.slots, selected)
-		pool.busy++
-	} else {
-		maxWaiters := max(grant.MaxFibers*16, 1024)
+		selected = nil
+		for _, slot := range pool.slots {
+			if slot.dead || slot.active >= slotCap {
+				continue
+			}
+			if (slot.active > 0 || slot.flight != nil) && slot.client != grant.Client {
+				continue
+			}
+			if selected == nil || slot.active < selected.active ||
+				(slot.active == selected.active && slot.endpointVerified && !selected.endpointVerified) {
+				selected = slot
+			}
+		}
+		if selected != nil {
+			selected.active++
+			break selectSlot
+		}
+		if len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers {
+			selected = &routerSlot{
+				session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
+				active:  1,
+			}
+			pool.slots = append(pool.slots, selected)
+			break selectSlot
+		}
+		maxWaiters := max(grant.MaxFibers*slotCap*16, 1024)
 		if len(pool.waiters) >= maxWaiters || !time.Now().Before(deadline) {
+			pool.syncBusyLocked()
 			pool.mu.Unlock()
 			drop(grant.Client)
 			return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 		}
-		waiter := &slotWaiter{ch: make(chan *routerSlot, 1)}
+		waiter := &slotWaiter{ch: make(chan *routerSlot, 1), client: grant.Client}
 		pool.waiters = append(pool.waiters, waiter)
+		pool.syncBusyLocked()
 		pool.mu.Unlock()
 
 		waitCtx, cancelWait := context.WithDeadline(request, deadline)
@@ -1248,9 +1406,42 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 				}
 				return consumer.Fiber{}, nil, nil, refreshErr
 			}
+			if request.Err() != nil || !time.Now().Before(deadline) {
+				router.returnHandedSlot(pool, selected)
+				drop(freshGrant.Client)
+				drop(grant.Client)
+				if request.Err() != nil {
+					return consumer.Fiber{}, nil, nil, request.Err()
+				}
+				return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+			}
+			if router.CacheReuseEndpoints {
+				if starter, ok := freshGrant.Client.(watchStarter); ok {
+					starter.EnsureWatch()
+				}
+			}
+			pool.mu.Lock()
+			if selected.dead || pool.closed {
+				pool.mu.Unlock()
+				router.returnHandedSlot(pool, selected)
+				drop(grant.Client)
+				grant = freshGrant
+				pool.mu.Lock()
+				continue selectSlot
+			}
+			if selected.client == nil || selected.client == freshGrant.Client || (selected.active == 1 && selected.flight == nil) {
+				drop(grant.Client)
+				grant = freshGrant
+				break selectSlot
+			}
+			// Shared active slot is pinned to an older home that cannot switch
+			// until its seats drain; return our seat and reselect with freshGrant.
+			pool.mu.Unlock()
+			router.returnHandedSlot(pool, selected)
 			drop(grant.Client)
 			grant = freshGrant
 			pool.mu.Lock()
+			continue selectSlot
 		case <-waitCtx.Done():
 			cancelWait()
 			pool.mu.Lock()
@@ -1283,7 +1474,7 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 	// released there and the slot starts a new session, so no session runs
 	// on two homes.
 	var staleRel slotRelease
-	if selected.client != nil && selected.client != grant.Client {
+	if selected.client != nil && selected.client != grant.Client && selected.active == 1 && selected.flight == nil {
 		staleRel = pool.releaseForLocked(selected)
 		selected.session = fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1))
 		selected.grantUID = ""
@@ -1292,12 +1483,133 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
 		selected.departuresKnown, selected.endpointVerified = false, false
 	}
+	if selected.client != nil && selected.client != grant.Client {
+		pool.mu.Unlock()
+		router.returnHandedSlot(pool, selected)
+		drop(grant.Client)
+		return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+	}
 	// The slot keeps one hold on its home's connection: one that already
 	// holds it lets go of the request's, and an empty one takes it.
 	held := selected.client != nil
 	if !held {
 		selected.client = grant.Client
 	}
+	grantUID := grant.UID
+	var cachedAttempt atomic.Bool
+	var seatProxying bool
+	finish := func(outcome slotOutcome) {
+		wasCached := cachedAttempt.Load()
+		pool.mu.Lock()
+		selected.lastUse = time.Now()
+		if seatProxying && selected.proxying > 0 {
+			selected.proxying--
+			seatProxying = false
+		}
+		switch outcome {
+		case slotClientCanceled:
+			if slotCap == 1 {
+				selected.endpointVerified = false
+			}
+		case slotUpstreamFailed:
+			if wasCached {
+				// A cached reuse session may have been parked under memory
+				// pressure; force the next request through Clone(ATTACH) so
+				// fiberd resumes or replaces it instead of killing its state.
+				selected.endpointVerified = false
+			}
+		}
+		if pool.closed ||
+			outcome == slotDestroy ||
+			(outcome == slotUpstreamFailed && !wasCached) {
+			selected.dead = true
+		}
+		if !selected.dead && selected.active <= slotCap {
+			if waiter := pool.popWaiterLocked(selected, false); waiter != nil {
+				waiter.ch <- selected
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				return
+			}
+		}
+		if selected.active > 0 {
+			selected.active--
+		}
+		var shouldRelease bool
+		var replacement *routerSlot
+		var destroyRel slotRelease
+		if selected.dead && selected.active == 0 && selected.flight == nil {
+			shouldRelease = true
+			destroyRel = pool.releaseForLocked(selected)
+			for index, slot := range pool.slots {
+				if slot == selected {
+					if !pool.closed && len(pool.waiters) > 0 && len(pool.slots) <= pool.limit {
+						replacement = &routerSlot{
+							session: fmt.Sprintf("%s-%d", grantUID, router.sequence.Add(1)),
+							active:  1,
+						}
+						pool.slots[index] = replacement
+					} else {
+						pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+					}
+					break
+				}
+			}
+			pruneWatchWatermarksLocked(pool)
+		}
+		pool.syncBusyLocked()
+		pool.mu.Unlock()
+		router.observeReusePool(pool)
+		if shouldRelease {
+			router.releaseAndWakeReplacement(pool, destroyRel, replacement, true)
+		}
+	}
+
+	if selected.flight != nil {
+		fl := selected.flight
+		pool.syncBusyLocked()
+		pool.mu.Unlock()
+		router.observeReusePool(pool)
+		if held {
+			drop(grant.Client)
+		}
+		router.endSlotLater(staleRel)
+		waitCtx, cancelWait := context.WithDeadline(request, deadline)
+		select {
+		case <-fl.done:
+			cancelWait()
+		case <-waitCtx.Done():
+			cancelWait()
+			finish(slotOK)
+			if request.Err() != nil {
+				return consumer.Fiber{}, nil, nil, request.Err()
+			}
+			return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
+		}
+		pool.mu.Lock()
+		dead := selected.dead || pool.closed
+		if fl.err == nil && !dead && fl.fiber.Endpoint != "" {
+			selected.proxying++
+			seatProxying = true
+		}
+		pool.mu.Unlock()
+		if fl.err != nil || dead || fl.fiber.Endpoint == "" {
+			finish(slotOK)
+			if fl.err != nil {
+				return consumer.Fiber{}, nil, nil, fl.err
+			}
+			return consumer.Fiber{}, nil, nil, fmt.Errorf("reuse slot closed during clone")
+		}
+		router.observeReusePool(pool)
+		cachedAttempt.Store(true)
+		f := fl.fiber
+		f.Kind = consumer.Attach
+		if router.CacheReuseEndpoints && onCache != nil {
+			onCache("hit")
+		}
+		return f, finish, nil, nil
+	}
+
 	now := time.Now()
 	watchAllows := false
 	if snapper, ok := grant.Client.(watchSnapshotter); ok {
@@ -1331,114 +1643,96 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		selected.token == grant.Token &&
 		(selected.expiresAt.IsZero() || now.Before(selected.expiresAt)) &&
 		watchAllows
-	var cachedFiber consumer.Fiber
 	if cached {
-		cachedFiber = selected.fiber
+		cachedAttempt.Store(true)
+		cachedGen := selected.verifyGen
+		cachedFiber := selected.fiber
 		cachedFiber.Kind = consumer.Attach
-	}
-	pool.mu.Unlock()
-	router.observeReusePool(pool)
-	if held {
-		drop(grant.Client)
-	}
-	// Off the request path, since a hung home would hold it for the whole
-	// release timeout. The stale slot's hold keeps that connection open
-	// until the release ends, and the new session has a name of its own.
-	router.endSlotLater(staleRel)
-	grantUID := grant.UID
-	var cachedAttempt atomic.Bool
-	cachedAttempt.Store(cached)
-	finish := func(outcome slotOutcome) {
-		wasCached := cachedAttempt.Load()
-		pool.mu.Lock()
-		selected.lastUse = time.Now()
-		if outcome == slotUpstreamFailed && wasCached {
-			// A cached reuse session may have been parked under memory
-			// pressure; force the next request through Clone(ATTACH) so
-			// fiberd resumes or replaces it instead of killing its state.
-			selected.endpointVerified = false
-		}
-		destroy := pool.closed ||
-			outcome == slotDestroy ||
-			(outcome == slotUpstreamFailed && !wasCached)
-		if !destroy && len(pool.waiters) > 0 {
-			waiter := pool.waiters[0]
-			pool.waiters = pool.waiters[1:]
-			waiter.ch <- selected
-			pool.mu.Unlock()
-			return
-		}
-		if selected.busy {
-			selected.busy = false
-			pool.busy--
-		}
-		var replacement *routerSlot
-		var destroyRel slotRelease
-		if destroy {
-			destroyRel = pool.releaseForLocked(selected)
-			for index, slot := range pool.slots {
-				if slot == selected {
-					if !pool.closed && len(pool.waiters) > 0 && len(pool.slots) <= pool.limit {
-						replacement = &routerSlot{
-							session: fmt.Sprintf("%s-%d", grantUID, router.sequence.Add(1)),
-							busy:    true,
-						}
-						pool.slots[index] = replacement
-						pool.busy++
-					} else {
-						pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
-					}
-					break
-				}
-			}
-			pruneWatchWatermarksLocked(pool)
-		}
+		selected.proxying++
+		seatProxying = true
+		pool.syncBusyLocked()
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
-		if destroy {
-			router.endSlot(destroyRel)
-			if replacement != nil {
-				var cleanup bool
-				pool.mu.Lock()
-				if !pool.closed && len(pool.waiters) > 0 {
-					waiter := pool.waiters[0]
-					pool.waiters = pool.waiters[1:]
-					waiter.ch <- replacement
-				} else {
-					if replacement.busy {
-						replacement.busy = false
-						pool.busy--
-					}
-					for index, slot := range pool.slots {
-						if slot == replacement {
-							pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
-							break
-						}
-					}
-					cleanup = true
-				}
-				pool.mu.Unlock()
-				if cleanup {
-					router.observeReusePool(pool)
-				}
-			}
+		if held {
+			drop(grant.Client)
 		}
-	}
-	if cached {
+		router.endSlotLater(staleRel)
 		acquiredAt := time.Now()
 		reverify := func(reqCtx context.Context, retried func(string)) (consumer.Fiber, bool, error) {
 			cachedAttempt.Store(false)
-			var hasLiveFiber bool
 			pool.mu.Lock()
+			if selected.dead || pool.closed {
+				if seatProxying && selected.proxying > 0 {
+					selected.proxying--
+					seatProxying = false
+				}
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				return consumer.Fiber{}, false, fmt.Errorf("revision is draining")
+			}
+			if selected.flight == nil && selected.endpointVerified && selected.verifyGen > cachedGen && selected.fiber.Endpoint != "" {
+				// Another concurrent seat already verified this endpoint wave.
+				f := selected.fiber
+				f.Kind = consumer.Attach
+				pool.mu.Unlock()
+				return f, true, nil
+			}
+			if seatProxying && selected.proxying > 0 {
+				selected.proxying--
+				seatProxying = false
+			}
+			if selected.flight != nil {
+				fl := selected.flight
+				hasLiveFiber := selected.fiber.ID != ""
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				waitCtx, cancelWait := context.WithDeadline(reqCtx, deadline)
+				select {
+				case <-fl.done:
+					cancelWait()
+				case <-waitCtx.Done():
+					cancelWait()
+					if reqCtx.Err() != nil {
+						return consumer.Fiber{}, true, reqCtx.Err()
+					}
+					return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+				}
+				pool.mu.Lock()
+				dead := selected.dead || pool.closed
+				if fl.err == nil && !dead && fl.fiber.Endpoint != "" {
+					selected.proxying++
+					seatProxying = true
+				}
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				if fl.err != nil || dead || fl.fiber.Endpoint == "" {
+					if fl.err != nil {
+						return consumer.Fiber{}, fl.keep && !dead, fl.err
+					}
+					return consumer.Fiber{}, false, fmt.Errorf("reuse slot closed during reverify")
+				}
+				f := fl.fiber
+				f.Kind = consumer.Attach
+				return f, true, nil
+			}
 			selected.endpointVerified = false
-			hasLiveFiber = selected.fiber.ID != ""
-			pool.mu.Unlock()
+			hasLiveFiber := selected.fiber.ID != ""
 			if reqCtx.Err() != nil {
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
 				return consumer.Fiber{}, hasLiveFiber, reqCtx.Err()
 			}
 			if !time.Now().Before(deadline) {
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
 				return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
 			}
+			fl := &cloneFlight{done: make(chan struct{})}
+			selected.flight = fl
+			pool.syncBusyLocked()
+			pool.mu.Unlock()
+			router.observeReusePool(pool)
+
 			probeSpent := router.AcquireTimeout > 0 && time.Since(acquiredAt) >= router.AcquireTimeout/10
 			budgetSpent := waited || probeSpent
 			curGrant := grant
@@ -1448,15 +1742,42 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 					drop(curGrant.Client)
 				}
 			}()
+			finishReverify := func(revFiber consumer.Fiber, keep bool, revErr error) {
+				pool.mu.Lock()
+				fl.fiber = revFiber
+				fl.err = revErr
+				fl.keep = keep
+				selected.flight = nil
+				if revErr == nil && !selected.dead && !pool.closed {
+					selected.proxying++
+					seatProxying = true
+					for selected.active < slotCap {
+						w := pool.popWaiterLocked(selected, true)
+						if w == nil {
+							break
+						}
+						selected.active++
+						w.ch <- selected
+					}
+				} else if revErr != nil && !keep {
+					selected.dead = true
+				}
+				close(fl.done)
+				pool.syncBusyLocked()
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+			}
 			for attempt := 0; ; attempt++ {
 				reverified, keepRunning, revErr := router.cloneReuseSlot(
-					reqCtx, deadline, whole && !budgetSpent && attempt == 0, budgetSpent, namespace, revision, curGrant, pool, selected,
+					reqCtx, deadline, whole && !budgetSpent && attempt == 0, budgetSpent, slotCap, namespace, revision, curGrant, pool, selected,
 				)
 				if revErr == nil {
+					finishReverify(reverified, true, nil)
 					return reverified, true, nil
 				}
 				nextGrant, finalErr, ok := router.nextRetryGrant(reqCtx, deadline, namespace, revision, curGrant, revErr, retried)
 				if !ok {
+					finishReverify(consumer.Fiber{}, keepRunning, finalErr)
 					return consumer.Fiber{}, keepRunning, finalErr
 				}
 				if curHeld {
@@ -1465,34 +1786,79 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 				curGrant = nextGrant
 				curHeld = true
 				var switched slotRelease
+				var cannotSwitchShared bool
 				pool.mu.Lock()
 				if selected.client != nil && selected.client != curGrant.Client {
-					switched = pool.releaseForLocked(selected)
-					selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
-					selected.grantUID = ""
-					selected.fiber = consumer.Fiber{}
-					selected.client = curGrant.Client
-					selected.token, selected.expiresAt = "", time.Time{}
-					selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
-					selected.departuresKnown, selected.endpointVerified = false, false
-					curHeld = false
+					if selected.active > 1 {
+						cannotSwitchShared = true
+					} else {
+						switched = pool.releaseForLocked(selected)
+						selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
+						selected.grantUID = ""
+						selected.fiber = consumer.Fiber{}
+						selected.client = curGrant.Client
+						selected.token, selected.expiresAt = "", time.Time{}
+						selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
+						selected.departuresKnown, selected.endpointVerified = false, false
+						curHeld = false
+					}
 				} else if selected.client == nil {
 					selected.client = curGrant.Client
 					curHeld = false
 				}
 				pool.mu.Unlock()
+				if cannotSwitchShared {
+					finishReverify(consumer.Fiber{}, false, revErr)
+					return consumer.Fiber{}, false, revErr
+				}
 				router.endSlotLater(switched)
 			}
 		}
 		return cachedFiber, finish, reverify, nil
 	}
-	if onCacheMiss != nil {
-		onCacheMiss()
+
+	if request.Err() != nil || !time.Now().Before(deadline) {
+		pool.mu.Unlock()
+		if held {
+			drop(grant.Client)
+		}
+		router.endSlotLater(staleRel)
+		finish(slotOK)
+		if request.Err() != nil {
+			return consumer.Fiber{}, nil, nil, request.Err()
+		}
+		return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+	}
+
+	fl := &cloneFlight{done: make(chan struct{})}
+	selected.flight = fl
+	pool.syncBusyLocked()
+	pool.mu.Unlock()
+	router.observeReusePool(pool)
+	if held {
+		drop(grant.Client)
+	}
+	// Off the request path, since a hung home would hold it for the whole
+	// release timeout. The stale slot's hold keeps that connection open
+	// until the release ends, and the new session has a name of its own.
+	router.endSlotLater(staleRel)
+	if onCache != nil {
+		onCache("miss")
 	}
 	fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-		request, deadline, whole, waited, namespace, revision, grant, pool, selected,
+		request, deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
 	)
 	if cloneErr != nil {
+		pool.mu.Lock()
+		fl.err = cloneErr
+		fl.keep = keepRunning
+		selected.flight = nil
+		if !keepRunning {
+			selected.dead = true
+		}
+		close(fl.done)
+		pool.syncBusyLocked()
+		pool.mu.Unlock()
 		cloneOutcome := slotOK
 		if !keepRunning {
 			cloneOutcome = slotDestroy
@@ -1500,6 +1866,24 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		finish(cloneOutcome)
 		return consumer.Fiber{}, nil, nil, cloneErr
 	}
+	pool.mu.Lock()
+	fl.fiber = fiber
+	fl.keep = true
+	selected.flight = nil
+	selected.proxying++
+	seatProxying = true
+	for !selected.dead && !pool.closed && selected.active < slotCap {
+		w := pool.popWaiterLocked(selected, true)
+		if w == nil {
+			break
+		}
+		selected.active++
+		w.ch <- selected
+	}
+	close(fl.done)
+	pool.syncBusyLocked()
+	pool.mu.Unlock()
+	router.observeReusePool(pool)
 	return fiber, finish, nil, nil
 }
 
@@ -1511,9 +1895,19 @@ func (router *Router) observeReusePool(pool *routerPool) {
 		}
 		pool.mu.Lock()
 		defer pool.mu.Unlock()
-		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(pool.busy))
-		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - pool.busy))
+		busySlots := pool.syncBusyLocked()
+		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(busySlots))
+		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - busySlots))
 		reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(float64(pool.limit))
+		if pool.slotCap > 1 {
+			activeFibers := 0
+			for _, slot := range pool.slots {
+				if slot.proxying > 0 && slot.fiber.ID != "" {
+					activeFibers++
+				}
+			}
+			fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(float64(activeFibers))
+		}
 	})
 }
 
@@ -1697,10 +2091,11 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	onRetry := func(reason string) {
 		metrics.record(func() { cloneRetriesTotal.WithLabelValues(namespace, revision.Revision, reason).Inc() })
 	}
+	allowConcurrent := revision.SlotConcurrency(execution) > 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
 	fiber, finish, reverify, err := router.acquireSlot(
 		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry,
-		func() { recordReuseCache("miss") },
+		recordReuseCache,
 	)
 	stopAcquire()
 	var upgradeCleanup func()
@@ -1796,12 +2191,16 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
 	}
 	transitionStage("proxy")
-	metrics.record(func() {
-		fibersBusy.WithLabelValues(namespace, revision.Revision).Inc()
-	})
+	if !allowConcurrent {
+		metrics.record(func() {
+			fibersBusy.WithLabelValues(namespace, revision.Revision).Inc()
+		})
+	}
 	outcome := slotOK
 	defer func() {
-		metrics.record(func() { fibersBusy.WithLabelValues(namespace, revision.Revision).Dec() })
+		if !allowConcurrent {
+			metrics.record(func() { fibersBusy.WithLabelValues(namespace, revision.Revision).Dec() })
+		}
 		finish(outcome)
 	}()
 	defer finishStage()
@@ -1841,7 +2240,15 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 					recordReuseCache("hit")
 				}
 				recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
-				outcome = slotDestroy
+				if allowConcurrent {
+					if clientCtx.Err() != nil && !errors.Is(revisionCtx.Err(), context.DeadlineExceeded) {
+						outcome = slotClientCanceled
+					} else {
+						outcome = slotUpstreamFailed
+					}
+				} else {
+					outcome = slotDestroy
+				}
 				recorder.fail()
 				finishAbortServerSpan(serverSpan, recorder, clientCtx, revisionCtx)
 			}
@@ -1897,12 +2304,20 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			log.Printf("proxy revision %s fiber %s endpoint %s: %v", revision.Revision, currentFiber.ID, currentFiber.Endpoint, proxyErr)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 				errors.Is(proxyErr, context.DeadlineExceeded) {
-				outcome = slotDestroy
+				if allowConcurrent {
+					outcome = slotUpstreamFailed
+				} else {
+					outcome = slotDestroy
+				}
 				http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
 				return
 			}
 			if clientCtx.Err() != nil {
-				outcome = slotDestroy
+				if allowConcurrent {
+					outcome = slotClientCanceled
+				} else {
+					outcome = slotDestroy
+				}
 			} else {
 				outcome = slotUpstreamFailed
 			}

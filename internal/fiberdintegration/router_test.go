@@ -71,21 +71,21 @@ func (client *testFiberClient) Clone(_ context.Context, _, session string, _ tim
 	}
 	client.next++
 	id := fmt.Sprint(client.next)
-	count := 0
+	var count atomic.Int32
 	handler := client.handler
 	if handler == nil {
 		handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 			if request.URL.Path == "/slow" {
 				time.Sleep(100 * time.Millisecond)
 			}
-			count++
+			n := count.Add(1)
 			w.Header().Set("X-Test-Proto", request.Proto)
 			w.Header().Set("X-Test-Namespace", request.Header.Get("Knative-Serving-Namespace"))
 			w.Header().Set("X-Test-Revision", request.Header.Get("Knative-Serving-Revision"))
 			w.Header().Set("X-Test-Host", request.Host)
 			w.Header().Set("X-Test-Original-Host", request.Header.Get("K-Original-Host"))
 			w.Header().Set("X-Test-Path", request.URL.Path)
-			fmt.Fprint(w, count)
+			fmt.Fprint(w, n)
 		})
 	}
 	server := httptest.NewUnstartedServer(handler)
