@@ -3062,6 +3062,18 @@ metadata: {name: lampyr-grant-homes, namespace: default}
                 }
             }
         })];
+        inventory.push(json!({
+            "apiVersion":"v1",
+            "kind":"Secret",
+            "metadata":{
+                "name":"other-namespace-tls",
+                "namespace":"customer",
+                "annotations":{
+                    "lampyr.dev/ingress-tls":"true",
+                    "lampyr.dev/ingress-tls-service":"app"
+                }
+            }
+        }));
         record_tls_secret_inventory(
             &mut inventory,
             &[TlsSecret {
@@ -3196,6 +3208,26 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         ] {
             assert!(!platform_host.contains(provider_field), "{provider_field}");
         }
+        let configure = bootstrap
+            .split("fn configure_ingress_tls")
+            .nth(1)
+            .unwrap()
+            .split("fn acme_account_secret_name")
+            .next()
+            .unwrap();
+        assert!(
+            configure.find("record_owned_secret_inventory").unwrap()
+                < configure.find("wait_ready_resource").unwrap()
+        );
+        assert!(configure.contains("recover_acme_account_secret"));
+        let cluster_issuers = bootstrap
+            .split("fn cluster_issuers")
+            .nth(1)
+            .unwrap()
+            .split("fn retained_issuer_references_account_secret")
+            .next()
+            .unwrap();
+        assert!(cluster_issuers.contains("optional"));
     }
 
     #[test]

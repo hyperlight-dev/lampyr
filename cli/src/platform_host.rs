@@ -1132,6 +1132,12 @@ pub(crate) mod tests {
             }
         });
         validate_settings(&platform_settings(acme.clone())).unwrap();
+        let mut default_issuer = acme.clone();
+        default_issuer["tls"]
+            .as_object_mut()
+            .unwrap()
+            .remove("issuer");
+        validate_settings(&platform_settings(default_issuer)).unwrap();
         let mut selected = acme.clone();
         selected["tls"]["solver"]["selector"] = json!({"dnsZones":["apps.example.com"]});
         validate_settings(&platform_settings(selected)).unwrap();
