@@ -1022,10 +1022,16 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 			if len(certHosts) > 0 {
 				var covered []string
 				for _, rh := range ruleHosts {
-					if rh != "*" && sniPatternOverlapsRuleHosts(rh, certHosts) {
-						covered = append(covered, rh)
+					if rh == "*" {
+						continue
+					}
+					for _, ch := range certHosts {
+						if narrow, ok := narrowerHostIntersection(rh, ch); ok {
+							covered = append(covered, narrow)
+						}
 					}
 				}
+				covered = dedupeTLSNames(covered)
 				if len(covered) > 0 {
 					hosts = covered
 				} else {
@@ -1058,6 +1064,52 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		}
 	}
 	return out, dirs, nil, nil
+}
+
+func x509WildcardMatches(certWildcard, exactHost string) bool {
+	if !strings.HasPrefix(certWildcard, "*.") {
+		return certWildcard == exactHost
+	}
+	suffix := certWildcard[1:]
+	if !strings.HasSuffix(exactHost, suffix) || len(exactHost) <= len(suffix) {
+		return false
+	}
+	leftLabel := exactHost[:len(exactHost)-len(suffix)]
+	return !strings.Contains(leftLabel, ".")
+}
+
+func narrowerHostIntersection(ruleHost, certHost string) (string, bool) {
+	rn := strings.ToLower(strings.TrimSpace(ruleHost))
+	cn := strings.ToLower(strings.TrimSpace(certHost))
+	if rn == "" || cn == "" || rn == "*" || cn == "*" {
+		return "", false
+	}
+	rWild := strings.HasPrefix(rn, "*.")
+	cWild := strings.HasPrefix(cn, "*.")
+	if !rWild && !cWild {
+		if rn == cn {
+			return ruleHost, true
+		}
+		return "", false
+	}
+	if rWild && !cWild {
+		if dnsPatternMatches(rn, cn) {
+			return certHost, true
+		}
+		return "", false
+	}
+	if !rWild && cWild {
+		if x509WildcardMatches(cn, rn) {
+			return ruleHost, true
+		}
+		return "", false
+	}
+	// Both are wildcards: certHost (*.suffix) only authenticates single-label
+	// children of suffix, so it is usable only when ruleHost covers certHost.
+	if dnsPatternMatches(rn, cn) {
+		return certHost, true
+	}
+	return "", false
 }
 
 func dnsPatternMatches(pattern, candidate string) bool {
