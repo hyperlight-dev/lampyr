@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -368,12 +369,16 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 	}
 
 	sorted := slices.Clone(rules)
+	for i := range sorted {
+		sorted[i] = cloneRouteRule(sorted[i])
+	}
 	slices.SortFunc(sorted, func(a, b RouteRule) int {
 		if a.Order != b.Order {
 			return cmp.Compare(a.Order, b.Order)
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	internalExtraExact := propagateOrderedExactHosts(sorted)
 	effectiveSpecs, overflowGroups := computeOrderedMatchSpecs(sorted, hasExternalTLS, hasInternalTLS)
 	emittedOverflowGroup := map[string]bool{}
 
@@ -517,7 +522,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					"host":   opts.WebSocketAddr,
 				}},
 			}
-			routes = appendRouteForHosts(routes, wsRoute, rule.Hostnames)
+			routes = appendRouteForHostsWithInternalExact(routes, wsRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 
 			svcHeaders := map[string]string{}
 			for k, v := range rule.Append {
@@ -584,7 +589,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				"policies": svcPolicies,
 				"backends": svcBackends,
 			}
-			routes = appendRouteForHosts(routes, svcRoute, rule.Hostnames)
+			routes = appendRouteForHostsWithInternalExact(routes, svcRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 			continue
 		}
 
@@ -612,7 +617,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				"host":   opts.WebSocketAddr,
 			}},
 		}
-		routes = appendRouteForHosts(routes, wsRoute, rule.Hostnames)
+		routes = appendRouteForHostsWithInternalExact(routes, wsRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 
 		hasH1 := false
 		hasH2C := false
@@ -656,7 +661,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					"host":   opts.WebSocketAddr,
 				}},
 			}
-			routes = appendRouteForHosts(routes, mixedRoute, rule.Hostnames)
+			routes = appendRouteForHostsWithInternalExact(routes, mixedRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 			continue
 		}
 
@@ -721,7 +726,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			"policies": routePolicies,
 			"backends": []any{backendEntry},
 		}
-		routes = appendRouteForHosts(routes, httpRoute, rule.Hostnames)
+		routes = appendRouteForHostsWithInternalExact(routes, httpRoute, rule.Hostnames, internalExtraExact[ruleIdx], hasInternalTLS)
 	}
 
 	doc := map[string]any{
@@ -809,12 +814,18 @@ func normalizeRulePath(p string) string {
 	return p
 }
 
-func hasSegmentPrefix(base, candidate string) bool {
-	if base == "/" || candidate == base {
-		return true
+func hasLiteralPrefix(base, candidate string) bool {
+	if base == "" || base == "/" {
+		return strings.HasPrefix(candidate, "/")
 	}
-	trimmed := strings.TrimSuffix(base, "/")
-	return strings.HasPrefix(candidate, trimmed+"/")
+	return strings.HasPrefix(candidate, base)
+}
+
+func renderPathMatch(pathPrefix string) map[string]any {
+	if pathPrefix == "" || pathPrefix == "/" {
+		return map[string]any{"pathPrefix": "/"}
+	}
+	return map[string]any{"regex": "^(?s:" + regexp.QuoteMeta(pathPrefix) + ".*)"}
 }
 
 func normalizeHeaderPredicates(in map[string]string) []headerPredicate {
@@ -903,11 +914,99 @@ func rulesMayOverlapHosts(a, b RouteRule) bool {
 const fastPathSynthesizedBudget = 32
 
 func ruleGroupKey(r RouteRule) string {
-	g := r.Group
-	if g == "" {
-		g = "__default__"
+	if r.Group != "" {
+		return r.Group
 	}
-	return fmt.Sprintf("%s\x00ext=%t", g, r.External)
+	return "__default__"
+}
+
+func wildcardCoversExactHost(wc, exact string) bool {
+	if wc == "*" {
+		return true
+	}
+	if strings.HasPrefix(wc, "*.") {
+		suffix := wc[1:]
+		return strings.HasSuffix(exact, suffix) && len(exact) > len(suffix)
+	}
+	return false
+}
+
+func propagateOrderedExactHosts(sorted []RouteRule) [][]string {
+	intExtra := make([][]string, len(sorted))
+	for i := range sorted {
+		if sorted[i].Order <= 0 {
+			continue
+		}
+		grp := ruleGroupKey(sorted[i])
+		hostnames := sorted[i].Hostnames
+		if len(hostnames) == 0 {
+			hostnames = []string{"*"}
+		}
+		seen := make(map[string]bool, len(hostnames))
+		var wildcards []string
+		for _, h := range hostnames {
+			norm := strings.ToLower(strings.TrimSpace(h))
+			seen[norm] = true
+			if norm == "*" || strings.HasPrefix(norm, "*.") {
+				wildcards = append(wildcards, norm)
+			}
+		}
+		if len(wildcards) == 0 {
+			continue
+		}
+		seenInt := map[string]bool{}
+		for j := i + 1; j < len(sorted); j++ {
+			later := sorted[j]
+			if ruleGroupKey(later) != grp || later.Order <= sorted[i].Order {
+				continue
+			}
+			for _, lh := range later.Hostnames {
+				lnorm := strings.ToLower(strings.TrimSpace(lh))
+				if lnorm == "" || lnorm == "*" || strings.HasPrefix(lnorm, "*.") || seen[lnorm] {
+					continue
+				}
+				matched := false
+				for _, wc := range wildcards {
+					if wildcardCoversExactHost(wc, lnorm) {
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					continue
+				}
+				if sorted[i].External && !later.External {
+					if !seenInt[lnorm] {
+						seenInt[lnorm] = true
+						intExtra[i] = append(intExtra[i], lh)
+					}
+				} else {
+					seen[lnorm] = true
+					hostnames = append(hostnames, lh)
+				}
+			}
+		}
+		sorted[i].Hostnames = hostnames
+	}
+	return intExtra
+}
+
+func appendRouteForHostsWithInternalExact(routes []any, base map[string]any, hostnames, internalExact []string, hasInternalTLS bool) []any {
+	if len(internalExact) > 0 {
+		intGWs := []string{"internal-http"}
+		if hasInternalTLS {
+			intGWs = append(intGWs, "internal-https")
+		}
+		intCopy := make(map[string]any, len(base)+1)
+		for k, v := range base {
+			intCopy[k] = v
+		}
+		intCopy["name"] = fmt.Sprintf("%s-int-exact", base["name"])
+		intCopy["gateways"] = intGWs
+		intCopy["hostnames"] = internalExact
+		routes = append(routes, intCopy)
+	}
+	return appendRouteForHosts(routes, base, hostnames)
 }
 
 func appendRouteForHosts(routes []any, base map[string]any, hostnames []string) []any {
@@ -944,29 +1043,15 @@ func appendRouteForHosts(routes []any, base map[string]any, hostnames []string) 
 	return append(routes, base)
 }
 
-func appendOverflowGroupRoutes(
-	routes []any,
-	sorted []RouteRule,
-	grpKey string,
-	grpIDs []string,
-	opts ConfigOptions,
-	hasExternalTLS, hasInternalTLS bool,
-) []any {
-	var minOrder int
-	anyExternal := false
-	allHosts := make([]string, 0)
+func collectGroupSpecs(rules []RouteRule) ([]string, []string, []orderedMatchSpec) {
+	var ids []string
+	var hosts []string
 	seenHost := map[string]bool{}
 	hasCatchAll := false
-	for _, r := range sorted {
-		if ruleGroupKey(r) != grpKey {
-			continue
-		}
-		if minOrder == 0 || (r.Order > 0 && r.Order < minOrder) {
-			minOrder = r.Order
-		}
-		if r.External {
-			anyExternal = true
-		}
+	var specs []orderedMatchSpec
+	seenSpec := map[string]bool{}
+	for _, r := range rules {
+		ids = append(ids, r.ID)
 		if len(r.Hostnames) == 0 {
 			hasCatchAll = true
 		}
@@ -978,48 +1063,79 @@ func appendOverflowGroupRoutes(
 			norm := strings.ToLower(strings.TrimSpace(h))
 			if norm != "" && !seenHost[norm] {
 				seenHost[norm] = true
-				allHosts = append(allHosts, h)
+				hosts = append(hosts, h)
 			}
+		}
+		sp := orderedMatchSpec{
+			pathPrefix: normalizeRulePath(r.PathPrefix),
+			headers:    normalizeHeaderPredicates(r.Headers),
+		}
+		sk := matchSpecKey(sp)
+		if !seenSpec[sk] {
+			seenSpec[sk] = true
+			specs = append(specs, sp)
 		}
 	}
 	var hostSpec []string
 	if hasCatchAll {
-		hostSpec = append([]string{"*"}, allHosts...)
+		hostSpec = append([]string{"*"}, hosts...)
 	} else {
-		hostSpec = allHosts
+		hostSpec = hosts
 	}
-	sum := sha256.Sum256([]byte(grpKey + "\x00" + strings.Join(grpIDs, ",")))
+	return ids, hostSpec, specs
+}
+
+func appendOverflowGroupRoutes(
+	routes []any,
+	sorted []RouteRule,
+	grpKey string,
+	_ []string,
+	opts ConfigOptions,
+	hasExternalTLS, hasInternalTLS bool,
+) []any {
+	var minOrder int
+	var allRules, extRules []RouteRule
+	for _, r := range sorted {
+		if ruleGroupKey(r) != grpKey {
+			continue
+		}
+		if minOrder == 0 || (r.Order > 0 && r.Order < minOrder) {
+			minOrder = r.Order
+		}
+		allRules = append(allRules, r)
+		if r.External {
+			extRules = append(extRules, r)
+		}
+	}
+	allIDs, allHostSpec, allSpecs := collectGroupSpecs(allRules)
+	allHTTP, allWS := renderMatchEntries(allSpecs)
+	allMatches := append(slices.Clone(allWS), allHTTP...)
+
+	sum := sha256.Sum256([]byte(grpKey + "\x00" + strings.Join(allIDs, ",")))
 	baseName := "lampyr-grp-" + hex.EncodeToString(sum[:8])
 	if minOrder > 0 {
 		baseName = fmt.Sprintf("o%08d-%s", minOrder, baseName)
 	}
-	orderedHeader := "ordered:" + strings.Join(grpIDs, ",")
 
 	internalGWs := []string{"internal-http"}
 	if hasInternalTLS {
 		internalGWs = append(internalGWs, "internal-https")
 	}
 
-	allMatches := []any{
-		map[string]any{
-			"path": map[string]any{"pathPrefix": "/"},
-			"headers": []any{map[string]any{
-				"name":  "Upgrade",
-				"value": map[string]any{"regex": "(?i)^websocket$"},
-			}},
-		},
-		map[string]any{"path": map[string]any{"pathPrefix": "/"}},
-	}
+	if len(extRules) > 0 {
+		extIDs, extHostSpec, extSpecs := collectGroupSpecs(extRules)
+		extHTTP, extWS := renderMatchEntries(extSpecs)
+		extMatches := append(slices.Clone(extWS), extHTTP...)
+		extOrderedHeader := "ordered:" + strings.Join(extIDs, ",")
 
-	if anyExternal {
 		extHTTPRoute := map[string]any{
 			"name":     baseName + "-ext-http",
 			"gateways": []string{"external-http"},
-			"matches":  allMatches,
+			"matches":  extMatches,
 			"policies": map[string]any{
 				"requestHeaderModifier": map[string]any{
 					"set": map[string]string{
-						"x-lampyr-route-id":      orderedHeader,
+						"x-lampyr-route-id":      extOrderedHeader,
 						"x-lampyr-external":      "1",
 						"x-lampyr-external-http": "1",
 					},
@@ -1030,17 +1146,17 @@ func appendOverflowGroupRoutes(
 				"host":   opts.WebSocketAddr,
 			}},
 		}
-		routes = appendRouteForHosts(routes, extHTTPRoute, hostSpec)
+		routes = appendRouteForHosts(routes, extHTTPRoute, extHostSpec)
 
 		if hasExternalTLS {
 			extHTTPSRoute := map[string]any{
 				"name":     baseName + "-ext-https",
 				"gateways": []string{"external-https"},
-				"matches":  allMatches,
+				"matches":  extMatches,
 				"policies": map[string]any{
 					"requestHeaderModifier": map[string]any{
 						"set": map[string]string{
-							"x-lampyr-route-id":      orderedHeader,
+							"x-lampyr-route-id":      extOrderedHeader,
 							"x-lampyr-external":      "1",
 							"x-lampyr-external-http": "0",
 						},
@@ -1051,7 +1167,7 @@ func appendOverflowGroupRoutes(
 					"host":   opts.WebSocketAddr,
 				}},
 			}
-			routes = appendRouteForHosts(routes, extHTTPSRoute, hostSpec)
+			routes = appendRouteForHosts(routes, extHTTPSRoute, extHostSpec)
 		}
 	}
 
@@ -1062,7 +1178,7 @@ func appendOverflowGroupRoutes(
 		"policies": map[string]any{
 			"requestHeaderModifier": map[string]any{
 				"set": map[string]string{
-					"x-lampyr-route-id":      orderedHeader,
+					"x-lampyr-route-id":      "ordered:" + strings.Join(allIDs, ","),
 					"x-lampyr-external":      "0",
 					"x-lampyr-external-http": "0",
 				},
@@ -1073,7 +1189,7 @@ func appendOverflowGroupRoutes(
 			"host":   opts.WebSocketAddr,
 		}},
 	}
-	routes = appendRouteForHosts(routes, intRoute, hostSpec)
+	routes = appendRouteForHosts(routes, intRoute, allHostSpec)
 	return routes
 }
 
@@ -1104,10 +1220,13 @@ func computeOrderedMatchSpecs(sorted []RouteRule, _, _ bool) ([][]orderedMatchSp
 					continue
 				}
 				for _, ls := range out[j] {
-					if !hasSegmentPrefix(base.pathPrefix, ls.pathPrefix) {
+					if !hasLiteralPrefix(base.pathPrefix, ls.pathPrefix) {
 						continue
 					}
-					if len(ls.pathPrefix) > len(base.pathPrefix) || len(ls.headers) > len(base.headers) {
+					// In agentgateway v1.8.1, non-root regex path matches outrank root
+					// pathPrefix("/") and longer regexes outrank shorter ones.
+					laterPathMoreSpecific := (base.pathPrefix == "/" && ls.pathPrefix != "/") || len(ls.pathPrefix) > len(base.pathPrefix)
+					if laterPathMoreSpecific || len(ls.headers) > len(base.headers) {
 						merged := mergeHeaderPredicates(base.headers, ls.headers)
 						cand := orderedMatchSpec{pathPrefix: ls.pathPrefix, headers: merged}
 						key := matchSpecKey(cand)
@@ -1150,7 +1269,7 @@ func renderMatchEntries(specs []orderedMatchSpec) ([]any, []any) {
 			})
 		}
 		hm := map[string]any{
-			"path": map[string]any{"pathPrefix": sp.pathPrefix},
+			"path": renderPathMatch(sp.pathPrefix),
 		}
 		if len(hdrs) > 0 {
 			hm["headers"] = hdrs
@@ -1163,7 +1282,7 @@ func renderMatchEntries(specs []orderedMatchSpec) ([]any, []any) {
 			"value": map[string]any{"regex": "(?i)^websocket$"},
 		})
 		wsMatches = append(wsMatches, map[string]any{
-			"path":    map[string]any{"pathPrefix": sp.pathPrefix},
+			"path":    renderPathMatch(sp.pathPrefix),
 			"headers": wsHdrs,
 		})
 	}
