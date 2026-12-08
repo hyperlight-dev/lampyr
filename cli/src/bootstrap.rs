@@ -1176,42 +1176,99 @@ fn kourier_annotation_u64(service: &Value, key: &str) -> Option<u64> {
     kourier_annotation_str(service, key)?.parse::<u64>().ok()
 }
 
+fn target_checkpoint_id(target: &str) -> String {
+    use sha2::Digest as _;
+    let hex = crate::image::hex(sha2::Sha256::digest(target.as_bytes()).as_slice());
+    hex[..16].to_owned()
+}
+
+fn snapshot_dns_lookups(
+    domain: &str,
+    domain_hosts: &[String],
+    custom_hosts: &[String],
+    old_addrs: &[String],
+    new_addrs: &[String],
+    mut resolve_ips: impl FnMut(&str) -> BTreeSet<std::net::IpAddr>,
+) -> BTreeMap<String, BTreeSet<std::net::IpAddr>> {
+    let mut cache = BTreeMap::new();
+    let mut query = |h: &str| {
+        if !cache.contains_key(h) {
+            cache.insert(h.to_owned(), resolve_ips(h));
+        }
+    };
+    for addr in old_addrs.iter().chain(new_addrs.iter()) {
+        query(addr);
+    }
+    for host in custom_hosts.iter().chain(domain_hosts.iter()) {
+        query(host);
+    }
+    if !domain.is_empty() && domain != "localhost" {
+        let probe = format!("lampyr-cutover.default.{domain}");
+        query(&probe);
+    }
+    cache
+}
+
 fn required_drain_targets(
     domain: &str,
     domain_hosts: &[String],
     custom_hosts: &[String],
-    mut resolve_ips: impl FnMut(&str) -> BTreeSet<std::net::IpAddr>,
+    snapshot: &BTreeMap<String, BTreeSet<std::net::IpAddr>>,
 ) -> BTreeSet<String> {
     let mut targets = BTreeSet::new();
     for host in custom_hosts {
-        targets.insert(format!("host:{host}"));
+        targets.insert(target_checkpoint_id(&format!("host:{host}")));
     }
-    let wildcard_ips = if !domain.is_empty() && domain != "localhost" {
-        let probe = format!("lampyr-cutover.default.{domain}");
-        let ips = resolve_ips(&probe);
-        if !ips.is_empty() {
-            targets.insert(format!("wildcard:*.default.{domain}"));
-        }
-        ips
-    } else {
-        BTreeSet::new()
-    };
     for host in domain_hosts {
-        let ips = resolve_ips(host);
-        if wildcard_ips.is_empty() || ips != wildcard_ips {
-            targets.insert(format!("host:{host}"));
-        }
+        targets.insert(target_checkpoint_id(&format!("host:{host}")));
     }
-    if targets.is_empty() && !domain.is_empty() && domain != "localhost" {
-        targets.insert(format!("wildcard:*.default.{domain}"));
+    if !domain.is_empty() && domain != "localhost" {
+        let probe = format!("lampyr-cutover.default.{domain}");
+        if snapshot.get(&probe).is_some_and(|ips| !ips.is_empty()) || targets.is_empty() {
+            targets.insert(target_checkpoint_id(&format!(
+                "wildcard:*.default.{domain}"
+            )));
+        }
     }
     targets
 }
 
+fn encode_verified_targets(map: &BTreeMap<String, u64>) -> Result<String> {
+    use std::io::Write as _;
+    let raw = serde_json::to_vec(map)?;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&raw)?;
+    let compressed = enc.finish()?;
+    let b64 = STANDARD.encode(&compressed);
+    if b64.len() <= 128 * 1024 {
+        return Ok(format!("gz:{b64}"));
+    }
+    // At extreme scale (>tens of thousands of routes), preserve the latest start
+    // conservatively under a sentinel key so the annotation stays well within 256 KiB.
+    let conservative = map.values().copied().max().unwrap_or(0);
+    Ok(serde_json::to_string(&BTreeMap::from([(
+        "*".to_owned(),
+        conservative,
+    )]))?)
+}
+
 fn decode_verified_targets(service: &Value) -> BTreeMap<String, u64> {
-    kourier_annotation_str(service, KOURIER_VERIFIED_TARGETS_ANNOTATION)
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, u64>>(raw).ok())
-        .unwrap_or_default()
+    use std::io::Read as _;
+    let Some(raw) = kourier_annotation_str(service, KOURIER_VERIFIED_TARGETS_ANNOTATION) else {
+        return BTreeMap::new();
+    };
+    if let Some(b64) = raw.strip_prefix("gz:") {
+        let Ok(compressed) = STANDARD.decode(b64) else {
+            return BTreeMap::new();
+        };
+        let mut dec = flate2::read::GzDecoder::new(compressed.as_slice()).take(2 * 1024 * 1024);
+        let mut buf = Vec::new();
+        if dec.read_to_end(&mut buf).is_err() {
+            return BTreeMap::new();
+        }
+        return serde_json::from_slice::<BTreeMap<String, u64>>(&buf).unwrap_or_default();
+    }
+    serde_json::from_str::<BTreeMap<String, u64>>(raw).unwrap_or_default()
 }
 
 fn split_inventory_hosts(
@@ -1300,6 +1357,14 @@ fn complete_load_balancer_cutover(
     let drain_secs = kourier_annotation_u64(&old_svc, KOURIER_DRAIN_OVERRIDE_ANNOTATION)
         .unwrap_or(KOURIER_DEFAULT_DRAIN_SECONDS);
 
+    let initial_snap = snapshot_dns_lookups(
+        domain,
+        &domain_hosts,
+        &custom_hosts,
+        &old_addrs,
+        new_addrs,
+        |h| ops.resolve_ips(h),
+    );
     let dns_state = evaluate_dns_cutover(
         domain,
         &domain_hosts,
@@ -1307,7 +1372,7 @@ fn complete_load_balancer_cutover(
         &old_addrs,
         new_addrs,
         confirmed,
-        |h| ops.resolve_ips(h),
+        |h| initial_snap.get(h).cloned().unwrap_or_default(),
     );
     if dns_state != DnsCutoverState::Verified {
         if !verified_map.is_empty()
@@ -1336,8 +1401,8 @@ fn complete_load_balancer_cutover(
     }
 
     let now = ops.now_epoch();
-    let targets =
-        required_drain_targets(domain, &domain_hosts, &custom_hosts, |h| ops.resolve_ips(h));
+    let fallback_epoch = verified_map.get("*").copied();
+    let targets = required_drain_targets(domain, &domain_hosts, &custom_hosts, &initial_snap);
     let mut map_changed = !key_matches;
     verified_map.retain(|k, _| {
         let keep = targets.contains(k);
@@ -1347,8 +1412,13 @@ fn complete_load_balancer_cutover(
         keep
     });
     for target in &targets {
-        match verified_map.get(target).copied() {
-            Some(ep) if now >= ep => {}
+        match verified_map.get(target).copied().or(fallback_epoch) {
+            Some(ep) if now >= ep => {
+                if !verified_map.contains_key(target) {
+                    verified_map.insert(target.clone(), ep);
+                    map_changed = true;
+                }
+            }
             _ => {
                 verified_map.insert(target.clone(), now);
                 map_changed = true;
@@ -1362,7 +1432,7 @@ fn complete_load_balancer_cutover(
         ops.patch_kourier_annotations(&json!({
             KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
             KOURIER_DNS_VERIFIED_ANNOTATION: latest_start.to_string(),
-            KOURIER_VERIFIED_TARGETS_ANNOTATION: serde_json::to_string(&verified_map)?,
+            KOURIER_VERIFIED_TARGETS_ANNOTATION: encode_verified_targets(&verified_map)?,
         }))?;
     }
 
@@ -1418,37 +1488,55 @@ fn complete_load_balancer_cutover(
         return Ok(());
     }
     let (fresh_domain_hosts, fresh_custom_hosts) = split_inventory_hosts(&fresh_inv, domain);
+    let post_snap = snapshot_dns_lookups(
+        domain,
+        &fresh_domain_hosts,
+        &fresh_custom_hosts,
+        &old_addrs,
+        new_addrs,
+        |h| ops.resolve_ips(h),
+    );
     let fresh_targets =
-        required_drain_targets(domain, &fresh_domain_hosts, &fresh_custom_hosts, |h| {
-            ops.resolve_ips(h)
-        });
+        required_drain_targets(domain, &fresh_domain_hosts, &fresh_custom_hosts, &post_snap);
     let post_now = ops.now_epoch();
+    let post_state = evaluate_dns_cutover(
+        domain,
+        &fresh_domain_hosts,
+        &fresh_custom_hosts,
+        &old_addrs,
+        new_addrs,
+        confirmed,
+        |h| post_snap.get(h).cloned().unwrap_or_default(),
+    );
+    if post_state != DnsCutoverState::Verified {
+        ops.patch_kourier_annotations(&json!({
+            KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+            KOURIER_DNS_VERIFIED_ANNOTATION: Value::Null,
+            KOURIER_VERIFIED_TARGETS_ANNOTATION: Value::Null,
+        }))?;
+        eprintln!(
+            "Note: DNS verification failed before retiring Kourier ({old_summary}); keeping Kourier active until DNS resolves to {new_summary} and completes a fresh {drain_secs}s drain."
+        );
+        return Ok(());
+    }
     let any_undrained = fresh_targets.iter().any(|t| {
         verified_map
             .get(t)
             .is_none_or(|ep| post_now < ep.saturating_add(drain_secs))
     });
-    if any_undrained
-        || evaluate_dns_cutover(
-            domain,
-            &fresh_domain_hosts,
-            &fresh_custom_hosts,
-            &old_addrs,
-            new_addrs,
-            confirmed,
-            |h| ops.resolve_ips(h),
-        ) != DnsCutoverState::Verified
-    {
+    if any_undrained {
+        verified_map.retain(|k, _| fresh_targets.contains(k));
         for target in &fresh_targets {
             verified_map.entry(target.clone()).or_insert(post_now);
         }
+        let latest = verified_map.values().copied().max().unwrap_or(post_now);
         ops.patch_kourier_annotations(&json!({
             KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
-            KOURIER_DNS_VERIFIED_ANNOTATION: post_now.to_string(),
-            KOURIER_VERIFIED_TARGETS_ANNOTATION: serde_json::to_string(&verified_map)?,
+            KOURIER_DNS_VERIFIED_ANNOTATION: latest.to_string(),
+            KOURIER_VERIFIED_TARGETS_ANNOTATION: encode_verified_targets(&verified_map)?,
         }))?;
         eprintln!(
-            "Note: public ingress inventory changed or DNS verification failed before retiring Kourier ({old_summary}); keeping Kourier active until all targets complete their {drain_secs}s drain."
+            "Note: public ingress inventory added new routes before retiring Kourier ({old_summary}); keeping Kourier active until all targets complete their {drain_secs}s drain."
         );
         return Ok(());
     }
@@ -3281,7 +3369,8 @@ metadata: {name: activator, namespace: knative-serving}
             Some("5000")
         );
 
-        // Deploying an ordinary Route under *.default.apps.example.com preserves the 5000 drain epoch!
+        // A newly observed Route host under apps.example.com could have an explicit DNS record just
+        // migrated off Kourier, so it must track its own 6000 drain epoch rather than inheriting 5000!
         ops.pub_inv
             .route_hosts
             .push("svc2.default.apps.example.com".to_owned());
@@ -3296,8 +3385,8 @@ metadata: {name: activator, namespace: knative-serving}
             ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
                 [KOURIER_DNS_VERIFIED_ANNOTATION]
                 .as_str(),
-            Some("5000"),
-            "ordinary domain Service churn must not reset the 3600s drain timer"
+            Some("6000"),
+            "newly observed Route host must record its own drain epoch rather than inheriting wildcard's"
         );
 
         // Adding another custom DomainMapping invalidates the checkpoint key and restarts the drain timer!
