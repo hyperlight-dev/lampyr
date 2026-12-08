@@ -1681,6 +1681,28 @@ func TestWave5RedirectTLSGuardOmittedHostsAndProjectedNonLampyrRevision(t *testi
 	if _, ok := tbl.Lookup("route-a"); !ok {
 		t.Fatal("Table.Stage rollback erased route-a from retired grace cache")
 	}
+
+	// 5. Explicit Hosts: ["*"] on an external rule must still keep explicit ClusterLocal TLS hosts InternalOnly!
+	starCatchAllIng := &netv1alpha1.Ingress{
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{
+				{Hosts: []string{"*"}, Visibility: netv1alpha1.IngressVisibilityExternalIP},
+				{Hosts: []string{"*.svc.cluster.local"}, Visibility: netv1alpha1.IngressVisibilityClusterLocal},
+			},
+		},
+	}
+	if !sniHostIsInternalOnly(starCatchAllIng, "priv.default.svc.cluster.local") {
+		t.Fatal("external Hosts: [*] rule exposed explicit ClusterLocal TLS certificate")
+	}
+
+	// 6. Non-ACME sibling path /.well-known/acme-challenge-admin must NOT bypass HTTPRedirect!
+	acmeLookalike := redirIng.DeepCopy()
+	acmeLookalike.Name = "acme-lookalike"
+	acmeLookalike.Spec.Rules[0].HTTP.Paths[0].Path = "/.well-known/acme-challenge-admin"
+	rulesOut, _, _ := ctrl.extractIngressRules(context.Background(), acmeLookalike, router.Revisions(), nil, nil, nil)
+	if len(rulesOut) != 1 || !rulesOut[0].HTTPRedirect {
+		t.Fatalf("/.well-known/acme-challenge-admin bypassed HTTPRedirect: %+v", rulesOut)
+	}
 }
 
 
