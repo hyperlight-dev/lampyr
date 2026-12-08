@@ -2503,4 +2503,474 @@ func TestReturnHandedDeadSlotWakesRemainingWaiterWithReplacement(t *testing.T) {
 	}
 }
 
+type failingWatchedHome struct {
+	*watchedCountingHome
+	onClone func(context.Context) error
+}
+
+func (h *failingWatchedHome) Clone(ctx context.Context, token, session string, timeout time.Duration, payload []byte) (consumer.Fiber, error) {
+	if h.onClone != nil {
+		if err := h.onClone(ctx); err != nil {
+			return consumer.Fiber{}, err
+		}
+	}
+	return h.watchedCountingHome.Clone(ctx, token, session, timeout, payload)
+}
+
+func TestSharedFlightInitiatorHonorsRequestDeadlineAndReverifySwitchesUnproxiedHome(t *testing.T) {
+	// 1. Initiating seat on a shared slot (cc=8) with a 80ms Revision timeout
+	// must return ~80ms when cold Clone blocks, while a follower with a longer
+	// deadline still receives the completed shared Fiber.
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	router.AcquireTimeout = 2 * time.Second
+	poolKey := revision.Namespace + "/" + revision.Revision
+	cc := int64(8)
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &cc
+	rev.Timeout = "80ms"
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	cloneEntered := make(chan struct{})
+	releaseClone := make(chan struct{})
+	var enterOnce sync.Once
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	home := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			enterOnce.Do(func() {
+				close(cloneEntered)
+				select {
+				case <-releaseClone:
+				case <-ctx.Done():
+				}
+			})
+		},
+	}
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 1, Client: home},
+	}
+
+	start := time.Now()
+	initRec := httptest.NewRecorder()
+	initDone := make(chan time.Duration, 1)
+	go func() {
+		router.ServeHTTP(initRec, revisionRequest(http.MethodGet, "/init-short", revision))
+		initDone <- time.Since(start)
+	}()
+	<-cloneEntered
+
+	// Raise Revision timeout for follower while initiator's 80ms timeout expires.
+	router.mu.Lock()
+	revLong := router.revisions[poolKey]
+	revLong.Timeout = "2s"
+	router.revisions[poolKey] = revLong
+	router.mu.Unlock()
+
+	followerDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/follower-long", revision))
+		followerDone <- rec.Code
+	}()
+	router.mu.RLock()
+	coldPool := router.pools[poolKey]
+	router.mu.RUnlock()
+	waitJoined := time.Now().Add(time.Second)
+	for {
+		coldPool.mu.Lock()
+		joined := len(coldPool.slots) == 1 && coldPool.slots[0].flight != nil && coldPool.slots[0].flight.waiting == 2
+		coldPool.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(waitJoined) {
+			close(releaseClone)
+			t.Fatal("timed out waiting for follower to join cold Clone flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var initElapsed time.Duration
+	select {
+	case initElapsed = <-initDone:
+	case <-time.After(500 * time.Millisecond):
+		close(releaseClone)
+		t.Fatal("initiating seat blocked past its 80ms Revision timeout waiting on 2s AcquireTimeout")
+	}
+	if initElapsed > 450*time.Millisecond || initRec.Code != http.StatusGatewayTimeout {
+		close(releaseClone)
+		t.Fatalf("initiator returned %d after %v, want 504 within ~80ms", initRec.Code, initElapsed)
+	}
+	close(releaseClone)
+	if fCode := <-followerDone; fCode != http.StatusOK {
+		t.Fatalf("follower status = %d, want 200 from shared background flight", fCode)
+	}
+	if got := baseHome.clones.Load(); got != 1 {
+		t.Fatalf("cold shared flight clones = %d, want 1", got)
+	}
+
+	// 2. Delayed caller entering reverify after an earlier reverify completed
+	// must NOT skip Clone via a stale generation counter.
+	_, finishDelayed, reverifyDelayed, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, finishEarlier, reverifyEarlier, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		finishDelayed(slotOK)
+		t.Fatal(err)
+	}
+	clonesBeforeEarlier := baseHome.clones.Load()
+	if _, _, err := reverifyEarlier(context.Background(), nil); err != nil {
+		finishEarlier(slotOK)
+		finishDelayed(slotOK)
+		t.Fatal(err)
+	}
+	finishEarlier(slotOK)
+	clonesAfterEarlier := baseHome.clones.Load()
+	if clonesAfterEarlier != clonesBeforeEarlier+1 {
+		finishDelayed(slotOK)
+		t.Fatalf("earlier reverify clones = %d, want %d", clonesAfterEarlier, clonesBeforeEarlier+1)
+	}
+	if _, _, err := reverifyDelayed(context.Background(), nil); err != nil {
+		finishDelayed(slotOK)
+		t.Fatal(err)
+	}
+	finishDelayed(slotOK)
+	if got := baseHome.clones.Load(); got != clonesAfterEarlier+1 {
+		t.Fatalf("delayed reverify clones = %d, want %d (must run Clone instead of skipping)", got, clonesAfterEarlier+1)
+	}
+
+	// 3. Shared reverify initiator with a short context cancels only its own
+	// seat while a follower with a longer context receives the verified Fiber.
+	revBlockEntered := make(chan struct{})
+	releaseRevBlock := make(chan struct{})
+	var revBlockOnce sync.Once
+	blockingHome := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			revBlockOnce.Do(func() {
+				close(revBlockEntered)
+				select {
+				case <-releaseRevBlock:
+				case <-ctx.Done():
+				}
+			})
+		},
+	}
+	router.mu.RLock()
+	pool := router.pools[poolKey]
+	router.mu.RUnlock()
+	pool.mu.Lock()
+	pool.slots[0].client = blockingHome
+	pool.mu.Unlock()
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 1, Client: blockingHome},
+	}
+	_, finShort, revShort, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, finFollow, revFollow, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		finShort(slotOK)
+		t.Fatal(err)
+	}
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancelShort()
+	revShortStart := time.Now()
+	revShortDone := make(chan error, 1)
+	go func() {
+		_, _, rerr := revShort(shortCtx, nil)
+		revShortDone <- rerr
+	}()
+	<-revBlockEntered
+	clonesBeforeSharedRev := baseHome.clones.Load()
+	revFollowDone := make(chan error, 1)
+	go func() {
+		_, _, rerr := revFollow(context.Background(), nil)
+		revFollowDone <- rerr
+	}()
+	waitRevJoined := time.Now().Add(time.Second)
+	for {
+		pool.mu.Lock()
+		joined := pool.slots[0].flight != nil && pool.slots[0].flight.waiting == 2
+		pool.mu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(waitRevJoined) {
+			close(releaseRevBlock)
+			t.Fatal("timed out waiting for follower to join reverify flight")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case rerr := <-revShortDone:
+		if !errors.Is(rerr, context.DeadlineExceeded) || time.Since(revShortStart) > 450*time.Millisecond {
+			close(releaseRevBlock)
+			t.Fatalf("short reverify initiator returned %v after %v", rerr, time.Since(revShortStart))
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(releaseRevBlock)
+		t.Fatal("reverify initiator blocked past its 80ms context deadline")
+	}
+	finShort(slotClientCanceled)
+	close(releaseRevBlock)
+	if rerr := <-revFollowDone; rerr != nil {
+		finFollow(slotDestroy)
+		t.Fatalf("reverify follower error = %v, want nil", rerr)
+	}
+	finFollow(slotOK)
+	if got := baseHome.clones.Load(); got != clonesBeforeSharedRev+1 {
+		t.Fatalf("shared reverify clones = %d, want %d", got, clonesBeforeSharedRev+1)
+	}
+	pool.mu.Lock()
+	if pool.slots[0].active != 0 || pool.slots[0].proxying != 0 {
+		act, prx := pool.slots[0].active, pool.slots[0].proxying
+		pool.mu.Unlock()
+		t.Fatalf("slot counters after shared reverify = active:%d proxying:%d, want 0/0", act, prx)
+	}
+	pool.mu.Unlock()
+
+	// 4. Shared reverify with 2 waiting seats and 0 proxying seats switches
+	// homes cleanly when the old home fails with notSent.
+	clientB := &testFiberClient{
+		sessions: map[string]consumer.Fiber{},
+		servers:  map[string]*httptest.Server{},
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("from-home-B"))
+		}),
+	}
+	t.Cleanup(func() {
+		clientB.mu.Lock()
+		defer clientB.mu.Unlock()
+		for _, srv := range clientB.servers {
+			srv.Close()
+		}
+	})
+	homeB := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: clientB},
+		status:            consumer.Status{GrantUID: "grant-2", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	// Acquire 2 cached seats on Home A, then make Home A fail Clone with notSent
+	// while the resolver already points to Home B.
+	_, fin1, rev1, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, fin2, rev2, err := router.acquireSlot(
+		context.Background(), context.Background(), revision.Namespace, revision.Revision, revision.Execution, nil, nil,
+	)
+	if err != nil {
+		fin1(slotOK)
+		t.Fatal(err)
+	}
+	failEntered := make(chan struct{})
+	allowFail := make(chan struct{})
+	var failOnce sync.Once
+	failingHomeA := &failingWatchedHome{
+		watchedCountingHome: baseHome,
+		onClone: func(context.Context) error {
+			failOnce.Do(func() {
+				close(failEntered)
+				<-allowFail
+			})
+			return &notSent{err: errors.New("home A unreachable")}
+		},
+	}
+	// Point the slot's existing client to failingHomeA and resolver to Home B.
+	pool.mu.Lock()
+	pool.slots[0].client = failingHomeA
+	pool.mu.Unlock()
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-2", Token: "token-2", MaxFibers: 1, Client: homeB},
+	}
+
+	rev1Err := make(chan error, 1)
+	rev2Err := make(chan error, 1)
+	go func() {
+		_, _, rerr := rev1(context.Background(), nil)
+		rev1Err <- rerr
+	}()
+	<-failEntered
+	go func() {
+		_, _, rerr := rev2(context.Background(), nil)
+		rev2Err <- rerr
+	}()
+	// Wait until seat 2 has joined the active reverify flight (proxying == 0).
+	deadline := time.Now().Add(time.Second)
+	for {
+		pool.mu.Lock()
+		proxying := pool.slots[0].proxying
+		pool.mu.Unlock()
+		if proxying == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(allowFail)
+			t.Fatal("timed out waiting for second seat to enter reverify")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(allowFail)
+	if err1 := <-rev1Err; err1 != nil {
+		fin1(slotDestroy)
+		fin2(slotDestroy)
+		t.Fatalf("rev1 error = %v, want nil after switching to Home B", err1)
+	}
+	if err2 := <-rev2Err; err2 != nil {
+		fin1(slotOK)
+		fin2(slotDestroy)
+		t.Fatalf("rev2 error = %v, want nil after switching to Home B", err2)
+	}
+	fin1(slotOK)
+	fin2(slotOK)
+	if err := router.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSharedFlightBackpressureAfterInitiatorCancelsWakesCrossHomeWaiter(t *testing.T) {
+	router, clientA, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	router.AcquireTimeout = 2 * time.Second
+	poolKey := revision.Namespace + "/" + revision.Revision
+	cc := int64(8)
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &cc
+	rev.Timeout = "80ms"
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	cloneEntered := make(chan struct{})
+	releaseShed := make(chan struct{})
+	var once sync.Once
+	homeA := &failingWatchedHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: clientA},
+			status:            consumer.Status{GrantUID: "grant-a", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+		onClone: func(context.Context) error {
+			once.Do(func() {
+				close(cloneEntered)
+				<-releaseShed
+			})
+			return &consumer.Shed{Reason: "memory pressure", RetryAfter: time.Second}
+		},
+	}
+	clientB := &testFiberClient{
+		sessions: map[string]consumer.Fiber{},
+		servers:  map[string]*httptest.Server{},
+		handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("from-home-B"))
+		}),
+	}
+	t.Cleanup(func() {
+		clientB.mu.Lock()
+		defer clientB.mu.Unlock()
+		for _, srv := range clientB.servers {
+			srv.Close()
+		}
+	})
+	homeB := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: clientB},
+		status:            consumer.Status{GrantUID: "grant-b", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	resolver := &switchableResolver{
+		current: HomeGrant{UID: "grant-a", Token: "tok-a", MaxFibers: 1, Client: homeA},
+	}
+	router.homes = resolver
+
+	// 1. Request A starts cold flight on Home A and times out at 80ms.
+	initDone := make(chan int, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/init", revision))
+		initDone <- rec.Code
+	}()
+	<-cloneEntered
+	if code := <-initDone; code != http.StatusGatewayTimeout {
+		close(releaseShed)
+		t.Fatalf("initiator status = %d, want 504", code)
+	}
+
+	// 2. Switch resolver to Home B and queue Request B (longer Revision timeout)
+	// while Home A's flight is still running at MaxFibers=1.
+	router.mu.Lock()
+	revLong := router.revisions[poolKey]
+	revLong.Timeout = "2s"
+	router.revisions[poolKey] = revLong
+	router.mu.Unlock()
+	resolver.mu.Lock()
+	resolver.current = HomeGrant{UID: "grant-b", Token: "tok-b", MaxFibers: 1, Client: homeB}
+	resolver.mu.Unlock()
+
+	waiterDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/waiter-b", revision))
+		waiterDone <- rec
+	}()
+	router.mu.RLock()
+	pool := router.pools[poolKey]
+	router.mu.RUnlock()
+	deadline := time.Now().Add(time.Second)
+	for {
+		pool.mu.Lock()
+		queued := len(pool.waiters)
+		pool.mu.Unlock()
+		if queued == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(releaseShed)
+			t.Fatal("timed out waiting for Home B waiter to queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// 3. Let Home A's flight fail with keep=true (Shed). completeFlight must
+	// hand the idle slot to queued Request B immediately instead of stranding it.
+	shedAt := time.Now()
+	close(releaseShed)
+	select {
+	case rec := <-waiterDone:
+		if rec.Code != http.StatusOK || rec.Body.String() != "from-home-B" {
+			t.Fatalf("waiter B = %d %q, want 200 from-home-B", rec.Code, rec.Body.String())
+		}
+		if elapsed := time.Since(shedAt); elapsed > 500*time.Millisecond {
+			t.Fatalf("waiter B took %v after shed, want immediate wake", elapsed)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("Home B waiter was stranded after initiator-canceled flight returned Shed")
+	}
+	if err := router.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+
+
 
