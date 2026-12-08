@@ -79,19 +79,22 @@ starts and attaches, is not answered that way: the request waits about its
 helper is restoring too many Fibers to start one more in time is waited out the
 same way, 250ms to 1s at a time. On a small or busy node, a large burst of cold
 requests can miss those deadlines, because restores compete for CPU.
-fiber-router's `-acquire-timeout` flag raises both. The router Deployment
-Lampyr installs has no args, so create the list:
+fiber-router's `-acquire-timeout` flag raises both. Select the `router`
+container by name so `agentgateway`'s flags stay untouched and the router keeps
+its gateway configuration arguments:
 
 ```bash
-kubectl -n lampyr-system patch deployment fiber-router --type json -p \
-  '[{"op":"add","path":"/spec/template/spec/containers/0/args","value":["-acquire-timeout=30s"]}]'
-```
-
-If the router already has args, append instead, so the others are kept:
-
-```bash
-kubectl -n lampyr-system patch deployment fiber-router --type json -p \
-  '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"-acquire-timeout=30s"}]'
+kubectl -n lampyr-system get deployment fiber-router -o json | jq '
+  (.spec.template.spec.containers | map(.name) | index("router")) as $i |
+  (reduce (.spec.template.spec.containers[$i].args // [])[] as $arg (
+    {args: [], skip: false};
+    if .skip then .skip = false
+    elif ($arg | test("^--?acquire-timeout$")) then .skip = true
+    elif ($arg | test("^--?acquire-timeout=")) then .
+    else .args += [$arg] end
+  ) | .args + ["-acquire-timeout=30s"]) as $args |
+  [{op: "add", path: "/spec/template/spec/containers/\($i)/args", value: $args}]' |
+  kubectl -n lampyr-system patch deployment fiber-router --type json --patch-file /dev/stdin
 ```
 
 `ly cluster install` resets the router Deployment, so patch it again after a

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"gopkg.in/yaml.v3"
 )
 
 func TestWriteProbeResponse(t *testing.T) {
@@ -423,5 +425,42 @@ func TestServeEndsHijackedOnlyWebSocketAtDrainDeadline(t *testing.T) {
 	got := events.list()
 	if slices.Index(got, "websocket ended") < 0 || slices.Index(got, "router closed") != len(got)-1 {
 		t.Fatalf("shutdown order %v, want websocket ended before router closed", got)
+	}
+}
+
+func TestManifestRouterContainerArgsParseWithAcquireTimeoutOverride(t *testing.T) {
+	raw, err := os.ReadFile("../../k8s/fiber-router.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	var routerArgs []string
+	for {
+		var doc map[string]any
+		if err := dec.Decode(&doc); err != nil {
+			break
+		}
+		if doc["kind"] != "Deployment" {
+			continue
+		}
+		spec := doc["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+		for _, c := range spec["containers"].([]any) {
+			cm := c.(map[string]any)
+			if cm["name"] == "router" {
+				for _, a := range cm["args"].([]any) {
+					routerArgs = append(routerArgs, a.(string))
+				}
+			}
+		}
+	}
+	if len(routerArgs) == 0 {
+		t.Fatal("router container args not found in k8s/fiber-router.yaml")
+	}
+	cfg, err := parseFlags(append(slices.Clone(routerArgs), "-acquire-timeout=30s"))
+	if err != nil {
+		t.Fatalf("parseFlags with manifest + acquire-timeout args: %v", err)
+	}
+	if cfg.acquireTimeout != 30*time.Second || cfg.gatewayConfig != "/var/run/lampyr-gateway/config.yaml" || cfg.listen != ":18090" {
+		t.Fatalf("unexpected parsed flags: %+v", cfg)
 	}
 }
