@@ -2399,7 +2399,7 @@ fn health_with_tls_timeout(kube: &Kube<'_>, tls_timeout: Duration) -> Result<()>
             network["data"]["external-domain-tls"] == "Enabled",
             "Knative external-domain TLS is not enabled"
         );
-        wait_external_service_tls(kube, &issuer_ref, tls_timeout)?;
+        wait_external_service_tls(kube, &issuer_ref, domain, tls_timeout)?;
         if let Some(address) = installed.data.get("ingressDnsAddress") {
             let address: IpAddr = address
                 .parse()
@@ -2428,6 +2428,7 @@ fn external_services_have_tls(
     services: &[Value],
     certificates: &[Value],
     issuer_ref: &crate::platform_host::IssuerRef,
+    domain: &str,
 ) -> bool {
     services.iter().all(|service| {
         if service["metadata"]["labels"]["networking.knative.dev/visibility"] == "cluster-local" {
@@ -2442,7 +2443,9 @@ fn external_services_have_tls(
         let Some(host) = url.host_str() else {
             return false;
         };
+        let expected_suffix = format!(".{domain}");
         if url.scheme() != "https"
+            || (host != domain && !host.ends_with(&expected_suffix))
             || !service["status"]["conditions"]
                 .as_array()
                 .is_some_and(|conditions| {
@@ -2483,12 +2486,13 @@ fn external_services_have_tls(
 fn wait_external_service_tls(
     kube: &Kube<'_>,
     issuer_ref: &crate::platform_host::IssuerRef,
+    domain: &str,
     timeout: Duration,
 ) -> Result<()> {
     kube.wait("external Service TLS", timeout, || {
         let services: Vec<Value> = kube.list("default", "services.serving.knative.dev", "")?;
         let certificates: Vec<Value> = kube.list("default", "certificates.cert-manager.io", "")?;
-        Ok(external_services_have_tls(&services, &certificates, issuer_ref).then_some(()))
+        Ok(external_services_have_tls(&services, &certificates, issuer_ref, domain).then_some(()))
     })
 }
 
@@ -3256,17 +3260,20 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         assert!(external_services_have_tls(
             &services,
             &[certificate("api.customer.example", "selected", 2)],
-            &issuer_ref
+            &issuer_ref,
+            "customer.example"
         ));
         assert!(!external_services_have_tls(
             &services,
             &[certificate("api.customer.example", "previous", 2)],
-            &issuer_ref
+            &issuer_ref,
+            "customer.example"
         ));
         assert!(!external_services_have_tls(
             &services,
             &[certificate("api.customer.example", "selected", 1)],
-            &issuer_ref
+            &issuer_ref,
+            "customer.example"
         ));
         let previous_domain = vec![json!({
             "metadata":{"name":"app","namespace":"default"},
@@ -3278,7 +3285,8 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         assert!(!external_services_have_tls(
             &previous_domain,
             &[certificate("api.previous.example", "selected", 2)],
-            &issuer_ref
+            &issuer_ref,
+            "customer.example"
         ));
     }
 
