@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
 // This helper runs inside an explicitly selected disposable Kind node.
 package main
 
