@@ -5,6 +5,7 @@ package agentgateway
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -47,6 +48,7 @@ type WeightedSplit struct {
 // RouteRule describes one matched HTTP route and its weighted Revision targets.
 type RouteRule struct {
 	ID           string
+	Order        int
 	External     bool
 	HTTPRedirect bool
 	Hostnames    []string
@@ -366,25 +368,56 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 	sorted := slices.Clone(rules)
 	slices.SortFunc(sorted, func(a, b RouteRule) int {
+		if a.Order != b.Order {
+			return cmp.Compare(a.Order, b.Order)
+		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	effectiveSpecs := computeOrderedMatchSpecs(sorted, hasExternalTLS, hasInternalTLS)
 
-	routes := make([]any, 0, len(sorted)*3+1)
-	if opts.Generation != "" {
-		routes = append(routes, map[string]any{
-			"name":      "lampyr-config-gen",
-			"gateways":  []string{"internal-http"},
-			"hostnames": []string{ConfigProbeHost},
-			"matches": []any{
-				map[string]any{"path": map[string]any{"pathPrefix": "/__lampyr_config_gen/" + opts.Generation + "/"}},
-			},
-			"backends": []any{map[string]any{
-				"weight": 1,
-				"host":   opts.RouterProbeAddr,
-			}},
-		})
+	allGateways := []string{"external-http", "internal-http"}
+	if hasExternalTLS {
+		allGateways = append(allGateways, "external-https")
 	}
-	for _, rule := range sorted {
+	if hasInternalTLS {
+		allGateways = append(allGateways, "internal-https")
+	}
+
+	routes := make([]any, 0, len(sorted)*3+2)
+	if opts.Generation != "" {
+		routes = append(routes,
+			map[string]any{
+				"name":      "lampyr-config-gen",
+				"gateways":  []string{"internal-http"},
+				"hostnames": []string{ConfigProbeHost},
+				"matches": []any{
+					map[string]any{"path": map[string]any{"pathPrefix": "/__lampyr_config_gen/" + opts.Generation + "/"}},
+				},
+				"backends": []any{map[string]any{
+					"weight": 1,
+					"host":   opts.RouterProbeAddr,
+				}},
+			},
+			map[string]any{
+				"name":      "lampyr-config-probe-reject",
+				"gateways":  allGateways,
+				"hostnames": []string{ConfigProbeHost},
+				"matches": []any{
+					map[string]any{"path": map[string]any{"pathPrefix": "/"}},
+				},
+				"policies": map[string]any{
+					"directResponse": map[string]any{
+						"status": 404,
+					},
+				},
+			},
+		)
+	}
+	for ruleIdx, rule := range sorted {
+		routeName := rule.ID
+		if rule.Order > 0 {
+			routeName = fmt.Sprintf("o%08d-%s", rule.Order, rule.ID)
+		}
 		attached := []string{"internal-http"}
 		if hasInternalTLS {
 			attached = append(attached, "internal-https")
@@ -405,34 +438,13 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				attached = append(attached, "internal-https")
 			}
 		}
-		pathPrefix := rule.PathPrefix
-		if pathPrefix == "" {
-			pathPrefix = "/"
-		}
-		baseHeaders := make([]any, 0, len(rule.Headers))
-		headerKeys := make([]string, 0, len(rule.Headers))
-		for k := range rule.Headers {
-			headerKeys = append(headerKeys, k)
-		}
-		slices.Sort(headerKeys)
-		for _, k := range headerKeys {
-			baseHeaders = append(baseHeaders, map[string]any{
-				"name":  k,
-				"value": map[string]any{"exact": rule.Headers[k]},
-			})
-		}
+		httpMatches, wsMatches := renderMatchEntries(effectiveSpecs[ruleIdx])
 
 		if redirectHTTP {
-			redirMatch := map[string]any{
-				"path": map[string]any{"pathPrefix": pathPrefix},
-			}
-			if len(baseHeaders) > 0 {
-				redirMatch["headers"] = baseHeaders
-			}
 			redirRoute := map[string]any{
-				"name":     rule.ID + "-http-redirect",
+				"name":     routeName + "-http-redirect",
 				"gateways": []string{"external-http"},
-				"matches":  []any{redirMatch},
+				"matches":  httpMatches,
 				"policies": map[string]any{
 					"requestRedirect": map[string]any{
 						"scheme": "https",
@@ -457,12 +469,6 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		}
 		isServiceOnly := hasService && !hasFiber
 		if isServiceOnly {
-			matchEntry := map[string]any{
-				"path": map[string]any{"pathPrefix": pathPrefix},
-			}
-			if len(baseHeaders) > 0 {
-				matchEntry["headers"] = baseHeaders
-			}
 			totalPositive := 0
 			for _, split := range rule.Splits {
 				if split.Percent > 0 {
@@ -476,48 +482,32 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 				activeSplits = append(activeSplits, split)
 			}
-			hasSvcH2C := rule.H2C
-			for _, split := range activeSplits {
-				if split.H2C {
-					hasSvcH2C = true
-				}
-			}
-			if hasSvcH2C {
-				wsHeaders := slices.Clone(baseHeaders)
-				wsHeaders = append(wsHeaders, map[string]any{
-					"name":  "Upgrade",
-					"value": map[string]any{"regex": "(?i)^websocket$"},
-				})
-				wsPolicies := map[string]any{
-					"requestHeaderModifier": map[string]any{
-						"set": map[string]string{
-							"x-lampyr-route-id": rule.ID,
-						},
+			wsPolicies := map[string]any{
+				"requestHeaderModifier": map[string]any{
+					"set": map[string]string{
+						"x-lampyr-route-id": rule.ID,
 					},
-				}
-				if rule.RewriteHost != "" {
-					wsPolicies["urlRewrite"] = map[string]any{
-						"authority": map[string]any{"full": rule.RewriteHost},
-					}
-				}
-				wsRoute := map[string]any{
-					"name":     rule.ID + "-ws",
-					"gateways": attached,
-					"matches": []any{map[string]any{
-						"path":    map[string]any{"pathPrefix": pathPrefix},
-						"headers": wsHeaders,
-					}},
-					"policies": wsPolicies,
-					"backends": []any{map[string]any{
-						"weight": 1,
-						"host":   opts.WebSocketAddr,
-					}},
-				}
-				if len(rule.Hostnames) > 0 {
-					wsRoute["hostnames"] = rule.Hostnames
-				}
-				routes = append(routes, wsRoute)
+				},
 			}
+			if rule.RewriteHost != "" {
+				wsPolicies["urlRewrite"] = map[string]any{
+					"authority": map[string]any{"full": rule.RewriteHost},
+				}
+			}
+			wsRoute := map[string]any{
+				"name":     routeName + "-ws",
+				"gateways": attached,
+				"matches":  wsMatches,
+				"policies": wsPolicies,
+				"backends": []any{map[string]any{
+					"weight": 1,
+					"host":   opts.WebSocketAddr,
+				}},
+			}
+			if len(rule.Hostnames) > 0 {
+				wsRoute["hostnames"] = rule.Hostnames
+			}
+			routes = append(routes, wsRoute)
 
 			svcHeaders := map[string]string{}
 			for k, v := range rule.Append {
@@ -541,7 +531,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					httpPol["version"] = "HTTP/1.1"
 				}
 				if rule.Timeout > 0 {
-					httpPol["requestTimeout"] = fmt.Sprintf("%ds", max(int(rule.Timeout.Seconds()), 1))
+					httpPol["requestTimeout"] = rule.Timeout.String()
 				}
 				bePolicies := map[string]any{
 					"http": httpPol,
@@ -578,9 +568,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 			}
 			svcRoute := map[string]any{
-				"name":     rule.ID,
+				"name":     routeName,
 				"gateways": attached,
-				"matches":  []any{matchEntry},
+				"matches":  httpMatches,
 				"policies": svcPolicies,
 				"backends": svcBackends,
 			}
@@ -593,11 +583,6 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 		// 1. WebSocket upgrade sub-route: tunnels 101 upgrades with exact
 		// close tracking so fresh Fibers stay alive for the full session.
-		wsHeaders := slices.Clone(baseHeaders)
-		wsHeaders = append(wsHeaders, map[string]any{
-			"name":  "Upgrade",
-			"value": map[string]any{"regex": "(?i)^websocket$"},
-		})
 		wsPolicies := map[string]any{
 			"requestHeaderModifier": map[string]any{
 				"set": map[string]string{
@@ -611,12 +596,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			}
 		}
 		wsRoute := map[string]any{
-			"name":     rule.ID + "-ws",
+			"name":     routeName + "-ws",
 			"gateways": attached,
-			"matches": []any{map[string]any{
-				"path":    map[string]any{"pathPrefix": pathPrefix},
-				"headers": wsHeaders,
-			}},
+			"matches":  wsMatches,
 			"policies": wsPolicies,
 			"backends": []any{map[string]any{
 				"weight": 1,
@@ -643,13 +625,6 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		}
 		useLocalProxy := (hasH1 && hasH2C) || (hasService && hasFiber) || hasReuse
 
-		matchEntry := map[string]any{
-			"path": map[string]any{"pathPrefix": pathPrefix},
-		}
-		if len(baseHeaders) > 0 {
-			matchEntry["headers"] = baseHeaders
-		}
-
 		if useLocalProxy {
 			// Routes mixing HTTP/1.1 + h2c splits, mixing Service + Fiber splits,
 			// or targeting reuse Revisions forward through WebSocketHandler's local
@@ -668,9 +643,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 			}
 			mixedRoute := map[string]any{
-				"name":     rule.ID,
+				"name":     routeName,
 				"gateways": attached,
-				"matches":  []any{matchEntry},
+				"matches":  httpMatches,
 				"policies": mixedPolicies,
 				"backends": []any{map[string]any{
 					"weight": 1,
@@ -723,7 +698,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 		httpPolicy := map[string]any{}
 		if rule.Timeout > 0 {
-			httpPolicy["requestTimeout"] = fmt.Sprintf("%ds", max(int(rule.Timeout.Seconds()), 1))
+			httpPolicy["requestTimeout"] = rule.Timeout.String()
 		}
 		if rule.H2C || (hasH2C && !hasH1) {
 			httpPolicy["version"] = "HTTP/2.0"
@@ -739,9 +714,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		}
 
 		httpRoute := map[string]any{
-			"name":     rule.ID,
+			"name":     routeName,
 			"gateways": attached,
-			"matches":  []any{matchEntry},
+			"matches":  httpMatches,
 			"policies": routePolicies,
 			"backends": []any{backendEntry},
 		}
@@ -753,9 +728,10 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 	doc := map[string]any{
 		"config": map[string]any{
-			"adminAddr":     opts.AdminAddr,
-			"statsAddr":     opts.StatsAddr,
-			"readinessAddr": opts.ReadinessAddr,
+			"adminAddr":                     opts.AdminAddr,
+			"statsAddr":                     opts.StatsAddr,
+			"readinessAddr":                 opts.ReadinessAddr,
+			"connectionTerminationDeadline": "20s",
 		},
 		"gateways": gateways,
 		"routes":   routes,
@@ -814,4 +790,190 @@ func WriteAtomic(path string, data []byte) (bool, error) {
 	}
 	cleanup = false
 	return true, nil
+}
+
+type headerPredicate struct {
+	name  string
+	exact string
+}
+
+type orderedMatchSpec struct {
+	pathPrefix string
+	headers    []headerPredicate
+}
+
+const maxSynthesizedMatchesPerRule = 4096
+
+func normalizeRulePath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	return p
+}
+
+func hasSegmentPrefix(base, candidate string) bool {
+	if base == "/" || candidate == base {
+		return true
+	}
+	trimmed := strings.TrimSuffix(base, "/")
+	return strings.HasPrefix(candidate, trimmed+"/")
+}
+
+func normalizeHeaderPredicates(in map[string]string) []headerPredicate {
+	if len(in) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(in))
+	for k := range in {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	out := make([]headerPredicate, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, headerPredicate{
+			name:  strings.ToLower(strings.TrimSpace(k)),
+			exact: in[k],
+		})
+	}
+	return out
+}
+
+func mergeHeaderPredicates(a, b []headerPredicate) []headerPredicate {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]headerPredicate, 0, len(a)+len(b))
+	out = append(out, a...)
+	for _, bp := range b {
+		dup := false
+		for _, ap := range a {
+			if ap.name == bp.name && ap.exact == bp.exact {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, bp)
+		}
+	}
+	slices.SortFunc(out, func(x, y headerPredicate) int {
+		if c := strings.Compare(x.name, y.name); c != 0 {
+			return c
+		}
+		return strings.Compare(x.exact, y.exact)
+	})
+	return out
+}
+
+func matchSpecKey(s orderedMatchSpec) string {
+	if len(s.headers) == 0 {
+		return s.pathPrefix
+	}
+	var b strings.Builder
+	b.WriteString(s.pathPrefix)
+	for _, h := range s.headers {
+		b.WriteByte('\x00')
+		b.WriteString(h.name)
+		b.WriteByte('=')
+		b.WriteString(h.exact)
+	}
+	return b.String()
+}
+
+func rulesMayOverlapHosts(a, b RouteRule) bool {
+	if len(a.Hostnames) == 0 || len(b.Hostnames) == 0 {
+		return true
+	}
+	for _, ha := range a.Hostnames {
+		na := strings.ToLower(strings.TrimSpace(ha))
+		for _, hb := range b.Hostnames {
+			nb := strings.ToLower(strings.TrimSpace(hb))
+			if na == nb || na == "*" || nb == "*" {
+				return true
+			}
+			if strings.HasPrefix(na, "*.") && strings.HasSuffix(nb, na[1:]) && len(nb) > len(na)-1 {
+				return true
+			}
+			if strings.HasPrefix(nb, "*.") && strings.HasSuffix(na, nb[1:]) && len(na) > len(nb)-1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// computeOrderedMatchSpecs synthesizes intersection match entries on earlier
+// ordered rules whenever a later overlapping rule has a longer path prefix or
+// more header constraints that would otherwise outrank the earlier rule under
+// agentgateway's longest-prefix / header-count comparator.
+func computeOrderedMatchSpecs(sorted []RouteRule, _, _ bool) [][]orderedMatchSpec {
+	out := make([][]orderedMatchSpec, len(sorted))
+	for i := len(sorted) - 1; i >= 0; i-- {
+		r := sorted[i]
+		base := orderedMatchSpec{
+			pathPrefix: normalizeRulePath(r.PathPrefix),
+			headers:    normalizeHeaderPredicates(r.Headers),
+		}
+		specs := []orderedMatchSpec{base}
+		seen := map[string]bool{matchSpecKey(base): true}
+		if r.Order > 0 {
+			for j := i + 1; j < len(sorted) && len(specs) < maxSynthesizedMatchesPerRule; j++ {
+				later := sorted[j]
+				if later.Order <= r.Order || !rulesMayOverlapHosts(r, later) {
+					continue
+				}
+				for _, ls := range out[j] {
+					if len(specs) >= maxSynthesizedMatchesPerRule {
+						break
+					}
+					if !hasSegmentPrefix(base.pathPrefix, ls.pathPrefix) {
+						continue
+					}
+					merged := mergeHeaderPredicates(base.headers, ls.headers)
+					if len(ls.pathPrefix) > len(base.pathPrefix) || len(merged) > len(base.headers) {
+						cand := orderedMatchSpec{pathPrefix: ls.pathPrefix, headers: merged}
+						key := matchSpecKey(cand)
+						if !seen[key] {
+							seen[key] = true
+							specs = append(specs, cand)
+						}
+					}
+				}
+			}
+		}
+		out[i] = specs
+	}
+	return out
+}
+
+func renderMatchEntries(specs []orderedMatchSpec) ([]any, []any) {
+	httpMatches := make([]any, 0, len(specs))
+	wsMatches := make([]any, 0, len(specs))
+	for _, sp := range specs {
+		hdrs := make([]any, 0, len(sp.headers))
+		for _, h := range sp.headers {
+			hdrs = append(hdrs, map[string]any{
+				"name":  h.name,
+				"value": map[string]any{"exact": h.exact},
+			})
+		}
+		hm := map[string]any{
+			"path": map[string]any{"pathPrefix": sp.pathPrefix},
+		}
+		if len(hdrs) > 0 {
+			hm["headers"] = hdrs
+		}
+		httpMatches = append(httpMatches, hm)
+
+		wsHdrs := slices.Clone(hdrs)
+		wsHdrs = append(wsHdrs, map[string]any{
+			"name":  "Upgrade",
+			"value": map[string]any{"regex": "(?i)^websocket$"},
+		})
+		wsMatches = append(wsMatches, map[string]any{
+			"path":    map[string]any{"pathPrefix": sp.pathPrefix},
+			"headers": wsHdrs,
+		})
+	}
+	return httpMatches, wsMatches
 }
