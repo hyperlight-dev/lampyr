@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2289,5 +2290,193 @@ func TestWave11CNOnlyCertUnresolvedPathShadowingAndSANlessSecret(t *testing.T) {
 	_ = privResp.Body.Close()
 	if privResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("unresolved /private request returned %d, want 503", privResp.StatusCode)
+	}
+}
+
+func TestWave12DefaultCertRotationAndBareACMEPrefixRedirect(t *testing.T) {
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+
+	var probeFail atomic.Bool
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if probeFail.Load() {
+			http.Error(w, "not reloaded yet", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	dir := t.TempDir()
+	certsDir := filepath.Join(dir, "certs")
+	defCertPath := filepath.Join(dir, "default.crt")
+	defKeyPath := filepath.Join(dir, "default.key")
+
+	cert1, key1 := generateTestCert(t, "*.old.example.com")
+	if err := os.WriteFile(defCertPath, cert1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defKeyPath, key1, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	redirNewIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "redir-new-domain", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"app.new.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(redirNewIng),
+	)
+
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           certsDir,
+		DefaultCert:        defCertPath,
+		DefaultKey:         defKeyPath,
+		GenerationProbeURL: probeSrv.URL,
+		ProbeWaitTimeout:   60 * time.Millisecond,
+	}
+
+	// 1. Bare /.well-known/acme-challenge (without trailing slash) must NOT bypass HTTPRedirect,
+	// whereas /.well-known/acme-challenge/ (with trailing slash) DOES bypass HTTPRedirect!
+	bareACME := redirNewIng.DeepCopy()
+	bareACME.Spec.Rules[0].HTTP.Paths[0].Path = "/.well-known/acme-challenge"
+	bareRules, _, _ := ctrl.extractIngressRules(context.Background(), bareACME, router.Revisions(), nil, nil, nil)
+	if len(bareRules) != 1 || !bareRules[0].HTTPRedirect {
+		t.Fatalf("bare /.well-known/acme-challenge bypassed HTTPRedirect: %+v", bareRules)
+	}
+	slashedACME := redirNewIng.DeepCopy()
+	slashedACME.Spec.Rules[0].HTTP.Paths[0].Path = "/.well-known/acme-challenge/"
+	slashedRules, _, _ := ctrl.extractIngressRules(context.Background(), slashedACME, router.Revisions(), nil, nil, nil)
+	if len(slashedRules) != 1 || slashedRules[0].HTTPRedirect {
+		t.Fatalf("slashed /.well-known/acme-challenge/ did not bypass HTTPRedirect: %+v", slashedRules)
+	}
+
+	// 2. Initial Sync with *.old.example.com leaves redir-new-domain NotReady.
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	oldMatKey := filepath.Join(certsDir, certDirKey("_default", "default", cert1, key1), "tls.key")
+	if _, err := os.Stat(oldMatKey); err != nil {
+		t.Fatalf("expected initial default cert materialized at content-addressed path %s: %v", oldMatKey, err)
+	}
+
+	// Rotate default cert in-place to *.new.example.com while probe fails:
+	// Sync must NOT skip probe, redir-new-domain must remain NotReady, and old cert dir must be retained!
+	cert2, key2 := generateTestCert(t, "*.new.example.com")
+	if err := os.WriteFile(defCertPath, cert2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(defKeyPath, key2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probeFail.Store(true)
+	if err := ctrl.Sync(context.Background()); err == nil {
+		t.Fatal("expected Sync to probe new generation and fail while agentgateway has not reloaded rotated default cert")
+	}
+	gotPending, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-new-domain", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curPending netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotPending.Object, &curPending)
+	if curPending.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-new-domain marked Ready before agentgateway acknowledged rotated default cert: %+v", curPending.Status)
+	}
+	if _, err := os.Stat(oldMatKey); err != nil {
+		t.Fatalf("old content-addressed default cert was pruned before new generation was acknowledged: %v", err)
+	}
+
+	// Once probe succeeds, redir-new-domain becomes Ready and old default cert dir is pruned!
+	probeFail.Store(false)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotReady, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-new-domain", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curReady netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotReady.Object, &curReady)
+	if !curReady.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-new-domain stayed NotReady after rotated default cert generation was acknowledged: %+v", curReady.Status)
+	}
+	if _, err := os.Stat(oldMatKey); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded default cert %s to be pruned after acknowledgement, err=%v", oldMatKey, err)
+	}
+
+	// 3. Removing one source file mid-rotation retains the confirmed content-addressed pair and keeps HTTPS online.
+	newMatKey := filepath.Join(certsDir, certDirKey("_default", "default", cert2, key2), "tls.key")
+	if err := os.Remove(defKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("expected Sync to retain confirmed default TLS when one source file is temporarily missing: %v", err)
+	}
+	if _, err := os.Stat(newMatKey); err != nil {
+		t.Fatalf("confirmed default TLS key %s was pruned when source file temporarily disappeared: %v", newMatKey, err)
+	}
+
+	// 4. With CertsDir unset, pruning uses .lampyr-certs and never deletes an adjacent user-managed certs/tls-prod directory.
+	noCertsDir := t.TempDir()
+	userManagedKey := filepath.Join(noCertsDir, "certs", "tls-prod", "tls.key")
+	if err := os.MkdirAll(filepath.Dir(userManagedKey), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(userManagedKey, key2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(noCertsDir, "certs", "tls-prod", "tls.crt"), cert2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	noCertsCtrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         filepath.Join(noCertsDir, "config.yaml"),
+		DefaultCert:        filepath.Join(noCertsDir, "certs", "tls-prod", "tls.crt"),
+		DefaultKey:         userManagedKey,
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := noCertsCtrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(userManagedKey); err != nil {
+		t.Fatalf("user-managed certs/tls-prod/tls.key was deleted when CertsDir was unset: %v", err)
 	}
 }

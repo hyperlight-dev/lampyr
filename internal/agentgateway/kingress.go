@@ -62,6 +62,13 @@ var (
 	}
 )
 
+type defaultTLSState struct {
+	certPath string
+	keyPath  string
+	hosts    []string
+	dirName  string
+}
+
 type stagedGeneration struct {
 	gen        string
 	rules      []RouteRule
@@ -128,6 +135,7 @@ type Controller struct {
 	kourierGenSeen  map[string]time.Time
 	liveRules       []RouteRule
 	liveCertDirs    map[string]bool
+	liveDefaultTLS  defaultTLSState
 	liveReferenced  map[string]bool
 	liveRevisions   map[string]fiberdintegration.RevisionRoute
 	pendingGens     []stagedGeneration
@@ -366,11 +374,23 @@ func (c *Controller) Sync(ctx context.Context) error {
 	var toMarkPending []pendingIngress
 
 	opts := c.Options
+	opts.DefaultCert = ""
+	opts.DefaultKey = ""
 	var defaultCertHosts []string
-	if fileExists(c.DefaultCert) && fileExists(c.DefaultKey) {
-		opts.DefaultCert = c.DefaultCert
-		opts.DefaultKey = c.DefaultKey
-		defaultCertHosts = parseCertFileHosts(c.DefaultCert, c.DefaultKey)
+	var candidateDefaultTLS defaultTLSState
+	if defCert, defKey, defHosts, defDir, defErr, ok := c.materializeDefaultTLS(); defErr != nil {
+		return defErr
+	} else if ok {
+		opts.DefaultCert = defCert
+		opts.DefaultKey = defKey
+		defaultCertHosts = defHosts
+		activeCertDirs[defDir] = true
+		candidateDefaultTLS = defaultTLSState{
+			certPath: defCert,
+			keyPath:  defKey,
+			hosts:    slices.Clone(defHosts),
+			dirName:  defDir,
+		}
 	} else {
 		cert, key, fbHosts, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
 		if transientErr != nil {
@@ -557,6 +577,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 	c.pendingGens = nil
 	c.liveRules = slices.Clone(rules)
 	c.liveCertDirs = cloneBoolMap(activeCertDirs)
+	c.liveDefaultTLS = candidateDefaultTLS
 	c.liveReferenced = routedHere
 	c.liveRevisions = cloneRevisionMap(revSnap.routes)
 	if c.SyncRevisions {
@@ -737,24 +758,82 @@ func usableCertDNSNames(dnsNames []string) []string {
 	return dedupeTLSNames(out)
 }
 
-func parseCertFileHosts(certPath, keyPath string) []string {
-	certBytes, err := os.ReadFile(certPath)
-	if err != nil {
-		return nil
+func (c *Controller) certsBaseDir() string {
+	if c.CertsDir != "" {
+		return c.CertsDir
 	}
-	keyBytes, err := os.ReadFile(keyPath)
+	if c.ConfigPath != "" {
+		return filepath.Join(filepath.Dir(c.ConfigPath), ".lampyr-certs")
+	}
+	return ""
+}
+
+func (c *Controller) retainConfirmedDefaultTLS(cause error) (string, string, []string, string, error, bool) {
+	if c.liveDefaultTLS.dirName != "" && fileExists(c.liveDefaultTLS.certPath) && fileExists(c.liveDefaultTLS.keyPath) {
+		log.Printf("retain confirmed default TLS certificate during source rotation (%v)", cause)
+		return c.liveDefaultTLS.certPath, c.liveDefaultTLS.keyPath, slices.Clone(c.liveDefaultTLS.hosts), c.liveDefaultTLS.dirName, nil, true
+	}
+	return "", "", nil, "", cause, false
+}
+
+func (c *Controller) materializeDefaultTLS() (string, string, []string, string, error, bool) {
+	srcCert := c.DefaultCert
+	srcKey := c.DefaultKey
+	if srcCert == "" || srcKey == "" {
+		srcCert = c.Options.DefaultCert
+		srcKey = c.Options.DefaultKey
+	}
+	if srcCert == "" && srcKey == "" {
+		return "", "", nil, "", nil, false
+	}
+	certExists := fileExists(srcCert)
+	keyExists := fileExists(srcKey)
+	if !certExists || !keyExists {
+		if !certExists && !keyExists && c.liveDefaultTLS.dirName == "" {
+			return "", "", nil, "", nil, false
+		}
+		return c.retainConfirmedDefaultTLS(fmt.Errorf("default TLS files incomplete (%s exists=%t, %s exists=%t)", srcCert, certExists, srcKey, keyExists))
+	}
+	certBytes, err := os.ReadFile(srcCert)
 	if err != nil {
-		return nil
+		if os.IsNotExist(err) && c.liveDefaultTLS.dirName == "" {
+			return "", "", nil, "", nil, false
+		}
+		return c.retainConfirmedDefaultTLS(fmt.Errorf("read default TLS cert %s: %w", srcCert, err))
+	}
+	keyBytes, err := os.ReadFile(srcKey)
+	if err != nil {
+		if os.IsNotExist(err) && c.liveDefaultTLS.dirName == "" {
+			return "", "", nil, "", nil, false
+		}
+		return c.retainConfirmedDefaultTLS(fmt.Errorf("read default TLS key %s: %w", srcKey, err))
 	}
 	pair, err := tls.X509KeyPair(certBytes, keyBytes)
 	if err != nil || len(pair.Certificate) == 0 {
-		return nil
+		if err != nil {
+			return c.retainConfirmedDefaultTLS(fmt.Errorf("load default TLS keypair: %w", err))
+		}
+		return c.retainConfirmedDefaultTLS(errors.New("default TLS certificate chain is empty"))
 	}
 	leaf, err := x509.ParseCertificate(pair.Certificate[0])
 	if err != nil {
-		return nil
+		return c.retainConfirmedDefaultTLS(fmt.Errorf("parse default TLS certificate: %w", err))
 	}
-	return usableCertDNSNames(leaf.DNSNames)
+	baseDir := c.certsBaseDir()
+	if baseDir == "" {
+		return "", "", nil, "", errors.New("default TLS requires certs directory or config path"), false
+	}
+	dirName := certDirKey("_default", "default", certBytes, keyBytes)
+	dir := filepath.Join(baseDir, dirName)
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+	if _, err := writeAtomicMode(certPath, certBytes, 0o644, 0o700); err != nil {
+		return "", "", nil, "", fmt.Errorf("write default TLS cert: %w", err), false
+	}
+	if _, err := writeAtomicMode(keyPath, keyBytes, 0o600, 0o700); err != nil {
+		return "", "", nil, "", fmt.Errorf("write default TLS key: %w", err), false
+	}
+	return certPath, keyPath, usableCertDNSNames(leaf.DNSNames), dirName, nil, true
 }
 
 func redirectRulesCoveredByTLS(rules []RouteRule, defaultCertHosts []string, tlsEntries []SNITLS) bool {
@@ -1043,7 +1122,7 @@ func (c *Controller) extractIngressRules(
 			for k, match := range httpPath.Headers {
 				headers[k] = match.Exact
 			}
-			isACME := httpPath.Path == "/.well-known/acme-challenge" || strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge/")
+			isACME := strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge/")
 			candidate := RouteRule{
 				Group:        ing.Namespace + "/" + ing.Name,
 				External:     external,
@@ -1407,10 +1486,11 @@ func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name s
 }
 
 func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
-	if !c.hasConfirmedGen || c.CertsDir == "" {
+	baseDir := c.certsBaseDir()
+	if !c.hasConfirmedGen || baseDir == "" {
 		return
 	}
-	entries, err := os.ReadDir(c.CertsDir)
+	entries, err := os.ReadDir(baseDir)
 	if err != nil {
 		return
 	}
@@ -1419,7 +1499,7 @@ func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
 			continue
 		}
 		if !active[entry.Name()] {
-			_ = os.RemoveAll(filepath.Join(c.CertsDir, entry.Name()))
+			_ = os.RemoveAll(filepath.Join(baseDir, entry.Name()))
 		}
 	}
 }
