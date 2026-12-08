@@ -4,6 +4,7 @@
 package agentgateway
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,7 @@ import (
 type WebSocketHandler struct {
 	Router       *fiberdintegration.Router
 	Table        *Table
+	BaseCtx      context.Context
 	Transport    http.RoundTripper
 	H2CTransport http.RoundTripper
 
@@ -37,6 +39,125 @@ type WebSocketHandler struct {
 	h1Def   http.RoundTripper
 	h2cOnce sync.Once
 	h2cDef  http.RoundTripper
+
+	drainMu  sync.Mutex
+	stopping bool
+	inFlight int
+	drained  chan struct{}
+}
+
+// StopAccepting causes subsequent requests to fail with 503 while existing
+// requests (including Service-backed HTTP and hijacked WebSockets) drain.
+func (h *WebSocketHandler) StopAccepting() {
+	h.drainMu.Lock()
+	defer h.drainMu.Unlock()
+	if !h.stopping {
+		h.stopping = true
+		h.drained = make(chan struct{})
+		if h.inFlight == 0 {
+			close(h.drained)
+		}
+	}
+}
+
+// Wait blocks until all in-flight WebSocketHandler requests (including
+// Service-backed HTTP and hijacked WebSockets) finish or ctx expires.
+func (h *WebSocketHandler) Wait(ctx context.Context) error {
+	h.StopAccepting()
+	h.drainMu.Lock()
+	ch := h.drained
+	h.drainMu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *WebSocketHandler) beginRequest() bool {
+	h.drainMu.Lock()
+	defer h.drainMu.Unlock()
+	if h.stopping {
+		return false
+	}
+	h.inFlight++
+	return true
+}
+
+func (h *WebSocketHandler) endRequest() {
+	h.drainMu.Lock()
+	defer h.drainMu.Unlock()
+	h.inFlight--
+	if h.stopping && h.inFlight == 0 && h.drained != nil {
+		close(h.drained)
+	}
+}
+
+type cancelBoundBody struct {
+	io.ReadWriteCloser
+	stop func() bool
+}
+
+func (c *cancelBoundBody) CloseWrite() error {
+	if cw, ok := c.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *cancelBoundBody) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.ReadWriteCloser.Close()
+}
+
+type hijackBoundWriter struct {
+	http.ResponseWriter
+	baseCtx context.Context
+}
+
+func (hw *hijackBoundWriter) Unwrap() http.ResponseWriter {
+	return hw.ResponseWriter
+}
+
+func (hw *hijackBoundWriter) Flush() {
+	if f, ok := hw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (hw *hijackBoundWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := hw.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("response writer does not support hijacking")
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil || hw.baseCtx == nil {
+		return conn, rw, err
+	}
+	stop := context.AfterFunc(hw.baseCtx, func() { _ = conn.Close() })
+	return &cancelBoundConn{Conn: conn, stop: stop}, rw, nil
+}
+
+type cancelBoundConn struct {
+	net.Conn
+	stop func() bool
+}
+
+func (c *cancelBoundConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
+func (c *cancelBoundConn) Close() error {
+	if c.stop != nil {
+		c.stop()
+	}
+	return c.Conn.Close()
 }
 
 func (h *WebSocketHandler) http1Transport() http.RoundTripper {
@@ -167,6 +288,12 @@ func (d *duplexSafeBody) drainBeforeReturn(req *http.Request) {
 }
 
 func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	if !h.beginRequest() {
+		http.Error(w, "fiber-router is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	defer h.endRequest()
+
 	routeID := request.Header.Get("X-Lampyr-Route-Id")
 	request.Header.Del("X-Lampyr-Route-Id")
 	request.Header.Del("Knative-Serving-Namespace")
@@ -223,6 +350,18 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			svcProxy.Transport = h.http1Transport()
 		}
 		svcProxy.FlushInterval = -1
+		if h.BaseCtx != nil {
+			baseCtx := h.BaseCtx
+			svcProxy.ModifyResponse = func(resp *http.Response) error {
+				if resp.StatusCode == http.StatusSwitchingProtocols {
+					if conn, ok := resp.Body.(io.ReadWriteCloser); ok {
+						stop := context.AfterFunc(baseCtx, func() { _ = conn.Close() })
+						resp.Body = &cancelBoundBody{ReadWriteCloser: conn, stop: stop}
+					}
+				}
+				return nil
+			}
+		}
 		svcClientCtx := request.Context()
 		svcReqCtx := traceCtx
 		var svcDeadline time.Time
@@ -250,7 +389,11 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			defer cancelOnClient()
 		}
 		defer stopClient()
-		svcProxy.ServeHTTP(w, request.WithContext(svcReqCtx))
+		svcWriter := w
+		if h.BaseCtx != nil && isWSUpgrade {
+			svcWriter = &hijackBoundWriter{ResponseWriter: w, baseCtx: h.BaseCtx}
+		}
+		svcProxy.ServeHTTP(svcWriter, request.WithContext(svcReqCtx))
 		return
 	}
 
@@ -387,7 +530,9 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			if response.StatusCode == http.StatusSwitchingProtocols {
 				lease.OnWebSocketSwitch()
 				if conn, ok := response.Body.(io.ReadWriteCloser); ok {
-					response.Body = observeWSBody(conn, &upgradeCopyFailed)
+					observed := observeWSBody(conn, &upgradeCopyFailed)
+					stop := context.AfterFunc(proxyBaseCtx, func() { _ = observed.Close() })
+					response.Body = &cancelBoundBody{ReadWriteCloser: observed, stop: stop}
 				}
 			}
 			if _, present := response.Header["Content-Type"]; !present {
@@ -421,7 +566,11 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			recordedStatus = http.StatusBadGateway
 			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
 		}
-		proxy.ServeHTTP(w, proxyReq)
+		revWriter := w
+		if isWSUpgrade {
+			revWriter = &hijackBoundWriter{ResponseWriter: w, baseCtx: proxyBaseCtx}
+		}
+		proxy.ServeHTTP(revWriter, proxyReq)
 		return needsReverify
 	}
 

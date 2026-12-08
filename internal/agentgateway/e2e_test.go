@@ -503,7 +503,7 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 		t.Skip("docker not installed")
 	}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "ok:"+r.Host)
+		_, _ = io.WriteString(w, "ok:"+r.Host+":"+r.Header.Get("X-Chosen"))
 	}))
 	t.Cleanup(backend.Close)
 	backendHost := strings.TrimPrefix(backend.URL, "http://")
@@ -529,13 +529,54 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 			External:   false,
 			Hostnames:  []string{"priv.default.svc.cluster.local"},
 			PathPrefix: "/",
+			Timeout:    60 * time.Millisecond,
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "zzz-priority-winner",
+			Order:      1,
+			External:   true,
+			Hostnames:  []string{"pub.default.example.com"},
+			PathPrefix: "/tie",
+			Headers:    map[string]string{"X-One": "1"},
+			Append:     map[string]string{"X-Chosen": "winner"},
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "aaa-priority-loser",
+			Order:      2,
+			External:   true,
+			Hostnames:  []string{"pub.default.example.com"},
+			PathPrefix: "/tie",
+			Headers:    map[string]string{"X-One": "1", "X-Two": "2"},
+			Append:     map[string]string{"X-Chosen": "loser"},
 			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
 		},
 		{
 			ID:         "pub-https",
+			Order:      3,
 			External:   true,
 			Hostnames:  []string{"pub.default.example.com"},
 			PathPrefix: "/",
+			Timeout:    1500 * time.Millisecond,
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "root-first",
+			Order:      4,
+			External:   true,
+			Hostnames:  []string{"firstmatch.default.example.com"},
+			PathPrefix: "/",
+			Append:     map[string]string{"X-Chosen": "root-first"},
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "special-second",
+			Order:      5,
+			External:   true,
+			Hostnames:  []string{"firstmatch.default.example.com"},
+			PathPrefix: "/special",
+			Append:     map[string]string{"X-Chosen": "special-second"},
 			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
 		},
 	}
@@ -622,11 +663,41 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 	}
 	privBody, _ := io.ReadAll(privResp.Body)
 	_ = privResp.Body.Close()
-	if privResp.StatusCode != http.StatusOK || string(privBody) != "ok:priv.default.svc.cluster.local" {
+	if privResp.StatusCode != http.StatusOK || string(privBody) != "ok:priv.default.svc.cluster.local:" {
 		t.Fatalf("internal HTTPS private = %d %q", privResp.StatusCode, privBody)
 	}
 	if privResp.TLS == nil || len(privResp.TLS.PeerCertificates) == 0 || privResp.TLS.PeerCertificates[0].Subject.CommonName != "priv.default.svc.cluster.local" {
 		t.Fatalf("internal HTTPS did not present private SNI cert: %+v", privResp.TLS)
+	}
+
+	// Equal-specificity route tie-break must pick Order=2 ("zzz-priority-winner") over Order=3 ("aaa-priority-loser").
+	pubClient := newTLSClient("pub.default.example.com")
+	tieReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/tie", httpsPort), nil)
+	tieReq.Host = "pub.default.example.com"
+	tieReq.Header.Set("X-One", "1")
+	tieReq.Header.Set("X-Two", "2")
+	tieResp, err := pubClient.Do(tieReq)
+	if err != nil {
+		t.Fatalf("tie-break HTTPS GET failed: %v", err)
+	}
+	tieBody, _ := io.ReadAll(tieResp.Body)
+	_ = tieResp.Body.Close()
+	if tieResp.StatusCode != http.StatusOK || string(tieBody) != "ok:pub.default.example.com:winner" {
+		t.Fatalf("equal-specificity tie-break picked wrong route: %d %q", tieResp.StatusCode, tieBody)
+	}
+
+	// First-match precedence: Order=4 ("/") declared before Order=5 ("/special") must win on GET /special!
+	fmClient := newTLSClient("firstmatch.default.example.com")
+	fmReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/special", httpsPort), nil)
+	fmReq.Host = "firstmatch.default.example.com"
+	fmResp, err := fmClient.Do(fmReq)
+	if err != nil {
+		t.Fatalf("first-match HTTPS GET failed: %v", err)
+	}
+	fmBody, _ := io.ReadAll(fmResp.Body)
+	_ = fmResp.Body.Close()
+	if fmResp.StatusCode != http.StatusOK || string(fmBody) != "ok:firstmatch.default.example.com:root-first" {
+		t.Fatalf("first-match / before /special picked wrong route: %d %q", fmResp.StatusCode, fmBody)
 	}
 
 	// External HTTPS must NOT route private ClusterLocal host OR present private SNI cert.
