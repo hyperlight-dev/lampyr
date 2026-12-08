@@ -24,6 +24,9 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -620,3 +623,416 @@ func TestRenderConfigHTTPRedirectAndMixedProtocolSplit(t *testing.T) {
 		t.Fatalf("h2c response = %d %q, want 200 HTTP/2.0", resp.StatusCode, body)
 	}
 }
+
+func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing.T) {
+	// 1. Service-only routes must emit HTTP version, requestTimeout, and a -ws
+	// sub-route for H2C services; non-H2C Fiber backends must emit explicit HTTP/1.1.
+	svcAndFiber, err := RenderConfig(ConfigOptions{}, []RouteRule{
+		{
+			ID:         "svc-h2c",
+			External:   true,
+			Hostnames:  []string{"svc.default.localhost"},
+			PathPrefix: "/",
+			Timeout:    7 * time.Second,
+			Splits: []WeightedSplit{
+				{ServiceHost: "grpc-svc.default.svc:8080", H2C: true, Percent: 50, AppendHeaders: map[string]string{"x-split": "a"}},
+				{ServiceHost: "http-svc.default.svc:8080", H2C: false, Percent: 50, AppendHeaders: map[string]string{"x-split": "b"}},
+			},
+		},
+		{
+			ID:         "fiber-h1",
+			External:   true,
+			Hostnames:  []string{"h1.default.localhost"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "rev-1", H2C: false, Percent: 100}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderedText := string(svcAndFiber)
+	if !strings.Contains(renderedText, "svc-h2c-ws") {
+		t.Fatalf("expected WebSocket sub-route svc-h2c-ws for H2C service route:\n%s", renderedText)
+	}
+	if strings.Count(renderedText, "requestTimeout: 7s") < 2 {
+		t.Fatalf("expected requestTimeout: 7s on both service backends:\n%s", renderedText)
+	}
+	if !strings.Contains(renderedText, "version: HTTP/1.1") || !strings.Contains(renderedText, "version: HTTP/2.0") {
+		t.Fatalf("expected explicit HTTP/1.1 and HTTP/2.0 backend versions:\n%s", renderedText)
+	}
+
+	// 2. W3C traceparent extraction + upstream injection, HTTP/1.1 full duplex,
+	// route Timeout cap (< Revision timeout), and c=1 ErrAbortHandler slot destroy.
+	prevProp := otel.GetTextMapPropagator()
+	prevTP := otel.GetTracerProvider()
+	tp := sdktrace.NewTracerProvider()
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTextMapPropagator(prevProp)
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	var upstreamTraceparent sync.Map
+	router, fc := setupTestRouter(t, project.ExecutionReuse, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamTraceparent.Store(r.URL.Path, r.Header.Get("Traceparent"))
+		switch r.URL.Path {
+		case "/slow-route":
+			select {
+			case <-time.After(2 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			case <-r.Context().Done():
+			}
+		case "/truncate":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("short"))
+			w.(http.Flusher).Flush()
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, herr := hj.Hijack(); herr == nil {
+					_ = c.Close()
+				}
+			}
+		case "/duplex":
+			_ = http.NewResponseController(w).EnableFullDuplex()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ready\n"))
+			w.(http.Flusher).Flush()
+			b, _ := io.ReadAll(r.Body)
+			_, _ = w.Write(b)
+		case "/echo-body":
+			b, _ := io.ReadAll(r.Body)
+			_, _ = w.Write(b)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	// Pin Reuse Revision to containerConcurrency=1 with CacheReuseEndpoints=true.
+	routesDir := t.TempDir()
+	one := int64(1)
+	rawC1, err := json.Marshal(fiberdintegration.RevisionRoute{
+		Kind:                 "revision",
+		Namespace:            "default",
+		Revision:             "hello-00001",
+		Execution:            project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+		ContainerConcurrency: &one,
+		Timeout:              "30s",
+		Routed:               true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(routesDir, "revision-default_hello-00001.json"), rawC1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	whC1 := &watchedFakeHome{
+		fakeFiberClient: fc,
+		status:          consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1, Seq: 1}, Running: 1},
+		live:            true,
+	}
+	routerC1, err := fiberdintegration.NewRouter(watchedHomeResolver{client: whC1}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerC1.CacheReuseEndpoints = true
+	t.Cleanup(func() { _ = routerC1.Close() })
+	_ = router
+
+	table := NewTable()
+	table.Replace([]RouteRule{
+		{
+			ID:         "short-timeout",
+			External:   true,
+			PathPrefix: "/",
+			Timeout:    80 * time.Millisecond,
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Reuse: true, Percent: 100}},
+		},
+		{
+			ID:         "normal-route",
+			External:   true,
+			PathPrefix: "/",
+			Timeout:    5 * time.Second,
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Reuse: true, Percent: 100}},
+		},
+	})
+
+	wsSrv := httptest.NewServer(&WebSocketHandler{Router: routerC1, Table: table})
+	t.Cleanup(wsSrv.Close)
+
+	// 2a. Route timeout (80ms) caps proxy deadline below 30s Revision timeout.
+	start := time.Now()
+	toReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/slow-route", nil)
+	toReq.Header.Set("X-Lampyr-Route-Id", "short-timeout")
+	toReq.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	toResp, err := http.DefaultClient.Do(toReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = toResp.Body.Close()
+	if toResp.StatusCode != http.StatusGatewayTimeout || time.Since(start) > 600*time.Millisecond {
+		t.Fatalf("route timeout status=%d elapsed=%v, want 504 within ~80ms", toResp.StatusCode, time.Since(start))
+	}
+	if gotTP, _ := upstreamTraceparent.Load("/slow-route"); !strings.Contains(fmt.Sprint(gotTP), "4bf92f3577b34da6a3ce929d0e0e4736") {
+		t.Fatalf("upstream Traceparent = %v, want trace ID 4bf92f3577b34da6a3ce929d0e0e4736", gotTP)
+	}
+
+	// 2b. Full-duplex HTTP/1.1 streaming: server flushes "ready\n" before client writes "ping".
+	dupCtx, cancelDup := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelDup()
+	pr, pw := io.Pipe()
+	dupReq, _ := http.NewRequestWithContext(dupCtx, http.MethodPost, wsSrv.URL+"/duplex", pr)
+	dupReq.Header.Set("X-Lampyr-Route-Id", "normal-route")
+	dupResp, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		_ = pw.Close()
+		t.Fatalf("full-duplex POST failed: %v", err)
+	}
+	readyBuf := make([]byte, 6)
+	if _, err := io.ReadFull(dupResp.Body, readyBuf); err != nil || string(readyBuf) != "ready\n" {
+		_ = pw.Close()
+		_ = dupResp.Body.Close()
+		t.Fatalf("full-duplex initial read = %q (%v), want ready\\n", readyBuf, err)
+	}
+	_, _ = pw.Write([]byte("ping"))
+	_ = pw.Close()
+	rest, _ := io.ReadAll(dupResp.Body)
+	_ = dupResp.Body.Close()
+	if string(rest) != "ping" {
+		t.Fatalf("full-duplex echoed %q, want ping", rest)
+	}
+
+	// 2c. ExtProcServer extracts incoming traceparent and injects server-span traceparent upstream.
+	epLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	epGrpc := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(epGrpc, &ExtProcServer{Router: routerC1, Table: table})
+	go func() { _ = epGrpc.Serve(epLis) }()
+	t.Cleanup(epGrpc.Stop)
+	epConn, err := grpc.NewClient(epLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = epConn.Close() })
+	epClient := extprocv3.NewExternalProcessorClient(epConn)
+	epStream, err := epClient.Process(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "normal-route"})
+	if err := epStream.Send(&extprocv3.ProcessingRequest{
+		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				EndOfStream: true,
+				Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":method", RawValue: []byte("GET")},
+					{Key: ":path", RawValue: []byte("/extproc-trace")},
+					{Key: "traceparent", RawValue: []byte("00-11111111111111111111111111111111-2222222222222222-01")},
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	epHdrResp, err := epStream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var injectedTP string
+	for _, hv := range epHdrResp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+		if hv.Header.Key == "traceparent" {
+			injectedTP = string(hv.Header.RawValue)
+		}
+	}
+	if !strings.Contains(injectedTP, "11111111111111111111111111111111") || strings.HasSuffix(injectedTP, "-2222222222222222-01") {
+		t.Fatalf("ExtProc injected traceparent = %q, want same trace ID with new router span ID", injectedTP)
+	}
+	_ = epStream.CloseSend()
+	_, _ = epStream.Recv()
+
+	// 2d. Warm cached c=1 reuse slot, then verify truncated upstream body triggers
+	// ErrAbortHandler with LeaseDestroySlot (destroying the cached c=1 slot).
+	warmReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/warm", nil)
+	warmReq.Header.Set("X-Lampyr-Route-Id", "normal-route")
+	if warmResp, werr := http.DefaultClient.Do(warmReq); werr != nil {
+		t.Fatal(werr)
+	} else {
+		_, _ = io.ReadAll(warmResp.Body)
+		_ = warmResp.Body.Close()
+	}
+	fc.mu.Lock()
+	releasedBefore := len(fc.released)
+	fc.mu.Unlock()
+	trReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/truncate", nil)
+	trReq.Header.Set("X-Lampyr-Route-Id", "normal-route")
+	trResp, err := http.DefaultClient.Do(trReq)
+	if err == nil {
+		_, _ = io.ReadAll(trResp.Body)
+		_ = trResp.Body.Close()
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		fc.mu.Lock()
+		releasedAfter := len(fc.released)
+		fc.mu.Unlock()
+		if releasedAfter > releasedBefore {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("c=1 reuse slot was not destroyed after truncated upstream response (ErrAbortHandler)")
+}
+
+type watchedFakeHome struct {
+	*fakeFiberClient
+	mu     sync.Mutex
+	status consumer.Status
+	live   bool
+}
+
+func (w *watchedFakeHome) Clone(ctx context.Context, tok, sess string, d time.Duration, p []byte) (consumer.Fiber, error) {
+	f, err := w.fakeFiberClient.Clone(ctx, tok, sess, d, p)
+	if err != nil {
+		return f, err
+	}
+	f.Fence = consumer.Fence{GrantUID: "grant-1", Epoch: 1, Seq: 1}
+	return f, nil
+}
+
+func (w *watchedFakeHome) WatchSnapshot(string) (consumer.Status, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.status, w.live
+}
+
+func TestWebSocketHandlerReusePoolMissReverifiesAndPreservesBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(upstream.Close)
+
+	fc := &fakeFiberClient{endpoint: strings.TrimPrefix(upstream.URL, "http://")}
+	wh := &watchedFakeHome{
+		fakeFiberClient: fc,
+		status:          consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1, Seq: 1}, Running: 1},
+		live:            true,
+	}
+	routesDir := t.TempDir()
+	raw, err := json.Marshal(fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "reuse-rev",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionReuse, IdleTimeout: "30s"},
+		Timeout:   "30s",
+		Routed:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(routesDir, "revision-default_reuse-rev.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	router, err := fiberdintegration.NewRouter(
+		struct {
+			fakeHomeResolver
+		}{fakeHomeResolver{}},
+		routesDir,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = router.Close()
+
+	// Build router directly against watchedFakeHome so Lease.Cached() returns true.
+	router, err = fiberdintegration.NewRouter(watchedHomeResolver{client: wh}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.CacheReuseEndpoints = true
+	t.Cleanup(func() { _ = router.Close() })
+
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "reuse-route",
+		External:   true,
+		PathPrefix: "/",
+		Splits:     []WeightedSplit{{Namespace: "default", Revision: "reuse-rev", Reuse: true, Percent: 100}},
+	}})
+	wsSrv := httptest.NewServer(&WebSocketHandler{Router: router, Table: table})
+	t.Cleanup(wsSrv.Close)
+
+	// 1. Cold miss establishes Fiber-1 and pools an idle connection keyed by fiber-1.
+	r1, _ := http.NewRequest(http.MethodPost, wsSrv.URL+"/echo", strings.NewReader("warm-1"))
+	r1.Header.Set("X-Lampyr-Route-Id", "reuse-route")
+	resp1, err := http.DefaultClient.Do(r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if string(b1) != "warm-1" {
+		t.Fatalf("resp1 = %q, want warm-1", b1)
+	}
+
+	// 2. Warm keep-alive hit uses pooled connection with 0 extra Clone RPCs.
+	r2, _ := http.NewRequest(http.MethodPost, wsSrv.URL+"/echo", strings.NewReader("warm-2"))
+	r2.Header.Set("X-Lampyr-Route-Id", "reuse-route")
+	resp2, err := http.DefaultClient.Do(r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(b2) != "warm-2" {
+		t.Fatalf("resp2 = %q, want warm-2", b2)
+	}
+	fc.mu.Lock()
+	clonesAfterWarm := fc.clones
+	fc.mu.Unlock()
+	if clonesAfterWarm != 1 {
+		t.Fatalf("clones after warm pooled hit = %d, want 1", clonesAfterWarm)
+	}
+
+	// 3. Close idle upstream connections and move session to a new server while
+	// Watch lags; streaming POST body must hit IsCachedPoolMiss, Reverify to new
+	// server, and deliver full body intact.
+	upstream.CloseClientConnections()
+	rebornSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_, _ = fmt.Fprintf(w, "REBORN:%s", b)
+	}))
+	t.Cleanup(rebornSrv.Close)
+	fc.mu.Lock()
+	fc.endpoint = strings.TrimPrefix(rebornSrv.URL, "http://")
+	fc.mu.Unlock()
+
+	r3, _ := http.NewRequest(http.MethodPost, wsSrv.URL+"/echo", io.NopCloser(strings.NewReader("streamed-secret")))
+	r3.ContentLength = -1
+	r3.Header.Set("X-Lampyr-Route-Id", "reuse-route")
+	resp3, err := http.DefaultClient.Do(r3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || string(b3) != "REBORN:streamed-secret" {
+		t.Fatalf("resp3 after pool-miss Reverify = %d %q, want 200 REBORN:streamed-secret", resp3.StatusCode, b3)
+	}
+}
+
+type watchedHomeResolver struct {
+	client *watchedFakeHome
+}
+
+func (r watchedHomeResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	return fiberdintegration.HomeGrant{UID: "grant-1", Token: "token-1", MaxFibers: 8, Client: r.client}, nil
+}
+func (watchedHomeResolver) Forget(string, string, string) {}
+func (watchedHomeResolver) Retain(map[string]bool)        {}
+func (watchedHomeResolver) Close() error                  { return nil }
+
+

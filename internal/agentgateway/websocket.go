@@ -18,12 +18,15 @@ import (
 	"time"
 
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	netheader "knative.dev/networking/pkg/http/header"
 )
 
-// WebSocketHandler handles HTTP/1.1 Upgrade: websocket requests (and mixed
-// HTTP/1.1 + h2c split routes) forwarded by agentgateway so the leased Fiber
-// stays open for the exact lifetime of the upgraded WebSocket connection.
+// WebSocketHandler handles HTTP/1.1 Upgrade: websocket requests, reuse-mode
+// Fiber routes (enforcing FiberID-keyed idle-only connection pooling and
+// Reverify on pool miss), and mixed HTTP/1.1 + h2c split routes forwarded by
+// agentgateway.
 type WebSocketHandler struct {
 	Router       *fiberdintegration.Router
 	Table        *Table
@@ -40,6 +43,9 @@ func (h *WebSocketHandler) http1Transport() http.RoundTripper {
 	if h.Transport != nil {
 		return h.Transport
 	}
+	if h.Router != nil && h.Router.HTTP1Transport() != nil {
+		return h.Router.HTTP1Transport()
+	}
 	h.h1Once.Do(func() {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.Proxy = nil
@@ -53,6 +59,9 @@ func (h *WebSocketHandler) http1Transport() http.RoundTripper {
 func (h *WebSocketHandler) h2cTransport() http.RoundTripper {
 	if h.H2CTransport != nil {
 		return h.H2CTransport
+	}
+	if h.Router != nil && h.Router.H2CTransport() != nil {
+		return h.Router.H2CTransport()
 	}
 	h.h2cOnce.Do(func() {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -115,6 +124,48 @@ func observeWSBody(body io.ReadWriteCloser, failed *atomic.Bool) io.ReadWriteClo
 	return obs
 }
 
+type duplexSafeBody struct {
+	body    io.ReadCloser
+	rc      *http.ResponseController
+	wg      sync.WaitGroup
+	closing atomic.Bool
+	sawEOF  atomic.Bool
+}
+
+func (d *duplexSafeBody) Read(p []byte) (int, error) {
+	if d.closing.Load() {
+		return 0, io.EOF
+	}
+	d.wg.Add(1)
+	defer d.wg.Done()
+	if d.closing.Load() {
+		return 0, io.EOF
+	}
+	n, err := d.body.Read(p)
+	if errors.Is(err, io.EOF) {
+		d.sawEOF.Store(true)
+	}
+	return n, err
+}
+
+func (d *duplexSafeBody) Close() error {
+	return nil
+}
+
+func (d *duplexSafeBody) drainBeforeReturn(req *http.Request) {
+	d.closing.Store(true)
+	if !d.sawEOF.Load() {
+		_ = d.rc.SetReadDeadline(time.Now())
+	}
+	d.wg.Wait()
+	req.Body = d.body
+	if d.sawEOF.Load() {
+		_ = d.rc.SetReadDeadline(time.Time{})
+	} else {
+		_ = d.body.Close()
+	}
+}
+
 func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	routeID := request.Header.Get("X-Lampyr-Route-Id")
 	request.Header.Del("X-Lampyr-Route-Id")
@@ -154,20 +205,39 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	netheader.RewriteHostOut(request)
 
 	isWSUpgrade := strings.EqualFold(request.Header.Get("Upgrade"), "websocket")
+	if !isWSUpgrade && request.ProtoMajor == 1 {
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		if request.Body != nil && request.Body != http.NoBody {
+			db := &duplexSafeBody{body: request.Body, rc: rc}
+			request.Body = db
+			defer db.drainBeforeReturn(request)
+		}
+	}
+	traceCtx := otel.GetTextMapPropagator().Extract(request.Context(), propagation.HeaderCarrier(request.Header))
 	if split.ServiceHost != "" {
 		svcProxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: split.ServiceHost})
-		if split.H2C && !isWSUpgrade {
+		if (split.H2C || rule.H2C) && !isWSUpgrade {
 			svcProxy.Transport = h.h2cTransport()
 		} else {
 			svcProxy.Transport = h.http1Transport()
 		}
 		svcProxy.FlushInterval = -1
+		svcReqCtx := traceCtx
 		if rule.Timeout > 0 {
-			svcCtx, cancelSvc := context.WithTimeout(request.Context(), rule.Timeout)
+			var cancelSvc context.CancelFunc
+			svcReqCtx, cancelSvc = context.WithTimeout(svcReqCtx, rule.Timeout)
 			defer cancelSvc()
-			request = request.WithContext(svcCtx)
 		}
-		svcProxy.ServeHTTP(w, request)
+		stopClient := context.AfterFunc(request.Context(), func() {})
+		if svcReqCtx != request.Context() {
+			var cancelOnClient context.CancelFunc
+			svcReqCtx, cancelOnClient = context.WithCancel(svcReqCtx)
+			stopClient = context.AfterFunc(request.Context(), cancelOnClient)
+			defer cancelOnClient()
+		}
+		defer stopClient()
+		svcProxy.ServeHTTP(w, request.WithContext(svcReqCtx))
 		return
 	}
 
@@ -176,14 +246,21 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		return
 	}
 
+	var routeDeadline time.Time
+	if rule.Timeout > 0 {
+		routeDeadline = time.Now().Add(rule.Timeout)
+	}
+	useH2C := (split.H2C || rule.H2C) && !isWSUpgrade
+	hasCustomTransport := (useH2C && h.H2CTransport != nil) || (!useH2C && h.Transport != nil)
+
 	clientCtx := request.Context()
 	var (
 		lease   *fiberdintegration.Lease
 		failure *fiberdintegration.AcquireFailure
 	)
-	if isWSUpgrade {
+	if isWSUpgrade || hasCustomTransport {
 		lease, failure = h.Router.BeginUpgradeAcquisition(
-			clientCtx,
+			traceCtx,
 			split.Namespace,
 			split.Revision,
 			request.Method,
@@ -191,7 +268,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		)
 	} else {
 		lease, failure = h.Router.BeginAcquisition(
-			clientCtx,
+			traceCtx,
 			split.Namespace,
 			split.Revision,
 			request.Method,
@@ -206,11 +283,20 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		return
 	}
 
+	effectiveDeadline := lease.Deadline
+	if !routeDeadline.IsZero() && routeDeadline.Before(effectiveDeadline) {
+		effectiveDeadline = routeDeadline
+	}
+
 	var upgradeCopyFailed atomic.Bool
+	reverifyFailed := false
 	recordedStatus := http.StatusOK
 	outcome := fiberdintegration.LeaseOK
 	defer func() {
-		if !time.Now().Before(lease.Deadline) && outcome == fiberdintegration.LeaseOK {
+		if reverifyFailed {
+			return
+		}
+		if !time.Now().Before(effectiveDeadline) && outcome == fiberdintegration.LeaseOK {
 			if lease.AllowConcurrent {
 				outcome = fiberdintegration.LeaseUpstreamFailed
 			} else {
@@ -223,57 +309,15 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		lease.Finish(recordedStatus, outcome)
 	}()
 
-	ctx, cancel := context.WithDeadline(clientCtx, lease.Deadline)
-	defer cancel()
-	request = request.WithContext(ctx)
+	proxyBaseCtx, cancelProxy := context.WithDeadline(lease.Context(), effectiveDeadline)
+	stopClient := context.AfterFunc(clientCtx, cancelProxy)
+	defer stopClient()
+	defer cancelProxy()
 
-	target := &url.URL{Scheme: "http", Host: lease.EndpointHostPort}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	if split.H2C && !isWSUpgrade {
-		proxy.Transport = h.h2cTransport()
-	} else {
-		proxy.Transport = h.http1Transport()
-	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(response *http.Response) error {
-		recordedStatus = response.StatusCode
-		if response.StatusCode == http.StatusSwitchingProtocols {
-			lease.OnWebSocketSwitch()
-			if conn, ok := response.Body.(io.ReadWriteCloser); ok {
-				response.Body = observeWSBody(conn, &upgradeCopyFailed)
-			}
-		}
-		if _, present := response.Header["Content-Type"]; !present {
-			w.Header()["Content-Type"] = nil
-		}
-		response.Header.Set("X-Fiberd-Clone-Ms", fmt.Sprint(lease.CloneMS))
-		response.Header.Set("X-Fiberd-Clone", lease.CloneKind)
-		return nil
-	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(lease.Deadline) {
-			if lease.AllowConcurrent {
-				outcome = fiberdintegration.LeaseUpstreamFailed
-			} else {
-				outcome = fiberdintegration.LeaseDestroySlot
-			}
-			recordedStatus = http.StatusGatewayTimeout
-			http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
-			return
-		}
-		if clientCtx.Err() != nil {
-			outcome = cancelOutcome(lease)
-			recordedStatus = 499
-			return
-		}
-		outcome = fiberdintegration.LeaseUpstreamFailed
-		recordedStatus = http.StatusBadGateway
-		http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
-	}
 	defer func() {
 		if failure := recover(); failure != nil {
 			if failure == http.ErrAbortHandler {
-				if !time.Now().Before(lease.Deadline) {
+				if !time.Now().Before(effectiveDeadline) {
 					if lease.AllowConcurrent {
 						outcome = fiberdintegration.LeaseUpstreamFailed
 					} else {
@@ -283,6 +327,9 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 				} else if clientCtx.Err() != nil {
 					outcome = cancelOutcome(lease)
 					recordedStatus = 499
+				} else if !lease.AllowConcurrent {
+					outcome = fiberdintegration.LeaseDestroySlot
+					recordedStatus = http.StatusBadGateway
 				} else {
 					outcome = fiberdintegration.LeaseUpstreamFailed
 					recordedStatus = http.StatusBadGateway
@@ -291,5 +338,93 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			panic(failure)
 		}
 	}()
-	proxy.ServeHTTP(w, request)
+
+	canIdleVerify := !isWSUpgrade && !hasCustomTransport && lease.Cached()
+	origBody := request.Body
+
+	serveAttempt := func(hostPort, fiberID, cloneKind string, cloneMS int64, idleOnly bool) bool {
+		needsReverify := false
+		attemptCtx := fiberdintegration.WithFiberPoolContext(proxyBaseCtx, fiberID, idleOnly)
+		proxyReq := request.WithContext(attemptCtx)
+		if hasCustomTransport {
+			otel.GetTextMapPropagator().Inject(lease.Context(), propagation.HeaderCarrier(proxyReq.Header))
+		}
+		wasRead := func() bool { return false }
+		if idleOnly && origBody != nil && origBody != http.NoBody {
+			var guarded io.ReadCloser
+			guarded, wasRead = fiberdintegration.NewVerifyBodyGuard(origBody)
+			proxyReq.Body = guarded
+		} else {
+			proxyReq.Body = origBody
+		}
+
+		target := &url.URL{Scheme: "http", Host: hostPort}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		if useH2C {
+			proxy.Transport = h.h2cTransport()
+		} else {
+			proxy.Transport = h.http1Transport()
+		}
+		proxy.FlushInterval = -1
+		var headersSent atomic.Bool
+		proxy.ModifyResponse = func(response *http.Response) error {
+			headersSent.Store(true)
+			recordedStatus = response.StatusCode
+			if response.StatusCode == http.StatusSwitchingProtocols {
+				lease.OnWebSocketSwitch()
+				if conn, ok := response.Body.(io.ReadWriteCloser); ok {
+					response.Body = observeWSBody(conn, &upgradeCopyFailed)
+				}
+			}
+			if _, present := response.Header["Content-Type"]; !present {
+				w.Header()["Content-Type"] = nil
+			}
+			response.Header.Set("X-Fiberd-Clone-Ms", fmt.Sprint(cloneMS))
+			response.Header.Set("X-Fiberd-Clone", cloneKind)
+			return nil
+		}
+		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+			if idleOnly && !headersSent.Load() && !wasRead() && fiberdintegration.IsCachedPoolMiss(err) {
+				needsReverify = true
+				return
+			}
+			if errors.Is(proxyBaseCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(effectiveDeadline) {
+				if lease.AllowConcurrent {
+					outcome = fiberdintegration.LeaseUpstreamFailed
+				} else {
+					outcome = fiberdintegration.LeaseDestroySlot
+				}
+				recordedStatus = http.StatusGatewayTimeout
+				http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
+				return
+			}
+			if clientCtx.Err() != nil {
+				outcome = cancelOutcome(lease)
+				recordedStatus = 499
+				return
+			}
+			outcome = fiberdintegration.LeaseUpstreamFailed
+			recordedStatus = http.StatusBadGateway
+			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
+		}
+		proxy.ServeHTTP(w, proxyReq)
+		return needsReverify
+	}
+
+	if serveAttempt(lease.EndpointHostPort, lease.FiberID, lease.CloneKind, lease.CloneMS, canIdleVerify) {
+		revSnap, revFail := lease.Reverify(proxyBaseCtx)
+		if revFail != nil {
+			reverifyFailed = true
+			if errors.Is(proxyBaseCtx.Err(), context.DeadlineExceeded) || !time.Now().Before(effectiveDeadline) {
+				http.Error(w, "the Revision's timeout passed before a Fiber was available", http.StatusGatewayTimeout)
+				return
+			}
+			if revFail.RetryAfter != "" {
+				w.Header().Set("Retry-After", revFail.RetryAfter)
+			}
+			http.Error(w, strings.TrimSuffix(revFail.Body, "\n"), revFail.Status)
+			return
+		}
+		serveAttempt(revSnap.EndpointHostPort, revSnap.FiberID, revSnap.CloneKind, revSnap.CloneMS, false)
+	}
 }
