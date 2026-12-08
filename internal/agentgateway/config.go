@@ -226,27 +226,29 @@ func ConfigGeneration(rendered []byte) string {
 
 // SNITLS holds a TLS certificate/key pair for an optional SNI hostname set.
 type SNITLS struct {
-	Name     string
-	Hostname string
-	CertFile string
-	KeyFile  string
+	Name         string
+	Hostname     string
+	CertFile     string
+	KeyFile      string
+	InternalOnly bool
 }
 
 // ConfigOptions configures the standalone agentgateway YAML document.
 type ConfigOptions struct {
-	AdminAddr       string
-	StatsAddr       string
-	ReadinessAddr   string
-	HTTPPort        int
-	HTTPSPort       int
-	InternalPort    int
-	ExtProcAddr     string
-	WebSocketAddr   string
-	RouterProbeAddr string
-	DefaultCert     string
-	DefaultKey      string
-	ExtraTLS        []SNITLS
-	Generation      string
+	AdminAddr         string
+	StatsAddr         string
+	ReadinessAddr     string
+	HTTPPort          int
+	HTTPSPort         int
+	InternalPort      int
+	InternalHTTPSPort int
+	ExtProcAddr       string
+	WebSocketAddr     string
+	RouterProbeAddr   string
+	DefaultCert       string
+	DefaultKey        string
+	ExtraTLS          []SNITLS
+	Generation        string
 }
 
 func (o ConfigOptions) withDefaults() ConfigOptions {
@@ -268,6 +270,9 @@ func (o ConfigOptions) withDefaults() ConfigOptions {
 	if o.InternalPort == 0 {
 		o.InternalPort = 8090
 	}
+	if o.InternalHTTPSPort == 0 {
+		o.InternalHTTPSPort = 8444
+	}
 	if o.ExtProcAddr == "" {
 		o.ExtProcAddr = "127.0.0.1:18080"
 	}
@@ -280,11 +285,67 @@ func (o ConfigOptions) withDefaults() ConfigOptions {
 	return o
 }
 
+func buildHTTPSGateway(port int, hasDefaultTLS bool, defaultCert, defaultKey string, extra []SNITLS, listenerPrefix string) map[string]any {
+	if len(extra) == 0 {
+		return map[string]any{
+			"port":     port,
+			"protocol": "HTTPS",
+			"tls": map[string]any{
+				"cert": defaultCert,
+				"key":  defaultKey,
+			},
+		}
+	}
+	listeners := make([]any, 0, len(extra)+1)
+	hasCatchAll := hasDefaultTLS
+	for _, sni := range extra {
+		if sni.Hostname == "" {
+			if hasCatchAll {
+				continue
+			}
+			hasCatchAll = true
+		}
+		listener := map[string]any{
+			"name":     listenerPrefix + sni.Name,
+			"protocol": "HTTPS",
+			"tls": map[string]any{
+				"cert": sni.CertFile,
+				"key":  sni.KeyFile,
+			},
+		}
+		if sni.Hostname != "" {
+			listener["hostname"] = sni.Hostname
+		}
+		listeners = append(listeners, listener)
+	}
+	if hasDefaultTLS {
+		listeners = append(listeners, map[string]any{
+			"name":     listenerPrefix + "default-tls",
+			"protocol": "HTTPS",
+			"tls": map[string]any{
+				"cert": defaultCert,
+				"key":  defaultKey,
+			},
+		})
+	}
+	return map[string]any{
+		"port":      port,
+		"listeners": listeners,
+	}
+}
+
 // RenderConfig produces a deterministic standalone agentgateway YAML config.
 func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 	opts = opts.withDefaults()
 	hasDefaultTLS := opts.DefaultCert != "" && opts.DefaultKey != ""
-	hasTLS := hasDefaultTLS || len(opts.ExtraTLS) > 0
+	externalExtra := make([]SNITLS, 0, len(opts.ExtraTLS))
+	for _, sni := range opts.ExtraTLS {
+		if !sni.InternalOnly {
+			externalExtra = append(externalExtra, sni)
+		}
+	}
+	hasExternalTLS := hasDefaultTLS || len(externalExtra) > 0
+	hasInternalTLS := hasDefaultTLS || len(opts.ExtraTLS) > 0
 
 	gateways := map[string]any{
 		"external-http": map[string]any{
@@ -296,47 +357,11 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			"protocol": "HTTP",
 		},
 	}
-	if hasTLS {
-		if len(opts.ExtraTLS) == 0 {
-			gateways["external-https"] = map[string]any{
-				"port":     opts.HTTPSPort,
-				"protocol": "HTTPS",
-				"tls": map[string]any{
-					"cert": opts.DefaultCert,
-					"key":  opts.DefaultKey,
-				},
-			}
-		} else {
-			listeners := make([]any, 0, len(opts.ExtraTLS)+1)
-			for _, sni := range opts.ExtraTLS {
-				listener := map[string]any{
-					"name":     sni.Name,
-					"protocol": "HTTPS",
-					"tls": map[string]any{
-						"cert": sni.CertFile,
-						"key":  sni.KeyFile,
-					},
-				}
-				if sni.Hostname != "" {
-					listener["hostname"] = sni.Hostname
-				}
-				listeners = append(listeners, listener)
-			}
-			if hasDefaultTLS {
-				listeners = append(listeners, map[string]any{
-					"name":     "default-tls",
-					"protocol": "HTTPS",
-					"tls": map[string]any{
-						"cert": opts.DefaultCert,
-						"key":  opts.DefaultKey,
-					},
-				})
-			}
-			gateways["external-https"] = map[string]any{
-				"port":      opts.HTTPSPort,
-				"listeners": listeners,
-			}
-		}
+	if hasExternalTLS {
+		gateways["external-https"] = buildHTTPSGateway(opts.HTTPSPort, hasDefaultTLS, opts.DefaultCert, opts.DefaultKey, externalExtra, "")
+	}
+	if hasInternalTLS {
+		gateways["internal-https"] = buildHTTPSGateway(opts.InternalHTTPSPort, hasDefaultTLS, opts.DefaultCert, opts.DefaultKey, opts.ExtraTLS, "internal-")
 	}
 
 	sorted := slices.Clone(rules)
@@ -361,9 +386,12 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 	}
 	for _, rule := range sorted {
 		attached := []string{"internal-http"}
+		if hasInternalTLS {
+			attached = append(attached, "internal-https")
+		}
 		redirectHTTP := false
 		if rule.External {
-			if hasTLS {
+			if hasExternalTLS {
 				if rule.HTTPRedirect {
 					attached = []string{"external-https", "internal-http"}
 					redirectHTTP = true
@@ -372,6 +400,9 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 			} else {
 				attached = []string{"external-http", "internal-http"}
+			}
+			if hasInternalTLS {
+				attached = append(attached, "internal-https")
 			}
 		}
 		pathPrefix := rule.PathPrefix
