@@ -44,7 +44,7 @@ and upgrade boundaries.
 ```mermaid
 flowchart LR
 accTitle: Lampyr Service request path
-accDescr: Client requests pass through agentgateway, then directly through the grant Pod's fiberd relay and the helper's bridge to a Hyperlight fiber. The gateway control sidecar calls fiberd over gRPC to acquire and release fibers.
+accDescr: Client requests enter agentgateway. Fresh HTTP and gRPC routes dial the grant Pod's fiberd relay directly after an ext_proc lease, while reuse routes, WebSocket upgrades, and mixed splits pass through the control sidecar's local proxy to fiberd and the helper bridge into the Hyperlight fiber.
     Client[Client or event source]
     Gateway[agentgateway]
     Control[Gateway control sidecar]
@@ -58,8 +58,9 @@ accDescr: Client requests pass through agentgateway, then directly through the g
     end
 
     Client <-->|HTTPS| Gateway
-    Gateway <-->|ext_proc| Control
-    Gateway <-->|HTTP, streams, WebSockets over TCP| Fiberd
+    Gateway <-->|ext_proc or local proxy| Control
+    Gateway <-->|fresh HTTP / gRPC over TCP| Fiberd
+    Control <-->|reuse HTTP, WebSockets, mixed splits over TCP| Fiberd
     Fiberd <-->|relay to a unix socket| Helper
     Helper <-->|the guest's port| Runtime
     Control -.->|Clone / Release over gRPC| Fiberd
@@ -71,7 +72,11 @@ CapacityGrant and its own grant Pod, running stock fiberd with Lampyr's helper,
 with separate resource limits and a grant fiberd-k8s-controller issues. Home
 Pods remain available while their fibers can scale to zero. When a fiber is
 needed, the control sidecar asks that Grant's home to restore a runtime
-snapshot (or selects an idle reusable fiber) and gives its endpoint to agentgateway, which dials the Home Pod directly. A Hyperlight fiber has
+snapshot (or selects an idle reusable fiber). For fresh HTTP and gRPC routes,
+the sidecar returns the endpoint over `ext_proc` and agentgateway dials the
+grant Pod directly; for reuse routes (which pool connections by Fiber ID),
+WebSocket upgrades, and mixed-protocol or Service/Fiber splits, agentgateway
+forwards through the sidecar's local proxy, which dials the grant Pod. A Hyperlight fiber has
 no process or address of its own, so fiberd relays that TCP endpoint to a unix
 socket the helper bridges to the guest's port: fiberd and the helper are in
 the request and response path as well as managing the fiber's lifecycle.

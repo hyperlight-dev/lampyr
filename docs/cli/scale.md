@@ -58,8 +58,10 @@ flight on the old home are dropped, and requests that arrive before the new
 home is ready get 503; clients should retry. A request that still finds the
 old home asks for the new one and clones there instead.
 
-Requests reach the home directly from Lampyr's agentgateway ingress after its
-control sidecar acquires a Fiber endpoint.
+Fresh HTTP and gRPC requests reach the home directly from Lampyr's agentgateway
+ingress after its control sidecar acquires a Fiber endpoint; reuse requests,
+WebSocket upgrades, and mixed-protocol routes pass through the sidecar's local
+proxy.
 
 A home restores at most two Fibers per CPU at once, at most 16, and refuses a
 clone whose deadline can't cover the restores ahead of it: grant Pods run stock
