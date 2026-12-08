@@ -427,7 +427,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				continue
 			}
 			emittedOverflowGroup[grpKey] = true
-			routes = appendOverflowGroupRoutes(routes, sorted, grpKey, grpIDs, opts, hasExternalTLS, hasInternalTLS)
+			routes = appendOverflowGroupRoutes(routes, sorted, internalExtraExact, grpKey, grpIDs, opts, hasExternalTLS, hasInternalTLS)
 			continue
 		}
 		routeName := rule.ID
@@ -920,13 +920,16 @@ func ruleGroupKey(r RouteRule) string {
 	return "__default__"
 }
 
-func wildcardCoversExactHost(wc, exact string) bool {
+func wildcardCoversHost(wc, cand string) bool {
+	if cand == "" || cand == "*" || wc == cand {
+		return false
+	}
 	if wc == "*" {
 		return true
 	}
 	if strings.HasPrefix(wc, "*.") {
 		suffix := wc[1:]
-		return strings.HasSuffix(exact, suffix) && len(exact) > len(suffix)
+		return strings.HasSuffix(cand, suffix) && len(cand) > len(suffix)
 	}
 	return false
 }
@@ -960,14 +963,18 @@ func propagateOrderedExactHosts(sorted []RouteRule) [][]string {
 			if ruleGroupKey(later) != grp || later.Order <= sorted[i].Order {
 				continue
 			}
-			for _, lh := range later.Hostnames {
+			laterHosts := later.Hostnames
+			if len(laterHosts) == 0 {
+				laterHosts = []string{"*"}
+			}
+			for _, lh := range laterHosts {
 				lnorm := strings.ToLower(strings.TrimSpace(lh))
-				if lnorm == "" || lnorm == "*" || strings.HasPrefix(lnorm, "*.") || seen[lnorm] {
+				if lnorm == "" || lnorm == "*" || seen[lnorm] {
 					continue
 				}
 				matched := false
 				for _, wc := range wildcards {
-					if wildcardCoversExactHost(wc, lnorm) {
+					if wildcardCoversHost(wc, lnorm) {
 						matched = true
 						break
 					}
@@ -1043,51 +1050,75 @@ func appendRouteForHosts(routes []any, base map[string]any, hostnames []string) 
 	return append(routes, base)
 }
 
-func collectGroupSpecs(rules []RouteRule) ([]string, []string, []orderedMatchSpec) {
-	var ids []string
+type overflowHostBucket struct {
+	hostSpec []string
+	specs    []orderedMatchSpec
+}
+
+func canonicalHostSet(rawHosts []string) (string, []string) {
+	hasCatchAll := len(rawHosts) == 0
+	seen := map[string]bool{}
+	var normList []string
 	var hosts []string
-	seenHost := map[string]bool{}
-	hasCatchAll := false
-	var specs []orderedMatchSpec
-	seenSpec := map[string]bool{}
-	for _, r := range rules {
-		ids = append(ids, r.ID)
-		if len(r.Hostnames) == 0 {
+	for _, h := range rawHosts {
+		if h == "*" {
 			hasCatchAll = true
+			continue
 		}
-		for _, h := range r.Hostnames {
-			if h == "*" {
-				hasCatchAll = true
-				continue
-			}
-			norm := strings.ToLower(strings.TrimSpace(h))
-			if norm != "" && !seenHost[norm] {
-				seenHost[norm] = true
-				hosts = append(hosts, h)
-			}
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm != "" && !seen[norm] {
+			seen[norm] = true
+			normList = append(normList, norm)
+			hosts = append(hosts, h)
+		}
+	}
+	slices.Sort(normList)
+	var hostSpec []string
+	if hasCatchAll {
+		hostSpec = append([]string{"*"}, hosts...)
+		normList = append([]string{"*"}, normList...)
+	} else {
+		hostSpec = hosts
+	}
+	return strings.Join(normList, "\x00"), hostSpec
+}
+
+func collectOverflowBuckets(rules []RouteRule, extraHosts [][]string) ([]string, []overflowHostBucket) {
+	var ids []string
+	bucketIdx := map[string]int{}
+	seenSpec := map[string]map[string]bool{}
+	var buckets []overflowHostBucket
+	for idx, r := range rules {
+		ids = append(ids, r.ID)
+		combinedHosts := r.Hostnames
+		if idx < len(extraHosts) && len(extraHosts[idx]) > 0 {
+			combinedHosts = append(slices.Clone(r.Hostnames), extraHosts[idx]...)
+		}
+		hKey, hSpec := canonicalHostSet(combinedHosts)
+		bi, exists := bucketIdx[hKey]
+		if !exists {
+			bi = len(buckets)
+			bucketIdx[hKey] = bi
+			seenSpec[hKey] = map[string]bool{}
+			buckets = append(buckets, overflowHostBucket{hostSpec: hSpec})
 		}
 		sp := orderedMatchSpec{
 			pathPrefix: normalizeRulePath(r.PathPrefix),
 			headers:    normalizeHeaderPredicates(r.Headers),
 		}
 		sk := matchSpecKey(sp)
-		if !seenSpec[sk] {
-			seenSpec[sk] = true
-			specs = append(specs, sp)
+		if !seenSpec[hKey][sk] {
+			seenSpec[hKey][sk] = true
+			buckets[bi].specs = append(buckets[bi].specs, sp)
 		}
 	}
-	var hostSpec []string
-	if hasCatchAll {
-		hostSpec = append([]string{"*"}, hosts...)
-	} else {
-		hostSpec = hosts
-	}
-	return ids, hostSpec, specs
+	return ids, buckets
 }
 
 func appendOverflowGroupRoutes(
 	routes []any,
 	sorted []RouteRule,
+	internalExtra [][]string,
 	grpKey string,
 	_ []string,
 	opts ConfigOptions,
@@ -1095,7 +1126,8 @@ func appendOverflowGroupRoutes(
 ) []any {
 	var minOrder int
 	var allRules, extRules []RouteRule
-	for _, r := range sorted {
+	var allExtra [][]string
+	for idx, r := range sorted {
 		if ruleGroupKey(r) != grpKey {
 			continue
 		}
@@ -1103,13 +1135,16 @@ func appendOverflowGroupRoutes(
 			minOrder = r.Order
 		}
 		allRules = append(allRules, r)
+		if idx < len(internalExtra) {
+			allExtra = append(allExtra, internalExtra[idx])
+		} else {
+			allExtra = append(allExtra, nil)
+		}
 		if r.External {
 			extRules = append(extRules, r)
 		}
 	}
-	allIDs, allHostSpec, allSpecs := collectGroupSpecs(allRules)
-	allHTTP, allWS := renderMatchEntries(allSpecs)
-	allMatches := append(slices.Clone(allWS), allHTTP...)
+	allIDs, allBuckets := collectOverflowBuckets(allRules, allExtra)
 
 	sum := sha256.Sum256([]byte(grpKey + "\x00" + strings.Join(allIDs, ",")))
 	baseName := "lampyr-grp-" + hex.EncodeToString(sum[:8])
@@ -1123,42 +1158,24 @@ func appendOverflowGroupRoutes(
 	}
 
 	if len(extRules) > 0 {
-		extIDs, extHostSpec, extSpecs := collectGroupSpecs(extRules)
-		extHTTP, extWS := renderMatchEntries(extSpecs)
-		extMatches := append(slices.Clone(extWS), extHTTP...)
+		extIDs, extBuckets := collectOverflowBuckets(extRules, nil)
 		extOrderedHeader := "ordered:" + strings.Join(extIDs, ",")
 
-		extHTTPRoute := map[string]any{
-			"name":     baseName + "-ext-http",
-			"gateways": []string{"external-http"},
-			"matches":  extMatches,
-			"policies": map[string]any{
-				"requestHeaderModifier": map[string]any{
-					"set": map[string]string{
-						"x-lampyr-route-id":      extOrderedHeader,
-						"x-lampyr-external":      "1",
-						"x-lampyr-external-http": "1",
-					},
-				},
-			},
-			"backends": []any{map[string]any{
-				"weight": 1,
-				"host":   opts.WebSocketAddr,
-			}},
-		}
-		routes = appendRouteForHosts(routes, extHTTPRoute, extHostSpec)
+		for bi, b := range extBuckets {
+			extHTTP, extWS := renderMatchEntries(b.specs)
+			extMatches := append(slices.Clone(extWS), extHTTP...)
+			suffix := fmt.Sprintf("-%d", bi)
 
-		if hasExternalTLS {
-			extHTTPSRoute := map[string]any{
-				"name":     baseName + "-ext-https",
-				"gateways": []string{"external-https"},
+			extHTTPRoute := map[string]any{
+				"name":     baseName + "-ext-http" + suffix,
+				"gateways": []string{"external-http"},
 				"matches":  extMatches,
 				"policies": map[string]any{
 					"requestHeaderModifier": map[string]any{
 						"set": map[string]string{
 							"x-lampyr-route-id":      extOrderedHeader,
 							"x-lampyr-external":      "1",
-							"x-lampyr-external-http": "0",
+							"x-lampyr-external-http": "1",
 						},
 					},
 				},
@@ -1167,29 +1184,56 @@ func appendOverflowGroupRoutes(
 					"host":   opts.WebSocketAddr,
 				}},
 			}
-			routes = appendRouteForHosts(routes, extHTTPSRoute, extHostSpec)
+			routes = appendRouteForHosts(routes, extHTTPRoute, b.hostSpec)
+
+			if hasExternalTLS {
+				extHTTPSRoute := map[string]any{
+					"name":     baseName + "-ext-https" + suffix,
+					"gateways": []string{"external-https"},
+					"matches":  extMatches,
+					"policies": map[string]any{
+						"requestHeaderModifier": map[string]any{
+							"set": map[string]string{
+								"x-lampyr-route-id":      extOrderedHeader,
+								"x-lampyr-external":      "1",
+								"x-lampyr-external-http": "0",
+							},
+						},
+					},
+					"backends": []any{map[string]any{
+						"weight": 1,
+						"host":   opts.WebSocketAddr,
+					}},
+				}
+				routes = appendRouteForHosts(routes, extHTTPSRoute, b.hostSpec)
+			}
 		}
 	}
 
-	intRoute := map[string]any{
-		"name":     baseName,
-		"gateways": internalGWs,
-		"matches":  allMatches,
-		"policies": map[string]any{
-			"requestHeaderModifier": map[string]any{
-				"set": map[string]string{
-					"x-lampyr-route-id":      "ordered:" + strings.Join(allIDs, ","),
-					"x-lampyr-external":      "0",
-					"x-lampyr-external-http": "0",
+	allOrderedHeader := "ordered:" + strings.Join(allIDs, ",")
+	for bi, b := range allBuckets {
+		allHTTP, allWS := renderMatchEntries(b.specs)
+		allMatches := append(slices.Clone(allWS), allHTTP...)
+		intRoute := map[string]any{
+			"name":     fmt.Sprintf("%s-%d", baseName, bi),
+			"gateways": internalGWs,
+			"matches":  allMatches,
+			"policies": map[string]any{
+				"requestHeaderModifier": map[string]any{
+					"set": map[string]string{
+						"x-lampyr-route-id":      allOrderedHeader,
+						"x-lampyr-external":      "0",
+						"x-lampyr-external-http": "0",
+					},
 				},
 			},
-		},
-		"backends": []any{map[string]any{
-			"weight": 1,
-			"host":   opts.WebSocketAddr,
-		}},
+			"backends": []any{map[string]any{
+				"weight": 1,
+				"host":   opts.WebSocketAddr,
+			}},
+		}
+		routes = appendRouteForHosts(routes, intRoute, b.hostSpec)
 	}
-	routes = appendRouteForHosts(routes, intRoute, allHostSpec)
 	return routes
 }
 
