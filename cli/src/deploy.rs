@@ -155,6 +155,11 @@ pub fn deploy(options: Options<'_>, host: &Host) -> Result<Deployed> {
     {
         kube::ensure_owner(&existing, &project.name)?;
     }
+    crate::bootstrap::track_service_tls_secrets(
+        &kube,
+        installed.required("installationId")?,
+        Some(&project.name),
+    )?;
     let observed = host.step("Configuring your Lampyr Service", || {
         let mut service = resources(
             &prepared.metadata,

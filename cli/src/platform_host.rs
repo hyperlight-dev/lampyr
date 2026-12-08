@@ -188,6 +188,7 @@ pub(crate) enum IngressTls {
     Acme {
         email: String,
         issuer: String,
+        #[serde(default = "default_acme_solver")]
         solver: Value,
     },
     Issuer {
@@ -205,6 +206,8 @@ enum IngressTlsInput {
         email: String,
         #[serde(default = "default_acme_issuer")]
         issuer: String,
+        #[serde(default = "default_acme_solver")]
+        solver: Value,
     },
     Issuer {
         #[serde(rename = "issuerRef")]
@@ -240,6 +243,24 @@ pub(crate) struct IngressService {
 
 fn default_acme_issuer() -> String {
     "letsencrypt-prod".into()
+}
+
+fn default_acme_solver() -> Value {
+    json!({"http01":{"ingress":{"serviceType":"ClusterIP"}}})
+}
+
+fn validate_acme_solver(solver: &Value) -> Result<()> {
+    let solver = solver
+        .as_object()
+        .context("ACME solver must be an object")?;
+    ensure!(
+        solver.get("http01").is_some_and(Value::is_object)
+            && solver
+                .keys()
+                .all(|field| matches!(field.as_str(), "http01" | "selector")),
+        "ACME solver must use HTTP-01"
+    );
+    Ok(())
 }
 
 impl PlatformSettings {
@@ -353,7 +374,7 @@ impl IngressTls {
                     "ACME email is invalid"
                 );
                 ensure!(dns_label(issuer), "ACME issuer must be a DNS label");
-                ensure!(solver.is_object(), "ACME solver must be an object");
+                validate_acme_solver(solver)?;
             }
         }
         Ok(())
@@ -363,8 +384,8 @@ impl IngressTls {
 impl IssuerRef {
     fn validate(&self) -> Result<()> {
         ensure!(
-            crate::project::validate_name(&self.name).is_ok(),
-            "existing ingress TLS issuerRef.name must be a DNS label"
+            validate_domain(&self.name).is_ok(),
+            "existing ingress TLS issuerRef.name must be a DNS subdomain"
         );
         ensure!(
             self.kind
@@ -394,7 +415,11 @@ impl IngressTlsInput {
                     "Knative external TLS requires a cert-manager ClusterIssuer"
                 );
             }
-            IngressTlsInput::Acme { email, issuer } => {
+            IngressTlsInput::Acme {
+                email,
+                issuer,
+                solver,
+            } => {
                 ensure!(
                     email.len() <= 254
                         && email.split_once('@').is_some_and(|(local, domain)| {
@@ -405,6 +430,7 @@ impl IngressTlsInput {
                     "ACME email is invalid"
                 );
                 ensure!(dns_label(issuer), "ACME issuer must be a DNS label");
+                validate_acme_solver(solver)?;
             }
         }
         Ok(())
@@ -1106,8 +1132,11 @@ pub(crate) mod tests {
             }
         });
         validate_settings(&platform_settings(acme.clone())).unwrap();
+        let mut selected = acme.clone();
+        selected["tls"]["solver"]["selector"] = json!({"dnsZones":["apps.example.com"]});
+        validate_settings(&platform_settings(selected)).unwrap();
         let mut dns01 = acme.clone();
-        dns01["tls"]["solver"] = json!({"dns01":{"azureDNS":{"hostedZoneName":"example.com"}}});
+        dns01["tls"]["solver"] = json!({"dns01":{}});
         assert!(
             validate_settings(&platform_settings(dns01))
                 .unwrap_err()

@@ -544,10 +544,17 @@ fn apply_existing_cluster_defaults(
 /// them.
 fn keep_platform_inputs(config: &mut Value, previous: &Value) {
     for field in PLATFORM_INPUTS {
-        if config.get(field).is_none()
-            && let Some(value) = previous.get(field)
+        let Some(previous) = previous.get(field) else {
+            continue;
+        };
+        if field == "ingress"
+            && let Some(requested) = config.get(field).cloned()
         {
-            config[field] = value.clone();
+            let mut merged = previous.clone();
+            merge_requested_ingress(&mut merged, &requested);
+            config[field] = merged;
+        } else if config.get(field).is_none() {
+            config[field] = previous.clone();
         }
     }
 }

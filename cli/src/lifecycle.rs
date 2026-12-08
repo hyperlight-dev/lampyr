@@ -404,7 +404,15 @@ pub fn delete(directory: &Path, context: Option<&str>, host: &Host) -> Result<()
     if let Some(service) = kube.optional("default", "service.serving.knative.dev", &project.name)? {
         kube::ensure_owner(&service, &project.name)?;
     }
-    let tls_secrets = crate::bootstrap::service_tls_secrets(&kube, Some(&project.name))?;
+    let installation_id = kube.installation()?.required("installationId")?.to_owned();
+    let mut tls_secrets = crate::bootstrap::service_tls_secrets(&kube, Some(&project.name))?;
+    tls_secrets.extend(crate::bootstrap::tracked_service_tls_secrets(
+        &kube,
+        &installation_id,
+        &project.name,
+    )?);
+    tls_secrets.sort();
+    tls_secrets.dedup();
     host.run(kube.command(Some("default"))?.args([
         "delete",
         "service.serving.knative.dev",
@@ -414,7 +422,8 @@ pub fn delete(directory: &Path, context: Option<&str>, host: &Host) -> Result<()
         "--wait=true",
         "--timeout=60s",
     ]))?;
-    crate::bootstrap::delete_tls_secrets(&kube, &tls_secrets)
+    crate::bootstrap::delete_tls_secrets(&kube, &tls_secrets)?;
+    crate::bootstrap::forget_tls_secrets(&kube, &installation_id, &tls_secrets)
 }
 
 #[cfg(test)]

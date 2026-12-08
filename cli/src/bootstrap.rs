@@ -174,8 +174,10 @@ fn record_manifest(value: &Value, inventory: &mut Vec<Value>) -> Result<()> {
         if let Some(namespace) = item["metadata"]["namespace"].as_str() {
             metadata["namespace"] = namespace.into();
         }
-        if item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true" {
-            metadata["annotations"]["lampyr.dev/ingress-tls"] = "true".into();
+        for annotation in ["lampyr.dev/ingress-tls", "lampyr.dev/ingress-tls-service"] {
+            if let Some(value) = item["metadata"]["annotations"][annotation].as_str() {
+                metadata["annotations"][annotation] = value.into();
+            }
         }
         let identity = json!({
             "apiVersion":api_version,
@@ -411,6 +413,49 @@ fn persist_core_inventory(kube: &Kube<'_>, installation_id: &str, items: Vec<Val
         &json!({"data":{CORE_INVENTORY_KEY:STANDARD.encode(encoded)}}),
     )?;
     Ok(())
+}
+
+fn update_core_inventory(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    mut update: impl FnMut(&mut Vec<Value>) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..10 {
+        let mut secret: Value =
+            kube.get("kube-system", "secret", crate::cluster::RUNTIME_SECRET)?;
+        ensure!(
+            secret["metadata"]["labels"]["lampyr.dev/installation-id"] == installation_id,
+            "runtime inventory belongs to another installation"
+        );
+        let encoded = secret["data"][CORE_INVENTORY_KEY]
+            .as_str()
+            .context("core platform manifest inventory is missing")?;
+        let encoded = STANDARD
+            .decode(encoded)
+            .context("decode core platform manifest inventory data")?;
+        let encoded =
+            String::from_utf8(encoded).context("core platform manifest inventory is not UTF-8")?;
+        let mut inventory = decode_core_inventory(&encoded, installation_id)?;
+        update(&mut inventory)?;
+        secret["data"][CORE_INVENTORY_KEY] = STANDARD
+            .encode(encode_core_inventory(installation_id, inventory)?)
+            .into();
+        let mut file = tempfile::NamedTempFile::new()?;
+        serde_json::to_writer(file.as_file_mut(), &secret)?;
+        let mut command = kube.command(Some("kube-system"))?;
+        command.args(["replace", "--filename"]).arg(file.path());
+        let output = kube.host.output(&mut command)?;
+        if output.exit == 0 {
+            return Ok(());
+        }
+        let conflict = [&output.stderr, &output.stdout]
+            .into_iter()
+            .any(|output| output.contains("the object has been modified"));
+        if !conflict {
+            return kube.host.require_success(&command, &output);
+        }
+    }
+    anyhow::bail!("core platform manifest inventory changed repeatedly")
 }
 
 fn existing_core_inventory(kube: &Kube<'_>, installation_id: &str) -> Result<Option<Vec<Value>>> {
@@ -707,6 +752,7 @@ fn install_platform(
                     Duration::from_secs(600),
                 )?;
             }
+            record_current_service_tls_secrets(kube, options.installation_id, None, inventory)?;
             let issuer_ref = configure_ingress_tls(kube, options, inventory)?;
             configure_knative_external_tls(kube, &issuer_ref)?;
             kube.patch(
@@ -1404,6 +1450,12 @@ fn configure_ingress_tls(
         selected_cluster_issuer,
         inventory,
     )?;
+    let account_secret = acme_account_secret_name(options.installation_id)?;
+    if !matches!(&options.ingress.tls, IngressTls::Acme { .. })
+        && !acme_account_secret_referenced(kube, &account_secret)?
+    {
+        remove_owned_acme_account_secret(kube, options.installation_id, inventory)?;
+    }
     match &options.ingress.tls {
         IngressTls::SelfSigned => {
             let issuer = self_signed_issuer_manifest(options.installation_id);
@@ -1453,6 +1505,12 @@ fn configure_ingress_tls(
             issuer,
             solver,
         } => {
+            let account_secrets_before = named_secrets(kube, &account_secret)?;
+            let existing_account = owned_secret_location(
+                &account_secrets_before,
+                &account_secret,
+                options.installation_id,
+            )?;
             ensure_owned_tls_resource(
                 kube,
                 None,
@@ -1469,7 +1527,7 @@ fn configure_ingress_tls(
                 "spec":{"acme":{
                     "email":email,
                     "server":"https://acme-v02.api.letsencrypt.org/directory",
-                    "privateKeySecretRef":{"name":"lampyr-acme-account"},
+                    "privateKeySecretRef":{"name":account_secret},
                     "solvers":[solver]
                 }}
             });
@@ -1488,9 +1546,318 @@ fn configure_ingress_tls(
                 "ACME issuer",
                 Duration::from_secs(300),
             )?;
+            let account_secrets_after = named_secrets(kube, &account_secret)?;
+            let created = new_secret_location(
+                &account_secrets_before,
+                &account_secrets_after,
+                &account_secret,
+            )?;
+            let account_location = created
+                .clone()
+                .or(existing_account)
+                .filter(|(namespace, name)| {
+                    secret_list_contains(&account_secrets_after, namespace, name)
+                })
+                .context("cert-manager did not create its ACME account Secret")?;
+            if created.is_some() {
+                kube.patch(
+                    &account_location.0,
+                    "secret",
+                    &account_location.1,
+                    &json!({"metadata":{"labels":{
+                        "lampyr.dev/installation-id":options.installation_id
+                    }}}),
+                )?;
+            }
+            record_owned_secret_inventory(
+                inventory,
+                &account_location.0,
+                &account_location.1,
+                None,
+            )?;
+            persist_core_inventory(kube, options.installation_id, inventory.clone())?;
             Ok(json!({"name":issuer,"kind":"ClusterIssuer","group":"cert-manager.io"}))
         }
     }
+}
+
+fn acme_account_secret_name(installation_id: &str) -> Result<String> {
+    ensure!(
+        installation_id.len() == 32
+            && installation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "installation identity must be 32 lowercase hexadecimal characters"
+    );
+    Ok(format!("lampyr-acme-account-{}", &installation_id[..12]))
+}
+
+fn named_secrets(kube: &Kube<'_>, name: &str) -> Result<Value> {
+    serde_json::from_str(&kube.capture(kube.command(None)?.args([
+        "get",
+        "secrets",
+        "--all-namespaces",
+        "--field-selector",
+        &format!("metadata.name={name}"),
+        "--output",
+        "json",
+    ]))?)
+    .context("decode Kubernetes Secret list")
+}
+
+fn secret_list_contains(secrets: &Value, namespace: &str, name: &str) -> bool {
+    secrets["items"].as_array().is_some_and(|items| {
+        items.iter().any(|secret| {
+            secret["metadata"]["namespace"] == namespace && secret["metadata"]["name"] == name
+        })
+    })
+}
+
+fn owned_secret_location(
+    secrets: &Value,
+    name: &str,
+    installation_id: &str,
+) -> Result<Option<(String, String)>> {
+    let matching: Vec<&Value> = secrets["items"]
+        .as_array()
+        .context("Kubernetes Secret list has no items")?
+        .iter()
+        .filter(|secret| secret["metadata"]["name"] == name)
+        .collect();
+    ensure!(
+        matching.len() <= 1,
+        "duplicate ACME account Secrets use the installation-scoped name"
+    );
+    let Some(secret) = matching.first() else {
+        return Ok(None);
+    };
+    ensure!(
+        secret["metadata"]["labels"]["lampyr.dev/installation-id"] == installation_id,
+        "the installation-scoped ACME account Secret already belongs to a customer"
+    );
+    Ok(Some((
+        secret["metadata"]["namespace"]
+            .as_str()
+            .context("Kubernetes Secret namespace is missing")?
+            .to_owned(),
+        name.to_owned(),
+    )))
+}
+
+fn new_secret_location(
+    before: &Value,
+    after: &Value,
+    name: &str,
+) -> Result<Option<(String, String)>> {
+    let before: BTreeSet<&str> = before["items"]
+        .as_array()
+        .context("Kubernetes Secret list has no items")?
+        .iter()
+        .filter_map(|secret| secret["metadata"]["uid"].as_str())
+        .collect();
+    let created: Vec<(String, String)> = after["items"]
+        .as_array()
+        .context("Kubernetes Secret list has no items")?
+        .iter()
+        .filter(|secret| {
+            secret["metadata"]["name"] == name
+                && secret["metadata"]["uid"]
+                    .as_str()
+                    .is_some_and(|uid| !before.contains(uid))
+        })
+        .map(|secret| {
+            Ok((
+                secret["metadata"]["namespace"]
+                    .as_str()
+                    .context("Kubernetes Secret namespace is missing")?
+                    .to_owned(),
+                name.to_owned(),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    ensure!(
+        created.len() <= 1,
+        "cert-manager created duplicate ACME account Secrets"
+    );
+    Ok(created.into_iter().next())
+}
+
+fn record_owned_secret_inventory(
+    inventory: &mut Vec<Value>,
+    namespace: &str,
+    name: &str,
+    service: Option<&str>,
+) -> Result<()> {
+    let mut annotations = json!({"lampyr.dev/ingress-tls":"true"});
+    if let Some(service) = service {
+        annotations["lampyr.dev/ingress-tls-service"] = service.into();
+    }
+    record_manifest(
+        &json!({
+            "apiVersion":"v1",
+            "kind":"Secret",
+            "metadata":{
+                "name":name,
+                "namespace":namespace,
+                "annotations":annotations
+            }
+        }),
+        inventory,
+    )
+}
+
+fn record_tls_secret_inventory(inventory: &mut Vec<Value>, secrets: &[TlsSecret]) -> Result<()> {
+    for secret in secrets {
+        record_owned_secret_inventory(
+            inventory,
+            &secret.namespace,
+            &secret.name,
+            secret.service.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn record_current_service_tls_secrets(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    service: Option<&str>,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    record_tls_secret_inventory(inventory, &service_tls_secrets(kube, service)?)?;
+    persist_core_inventory(kube, installation_id, inventory.clone())
+}
+
+pub(crate) fn track_service_tls_secrets(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    service: Option<&str>,
+) -> Result<()> {
+    let secrets = service_tls_secrets(kube, service)?;
+    update_core_inventory(kube, installation_id, |inventory| {
+        record_tls_secret_inventory(inventory, &secrets)
+    })
+}
+
+fn remove_owned_acme_account_secret(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let owned = owned_acme_account_secrets(installation_id, inventory)?;
+    validate_owned_acme_account_secrets(kube, installation_id, &owned)?;
+    for (namespace, name) in &owned {
+        run(
+            kube,
+            Some(namespace),
+            &[
+                "delete",
+                "secret",
+                name,
+                "--ignore-not-found=true",
+                "--wait=true",
+            ],
+        )?;
+    }
+    inventory.retain(|item| {
+        !owned.iter().any(|(namespace, name)| {
+            item["apiVersion"] == "v1"
+                && item["kind"] == "Secret"
+                && item["metadata"]["namespace"].as_str() == Some(namespace)
+                && item["metadata"]["name"].as_str() == Some(name)
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+        })
+    });
+    persist_core_inventory(kube, installation_id, inventory.clone())
+}
+
+fn owned_acme_account_secrets(
+    installation_id: &str,
+    inventory: &[Value],
+) -> Result<Vec<(String, String)>> {
+    let name = acme_account_secret_name(installation_id)?;
+    inventory
+        .iter()
+        .filter(|item| {
+            item["apiVersion"] == "v1"
+                && item["kind"] == "Secret"
+                && item["metadata"]["name"] == name
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+        })
+        .map(|item| {
+            Ok((
+                item["metadata"]["namespace"]
+                    .as_str()
+                    .context("owned ACME account Secret namespace is missing")?
+                    .to_owned(),
+                name.clone(),
+            ))
+        })
+        .collect()
+}
+
+fn validate_owned_acme_account_secrets(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    secrets: &[(String, String)],
+) -> Result<()> {
+    for (namespace, name) in secrets {
+        if let Some(secret) = kube.optional(namespace, "secret", name)? {
+            ensure_owned_account_secret(&secret, installation_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn ensure_owned_account_secret(secret: &Value, installation_id: &str) -> Result<()> {
+    ensure!(
+        secret["metadata"]["labels"]["lampyr.dev/installation-id"] == installation_id,
+        "ACME account Secret is no longer owned by this Lampyr installation"
+    );
+    Ok(())
+}
+
+fn acme_account_secret_referenced(kube: &Kube<'_>, name: &str) -> Result<bool> {
+    let issuers = cluster_issuers(kube)?;
+    Ok(issuers["items"].as_array().is_some_and(|issuers| {
+        issuers
+            .iter()
+            .any(|issuer| issuer["spec"]["acme"]["privateKeySecretRef"]["name"] == name)
+    }))
+}
+
+fn cluster_issuers(kube: &Kube<'_>) -> Result<Value> {
+    serde_json::from_str(&kube.capture(kube.command(None)?.args([
+        "get",
+        "clusterissuers.cert-manager.io",
+        "--output",
+        "json",
+    ]))?)
+    .context("decode cert-manager ClusterIssuers")
+}
+
+fn retained_issuer_references_account_secret(
+    issuers: &Value,
+    inventory: &[Value],
+    name: &str,
+) -> bool {
+    let managed: BTreeSet<&str> = inventory
+        .iter()
+        .filter(|item| {
+            item["apiVersion"] == "cert-manager.io/v1"
+                && item["kind"] == "ClusterIssuer"
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+        })
+        .filter_map(|item| item["metadata"]["name"].as_str())
+        .collect();
+    issuers["items"].as_array().is_some_and(|issuers| {
+        issuers.iter().any(|issuer| {
+            issuer["spec"]["acme"]["privateKeySecretRef"]["name"] == name
+                && issuer["metadata"]["name"]
+                    .as_str()
+                    .is_some_and(|issuer| !managed.contains(issuer))
+        })
+    })
 }
 
 fn apply_cert_manager_manifest(
@@ -1580,40 +1947,51 @@ fn same_resource_identity(left: &Value, right: &Value) -> bool {
         && left["metadata"]["namespace"] == right["metadata"]["namespace"]
 }
 
-fn knative_tls_secret_names(
-    certificates: &Value,
-    service: Option<&str>,
-) -> Result<Vec<(String, String)>> {
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct TlsSecret {
+    namespace: String,
+    name: String,
+    service: Option<String>,
+}
+
+fn knative_tls_secret_names(certificates: &Value, service: Option<&str>) -> Result<Vec<TlsSecret>> {
     certificates["items"]
         .as_array()
         .context("cert-manager Certificate list has no items")?
         .iter()
         .filter(|certificate| {
-            certificate["metadata"]["ownerReferences"]
-                .as_array()
-                .is_some_and(|references| {
-                    references.iter().any(|reference| {
-                        reference["apiVersion"].as_str().is_some_and(|version| {
-                            version.starts_with("networking.internal.knative.dev/")
-                        }) && reference["kind"] == "Certificate"
+            let route = certificate["metadata"]["labels"]["serving.knative.dev/route"].as_str();
+            let domain_mapping =
+                certificate["metadata"]["labels"]["serving.knative.dev/domainMappingUID"]
+                    .is_string();
+            (route.is_some() || domain_mapping)
+                && certificate["metadata"]["ownerReferences"]
+                    .as_array()
+                    .is_some_and(|references| {
+                        references.iter().any(|reference| {
+                            reference["apiVersion"].as_str().is_some_and(|version| {
+                                version.starts_with("networking.internal.knative.dev/")
+                            }) && reference["kind"] == "Certificate"
+                        })
                     })
-                })
                 && service.is_none_or(|service| {
-                    certificate["metadata"]["namespace"] == "default"
-                        && certificate["metadata"]["labels"]["serving.knative.dev/route"] == service
+                    certificate["metadata"]["namespace"] == "default" && route == Some(service)
                 })
         })
         .map(|certificate| {
-            Ok((
-                certificate["metadata"]["namespace"]
+            Ok(TlsSecret {
+                namespace: certificate["metadata"]["namespace"]
                     .as_str()
                     .context("cert-manager Certificate namespace is missing")?
                     .to_owned(),
-                certificate["spec"]["secretName"]
+                name: certificate["spec"]["secretName"]
                     .as_str()
                     .context("cert-manager Certificate Secret name is missing")?
                     .to_owned(),
-            ))
+                service: certificate["metadata"]["labels"]["serving.knative.dev/route"]
+                    .as_str()
+                    .map(str::to_owned),
+            })
         })
         .collect()
 }
@@ -1621,7 +1999,7 @@ fn knative_tls_secret_names(
 pub(crate) fn service_tls_secrets(
     kube: &Kube<'_>,
     service: Option<&str>,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<TlsSecret>> {
     if kube
         .optional("default", "crd", "certificates.cert-manager.io")?
         .is_none()
@@ -1639,21 +2017,72 @@ pub(crate) fn service_tls_secrets(
     knative_tls_secret_names(&certificates, service)
 }
 
-pub(crate) fn delete_tls_secrets(kube: &Kube<'_>, secrets: &[(String, String)]) -> Result<()> {
-    for (namespace, name) in secrets {
+pub(crate) fn delete_tls_secrets(kube: &Kube<'_>, secrets: &[TlsSecret]) -> Result<()> {
+    for secret in secrets {
         run(
             kube,
-            Some(namespace),
+            Some(&secret.namespace),
             &[
                 "delete",
                 "secret",
-                name,
+                &secret.name,
                 "--ignore-not-found=true",
                 "--wait=true",
             ],
         )?;
     }
     Ok(())
+}
+
+fn inventoried_service_tls_secrets(inventory: &[Value], service: &str) -> Vec<TlsSecret> {
+    inventory
+        .iter()
+        .filter_map(|item| {
+            if item["apiVersion"] == "v1"
+                && item["kind"] == "Secret"
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+                && item["metadata"]["annotations"]["lampyr.dev/ingress-tls-service"] == service
+            {
+                Some(TlsSecret {
+                    namespace: item["metadata"]["namespace"].as_str()?.to_owned(),
+                    name: item["metadata"]["name"].as_str()?.to_owned(),
+                    service: Some(service.to_owned()),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn tracked_service_tls_secrets(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    service: &str,
+) -> Result<Vec<TlsSecret>> {
+    Ok(inventoried_service_tls_secrets(
+        &read_core_inventory(kube, installation_id)?,
+        service,
+    ))
+}
+
+pub(crate) fn forget_tls_secrets(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    secrets: &[TlsSecret],
+) -> Result<()> {
+    update_core_inventory(kube, installation_id, |inventory| {
+        inventory.retain(|item| {
+            !secrets.iter().any(|secret| {
+                item["apiVersion"] == "v1"
+                    && item["kind"] == "Secret"
+                    && item["metadata"]["namespace"] == secret.namespace
+                    && item["metadata"]["name"] == secret.name
+                    && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+            })
+        });
+        Ok(())
+    })
 }
 
 pub(crate) fn delete_manifest(kube: &Kube<'_>, source: &str) -> Result<Vec<String>> {
@@ -2084,6 +2513,22 @@ pub(crate) fn uninstall_retaining_identity(
         installed.required("installationId")? == installation_id,
         "cluster is not owned by this installation"
     );
+    let mut inventory = read_core_inventory(kube, installation_id)?;
+    let account_name = acme_account_secret_name(installation_id)?;
+    let account_secrets = owned_acme_account_secrets(installation_id, &inventory)?;
+    validate_owned_acme_account_secrets(kube, installation_id, &account_secrets)?;
+    if retained_issuer_references_account_secret(&cluster_issuers(kube)?, &inventory, &account_name)
+    {
+        inventory.retain(|item| {
+            !account_secrets.iter().any(|(namespace, name)| {
+                item["apiVersion"] == "v1"
+                    && item["kind"] == "Secret"
+                    && item["metadata"]["namespace"].as_str() == Some(namespace)
+                    && item["metadata"]["name"].as_str() == Some(name)
+                    && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
+            })
+        });
+    }
     if installed
         .data
         .get("eventing")
@@ -2151,10 +2596,7 @@ pub(crate) fn uninstall_retaining_identity(
         ],
     )?;
     let mut namespaces = BTreeSet::from([SYSTEM.to_owned()]);
-    namespaces.extend(delete_inventory(
-        kube,
-        read_core_inventory(kube, installation_id)?,
-    )?);
+    namespaces.extend(delete_inventory(kube, inventory)?);
     delete_namespaces(kube, namespaces)?;
     Ok(())
 }
@@ -2503,50 +2945,142 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         let certificates = json!({"items":[
             certificate("one", "app", "app-tls", true),
             certificate("two", "other", "other-tls", true),
-            certificate("three", "app", "foreign-tls", false)
+            certificate("three", "app", "foreign-tls", false),
+            {
+                "metadata":{
+                    "name":"routing-serving-certs",
+                    "namespace":"knative-serving",
+                    "ownerReferences":[{
+                        "apiVersion":"networking.internal.knative.dev/v1alpha1",
+                        "kind":"Certificate",
+                        "name":"routing-serving-certs"
+                    }]
+                },
+                "spec":{"secretName":"routing-serving-certs"}
+            },
+            {
+                "metadata":{
+                    "name":"custom.example.com",
+                    "namespace":"default",
+                    "labels":{"serving.knative.dev/domainMappingUID":"mapping-uid"},
+                    "ownerReferences":[{
+                        "apiVersion":"networking.internal.knative.dev/v1alpha1",
+                        "kind":"Certificate",
+                        "name":"custom.example.com"
+                    }]
+                },
+                "spec":{"secretName":"custom.example.com"}
+            }
         ]});
         assert_eq!(
             knative_tls_secret_names(&certificates, Some("app")).unwrap(),
-            vec![("default".into(), "app-tls".into())]
+            vec![TlsSecret {
+                namespace: "default".into(),
+                name: "app-tls".into(),
+                service: Some("app".into())
+            }]
         );
         assert_eq!(
             knative_tls_secret_names(&certificates, None).unwrap(),
             vec![
-                ("default".into(), "app-tls".into()),
-                ("default".into(), "other-tls".into())
+                TlsSecret {
+                    namespace: "default".into(),
+                    name: "app-tls".into(),
+                    service: Some("app".into())
+                },
+                TlsSecret {
+                    namespace: "default".into(),
+                    name: "other-tls".into(),
+                    service: Some("other".into())
+                },
+                TlsSecret {
+                    namespace: "default".into(),
+                    name: "custom.example.com".into(),
+                    service: None
+                }
             ]
         );
     }
 
     #[test]
-    fn acme_account_secret_uses_the_created_namespace_without_claiming_customer_state() {
+    fn acme_account_secret_rejects_customer_state_and_records_the_created_namespace() {
+        let installation_id = "0123456789abcdef0123456789abcdef";
         let name = acme_account_secret_name("0123456789abcdef0123456789abcdef").unwrap();
-        let before = json!({"items":[{
+        let customer = json!({"items":[{
             "metadata":{"name":name,"namespace":"customer","uid":"customer"}
         }]});
+        assert!(
+            owned_secret_location(&customer, &name, installation_id)
+                .unwrap_err()
+                .to_string()
+                .contains("customer")
+        );
+        let before = json!({"items":[]});
         let after = json!({"items":[
-            {"metadata":{"name":name,"namespace":"customer","uid":"customer"}},
             {"metadata":{"name":name,"namespace":"cert-manager","uid":"created"}}
         ]});
         assert_eq!(
             new_secret_location(&before, &after, &name).unwrap(),
-            Some(("cert-manager".into(), name))
+            Some(("cert-manager".into(), name.clone()))
+        );
+        let owned = json!({"items":[{
+            "metadata":{
+                "name":name,
+                "namespace":"cert-manager",
+                "labels":{"lampyr.dev/installation-id":installation_id}
+            }
+        }]});
+        assert_eq!(
+            owned_secret_location(&owned, &name, installation_id).unwrap(),
+            Some(("cert-manager".into(), name.clone()))
+        );
+        let replacement = json!({"metadata":{
+            "name":name,
+            "namespace":"cert-manager",
+            "labels":{"lampyr.dev/installation-id":"another-installation"}
+        }});
+        assert!(
+            ensure_owned_account_secret(&replacement, installation_id)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer owned")
         );
     }
 
     #[test]
     fn tls_secret_inventory_preserves_prior_generations() {
+        let installation_id = "0123456789abcdef0123456789abcdef";
         let mut inventory = vec![json!({
             "apiVersion":"v1",
             "kind":"Secret",
             "metadata":{
                 "name":"old-tls",
                 "namespace":"default",
-                "annotations":{"lampyr.dev/ingress-tls":"true"}
+                "annotations":{
+                    "lampyr.dev/ingress-tls":"true",
+                    "lampyr.dev/ingress-tls-service":"app"
+                }
             }
         })];
-        record_tls_secret_inventory(&mut inventory, &[("default".into(), "current-tls".into())])
-            .unwrap();
+        record_tls_secret_inventory(
+            &mut inventory,
+            &[TlsSecret {
+                namespace: "default".into(),
+                name: "current-tls".into(),
+                service: Some("app".into()),
+            }],
+        )
+        .unwrap();
+        let account = acme_account_secret_name(installation_id).unwrap();
+        record_owned_secret_inventory(&mut inventory, "cert-manager", &account, None).unwrap();
+        inventory.push(json!({
+            "apiVersion":"cert-manager.io/v1",
+            "kind":"ClusterIssuer",
+            "metadata":{
+                "name":"lampyr-acme",
+                "annotations":{"lampyr.dev/ingress-tls":"true"}
+            }
+        }));
         assert!(
             inventory
                 .iter()
@@ -2557,6 +3091,43 @@ metadata: {name: lampyr-grant-homes, namespace: default}
                 .iter()
                 .any(|item| item["metadata"]["name"] == "current-tls")
         );
+        assert_eq!(
+            inventoried_service_tls_secrets(&inventory, "app"),
+            vec![
+                TlsSecret {
+                    namespace: "default".into(),
+                    name: "old-tls".into(),
+                    service: Some("app".into())
+                },
+                TlsSecret {
+                    namespace: "default".into(),
+                    name: "current-tls".into(),
+                    service: Some("app".into())
+                }
+            ]
+        );
+        assert_eq!(
+            owned_acme_account_secrets(installation_id, &inventory).unwrap(),
+            vec![("cert-manager".into(), account.clone())]
+        );
+        let lampyr_issuer = json!({
+            "metadata":{"name":"lampyr-acme"},
+            "spec":{"acme":{"privateKeySecretRef":{"name":account}}}
+        });
+        assert!(!retained_issuer_references_account_secret(
+            &json!({"items":[lampyr_issuer.clone()]}),
+            &inventory,
+            &account
+        ));
+        let customer_issuer = json!({
+            "metadata":{"name":"customer-acme"},
+            "spec":{"acme":{"privateKeySecretRef":{"name":account}}}
+        });
+        assert!(retained_issuer_references_account_secret(
+            &json!({"items":[lampyr_issuer,customer_issuer]}),
+            &inventory,
+            &account
+        ));
     }
 
     #[test]
