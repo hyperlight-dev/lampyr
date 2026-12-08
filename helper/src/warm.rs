@@ -75,8 +75,44 @@ pub struct WarmSlot {
     pub scratch: WarmScratch,
 }
 
+#[cfg_attr(test, allow(clippy::large_enum_variant))]
+enum ParkedPayload {
+    Real(WarmSlot),
+    #[cfg(test)]
+    Test {
+        port: u16,
+        on_drop: Box<dyn FnOnce() + Send>,
+    },
+}
+
+impl ParkedPayload {
+    fn port(&self) -> u16 {
+        match self {
+            Self::Real(slot) => slot.port.port,
+            #[cfg(test)]
+            Self::Test { port, .. } => *port,
+        }
+    }
+
+    fn into_warm_slot(self) -> Option<WarmSlot> {
+        match self {
+            Self::Real(slot) => Some(slot),
+            #[cfg(test)]
+            Self::Test { .. } => None,
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Real(slot) => drop_slot(slot),
+            #[cfg(test)]
+            Self::Test { on_drop, .. } => on_drop(),
+        }
+    }
+}
+
 struct ParkedSlot {
-    slot: WarmSlot,
+    slot: ParkedPayload,
     parked_at: Instant,
 }
 
@@ -283,13 +319,16 @@ impl WarmPool {
                 return None;
             }
             if let Some(parked) = state.idle.pop() {
-                let port = parked.slot.port.port;
+                let port = parked.slot.port();
                 if crate::ports::unbound(port) {
-                    return Some(parked.slot);
+                    if let Some(slot) = parked.slot.into_warm_slot() {
+                        return Some(slot);
+                    }
+                    continue;
                 }
                 state.draining_ports.push(port);
                 drop(state);
-                drop_slot(parked.slot);
+                parked.slot.destroy();
                 state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(pos) = state.draining_ports.iter().position(|&p| p == port) {
                     state.draining_ports.swap_remove(pos);
@@ -404,6 +443,10 @@ impl WarmPool {
     /// `evict_port` and `clear` never wake before the port and scratch
     /// directory are released.
     pub fn finish_restore(&self, id: u64, slot: Option<WarmSlot>) {
+        self.finish_restore_payload(id, slot.map(ParkedPayload::Real));
+    }
+
+    fn finish_restore_payload(&self, id: u64, slot: Option<ParkedPayload>) {
         let gate = {
             let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state
@@ -433,7 +476,7 @@ impl WarmPool {
                     if let Some(pos) = state.restoring.iter().position(|r| r.id == id) {
                         state.restoring.swap_remove(pos);
                     }
-                    let parked_port = slot.port.port;
+                    let parked_port = slot.port();
                     state.idle.push(ParkedSlot {
                         slot,
                         parked_at: Instant::now(),
@@ -463,12 +506,23 @@ impl WarmPool {
                     }
                     return;
                 }
-                other => other,
+                other => {
+                    if let Some(pos) = state.restoring.iter().position(|r| r.id == id) {
+                        state.restoring.swap_remove(pos);
+                    }
+                    if let Some(ref s) = other {
+                        state.draining_ports.push(s.port());
+                    } else {
+                        self.inner.wake.notify_all();
+                    }
+                    other
+                }
             }
         };
         if let Some(slot) = overflow {
             let mut log_drop = false;
             let mut skips = 0;
+            let slot_port = slot.port();
             if under_pressure {
                 skips = self.inner.pressure_skips.fetch_add(1, Ordering::Relaxed) + 1;
                 let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -483,29 +537,26 @@ impl WarmPool {
             }
             if log_drop {
                 eprintln!(
-                    "helper: warm slot {} dropped under memory pressure (pressure_skips={skips})",
-                    slot.port.port
+                    "helper: warm slot {slot_port} dropped under memory pressure (pressure_skips={skips})"
                 );
             }
-            drop_slot(slot);
+            destroy_tracked(&self.inner, slot);
         }
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = state.restoring.iter().position(|r| r.id == id) {
-            state.restoring.swap_remove(pos);
-        }
-        self.inner.wake.notify_all();
     }
 
     /// Evict any idle, draining, or in-flight warm slot holding `port` so a
     /// parked fiber can reclaim its saved listener port on `RESUME`.
     pub fn evict_port(&self, port: u16) {
-        let (mut dropped, gates, wait_needed) = {
+        let (dropped, gates, mut wait_needed) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let other_draining = state.draining_ports.contains(&port);
             let mut dropped = Vec::new();
             let mut i = 0;
             while i < state.idle.len() {
-                if state.idle[i].slot.port.port == port {
-                    dropped.push(state.idle.swap_remove(i).slot);
+                if state.idle[i].slot.port() == port {
+                    let slot = state.idle.swap_remove(i).slot;
+                    state.draining_ports.push(port);
+                    dropped.push(slot);
                 } else {
                     i += 1;
                 }
@@ -517,51 +568,66 @@ impl WarmPool {
                     gates.push(Arc::clone(&r.gate));
                 }
             }
-            let wait_needed = !gates.is_empty() || state.draining_ports.contains(&port);
+            let wait_needed = !gates.is_empty() || other_draining;
             (dropped, gates, wait_needed)
         };
         for gate in &gates {
             gate.kill_now();
         }
+        for slot in dropped {
+            destroy_tracked(&self.inner, slot);
+            wait_needed = true;
+        }
         if wait_needed {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.restoring.iter().any(|r| r.port == port)
-                || state.draining_ports.contains(&port)
-            {
-                let active_gates: Vec<_> = state
-                    .restoring
-                    .iter()
-                    .filter(|r| r.port == port)
-                    .map(|r| Arc::clone(&r.gate))
-                    .collect();
-                drop(state);
-                for gate in &active_gates {
-                    gate.kill_now();
-                }
-                state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !state.restoring.iter().any(|r| r.port == port)
-                    && !state.draining_ports.contains(&port)
-                {
+            loop {
+                let late_idle = {
+                    let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while state.restoring.iter().any(|r| r.port == port)
+                        || state.draining_ports.contains(&port)
+                    {
+                        let active_gates: Vec<_> = state
+                            .restoring
+                            .iter()
+                            .filter(|r| r.port == port)
+                            .map(|r| Arc::clone(&r.gate))
+                            .collect();
+                        drop(state);
+                        for gate in &active_gates {
+                            gate.kill_now();
+                        }
+                        state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !state.restoring.iter().any(|r| r.port == port)
+                            && !state.draining_ports.contains(&port)
+                        {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .inner
+                            .wake
+                            .wait_timeout(state, Duration::from_millis(10))
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                    }
+                    let mut late = Vec::new();
+                    let mut i = 0;
+                    while i < state.idle.len() {
+                        if state.idle[i].slot.port() == port {
+                            let slot = state.idle.swap_remove(i).slot;
+                            state.draining_ports.push(port);
+                            late.push(slot);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    late
+                };
+                if late_idle.is_empty() {
                     break;
                 }
-                let (guard, _) = self
-                    .inner
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(10))
-                    .unwrap_or_else(|e| e.into_inner());
-                state = guard;
-            }
-            let mut i = 0;
-            while i < state.idle.len() {
-                if state.idle[i].slot.port.port == port {
-                    dropped.push(state.idle.swap_remove(i).slot);
-                } else {
-                    i += 1;
+                for slot in late_idle {
+                    destroy_tracked(&self.inner, slot);
                 }
             }
-        }
-        for slot in dropped {
-            drop_slot(slot);
         }
     }
 
@@ -572,7 +638,7 @@ impl WarmPool {
             state
                 .idle
                 .last()
-                .map(|p| p.slot.port.port)
+                .map(|p| p.slot.port())
                 .or_else(|| {
                     state
                         .restoring
@@ -609,48 +675,68 @@ impl WarmPool {
     /// Drop every idle sandbox on helper shutdown so scratch directories
     /// and ports are cleaned up deterministically.
     pub fn clear(&self) {
-        let (mut drained, gates, wait_draining) = {
+        let (drained, gates, mut wait_draining) = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
+            let other_draining = !state.draining_ports.is_empty();
             let mut gates = Vec::new();
             for r in &mut state.restoring {
                 r.evicted = true;
                 gates.push(Arc::clone(&r.gate));
             }
-            let wait_draining = !gates.is_empty() || !state.draining_ports.is_empty();
+            let drained = std::mem::take(&mut state.idle);
+            for parked in &drained {
+                state.draining_ports.push(parked.slot.port());
+            }
+            let wait_draining = !gates.is_empty() || other_draining;
             self.inner.wake.notify_all();
-            (std::mem::take(&mut state.idle), gates, wait_draining)
+            (drained, gates, wait_draining)
         };
         for gate in &gates {
             gate.kill_now();
         }
+        for parked in drained {
+            destroy_tracked(&self.inner, parked.slot);
+            wait_draining = true;
+        }
         if wait_draining {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            while !state.restoring.is_empty() || !state.draining_ports.is_empty() {
-                let active_gates: Vec<_> = state
-                    .restoring
-                    .iter()
-                    .map(|r| Arc::clone(&r.gate))
-                    .collect();
-                drop(state);
-                for gate in &active_gates {
-                    gate.kill_now();
-                }
-                state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.restoring.is_empty() && state.draining_ports.is_empty() {
+            loop {
+                let late_idle = {
+                    let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while !state.restoring.is_empty() || !state.draining_ports.is_empty() {
+                        let active_gates: Vec<_> = state
+                            .restoring
+                            .iter()
+                            .map(|r| Arc::clone(&r.gate))
+                            .collect();
+                        drop(state);
+                        for gate in &active_gates {
+                            gate.kill_now();
+                        }
+                        state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if state.restoring.is_empty() && state.draining_ports.is_empty() {
+                            break;
+                        }
+                        let (guard, _) = self
+                            .inner
+                            .wake
+                            .wait_timeout(state, Duration::from_millis(10))
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = guard;
+                    }
+                    let late = std::mem::take(&mut state.idle);
+                    for parked in &late {
+                        state.draining_ports.push(parked.slot.port());
+                    }
+                    late
+                };
+                if late_idle.is_empty() {
                     break;
                 }
-                let (guard, _) = self
-                    .inner
-                    .wake
-                    .wait_timeout(state, Duration::from_millis(10))
-                    .unwrap_or_else(|e| e.into_inner());
-                state = guard;
+                for parked in late_idle {
+                    destroy_tracked(&self.inner, parked.slot);
+                }
             }
-            drained.extend(std::mem::take(&mut state.idle));
-        }
-        for parked in drained {
-            drop_slot(parked.slot);
         }
         let handle = self
             .inner
@@ -669,6 +755,16 @@ impl WarmPool {
             );
         }
     }
+}
+
+fn destroy_tracked(inner: &Inner, slot: ParkedPayload) {
+    let port = slot.port();
+    slot.destroy();
+    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = state.draining_ports.iter().position(|&p| p == port) {
+        state.draining_ports.swap_remove(pos);
+    }
+    inner.wake.notify_all();
 }
 
 fn warm_wait_budget(now: Instant, until: Instant) -> Duration {
@@ -709,7 +805,7 @@ fn reap_loop(inner: Arc<Inner>) {
                 (expired, false)
             };
             for parked in &expired {
-                state.draining_ports.push(parked.slot.port.port);
+                state.draining_ports.push(parked.slot.port());
             }
             (expired, pressured)
         };
@@ -724,13 +820,7 @@ fn reap_loop(inner: Arc<Inner>) {
             );
         }
         for parked in expired {
-            let port = parked.slot.port.port;
-            drop_slot(parked.slot);
-            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = state.draining_ports.iter().position(|&p| p == port) {
-                state.draining_ports.swap_remove(pos);
-            }
-            inner.wake.notify_all();
+            destroy_tracked(&inner, parked.slot);
         }
     }
 }
@@ -1065,6 +1155,80 @@ mod tests {
         );
 
         pool.inner.state.lock().unwrap().restoring.clear();
+        pool.clear();
+    }
+
+    #[test]
+    fn evict_port_and_finish_restore_count_teardown_as_draining() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = WarmPool::new(tmp.path().join("warm"), 8, Restores::new(2));
+
+        // 1. evict_port on an idle slot must report draining_slots == 1 while
+        // destroying the VM, and wait for concurrent callers without self-deadlock.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        pool.inner.state.lock().unwrap().idle.push(ParkedSlot {
+            slot: ParkedPayload::Test {
+                port: 31001,
+                on_drop: Box::new(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }),
+            },
+            parked_at: Instant::now(),
+        });
+
+        let p1 = pool.clone();
+        let evicter = std::thread::spawn(move || p1.evict_port(31001));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let snap_evict = pool.metrics_snapshot();
+        assert_eq!(snap_evict.idle_slots, 0);
+        assert_eq!(
+            snap_evict.draining_slots, 1,
+            "evict_port teardown must be counted in draining_slots"
+        );
+        let _ = release_tx.send(());
+        evicter.join().unwrap();
+        assert_eq!(pool.metrics_snapshot().draining_slots, 0);
+
+        // 2. finish_restore on an evicted restore must transition restoring -> draining
+        // while destroying the VM rather than leaving restoring_slots == 1.
+        let gate = ResetKillGate::empty_for_test();
+        let (id, _permit) = pool
+            .reserve_restore_with_gate(31002, Arc::clone(&gate), false)
+            .unwrap();
+        gate.evicted.store(true, Ordering::SeqCst);
+
+        let (fin_entered_tx, fin_entered_rx) = std::sync::mpsc::channel();
+        let (fin_release_tx, fin_release_rx) = std::sync::mpsc::channel();
+        let p2 = pool.clone();
+        let finisher = std::thread::spawn(move || {
+            p2.finish_restore_payload(
+                id,
+                Some(ParkedPayload::Test {
+                    port: 31002,
+                    on_drop: Box::new(move || {
+                        let _ = fin_entered_tx.send(());
+                        let _ = fin_release_rx.recv();
+                    }),
+                }),
+            );
+        });
+        fin_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let snap_fin = pool.metrics_snapshot();
+        assert_eq!(
+            snap_fin.restoring_slots, 0,
+            "evicted finish_restore teardown must not count as restoring"
+        );
+        assert_eq!(
+            snap_fin.draining_slots, 1,
+            "evicted finish_restore teardown must count as draining"
+        );
+        let _ = fin_release_tx.send(());
+        finisher.join().unwrap();
+        assert_eq!(pool.metrics_snapshot().draining_slots, 0);
         pool.clear();
     }
 }
