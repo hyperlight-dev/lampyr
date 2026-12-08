@@ -34,13 +34,28 @@ import (
 )
 
 type fakeFiberClient struct {
-	mu       sync.Mutex
-	endpoint string
-	clones   int
-	released []string
+	mu          sync.Mutex
+	endpoint    string
+	clones      int
+	released    []string
+	cloneNotify chan struct{}
+	blockClone  chan struct{}
 }
 
-func (c *fakeFiberClient) Clone(_ context.Context, _, _ string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
+func (c *fakeFiberClient) Clone(ctx context.Context, _, _ string, _ time.Duration, _ []byte) (consumer.Fiber, error) {
+	if c.cloneNotify != nil {
+		select {
+		case c.cloneNotify <- struct{}{}:
+		default:
+		}
+	}
+	if c.blockClone != nil {
+		select {
+		case <-c.blockClone:
+		case <-ctx.Done():
+			return consumer.Fiber{}, ctx.Err()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clones++
@@ -1840,10 +1855,196 @@ func TestWave7CrossVisibilityCatchAllDisjointGroupsTrailingSlashAndEscapedPath(t
 	if string(escBody) != "root" {
 		t.Fatalf("escaped path /api%%2Fadmin matched %q, want root", escBody)
 	}
+
+	// 6. Wildcard propagation (* before *.example.com, both external and cross-visibility),
+	// per-host overflow predicate scoping, and h.BaseCtx cancellation unblocking both HTTP and WS acquisition.
+	wcRendered, err := RenderConfig(ConfigOptions{}, []RouteRule{
+		{
+			ID:         "star-first",
+			Group:      "default/wc",
+			Order:      1,
+			External:   true,
+			Hostnames:  []string{"*"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: "svc-a:80", Percent: 100}},
+		},
+		{
+			ID:         "subwc-second",
+			Group:      "default/wc",
+			Order:      2,
+			External:   true,
+			Hostnames:  []string{"*.example.com"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: "svc-b:80", Percent: 100}},
+		},
+		{
+			ID:         "priv-subwc-third",
+			Group:      "default/wc",
+			Order:      3,
+			External:   false,
+			Hostnames:  []string{"*.corp.internal"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: "svc-c:80", Percent: 100}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wcDoc map[string]any
+	if err := yaml.Unmarshal(wcRendered, &wcDoc); err != nil {
+		t.Fatal(err)
+	}
+	foundStarExact := false
+	foundStarIntExact := false
+	for _, rawRoute := range wcDoc["routes"].([]any) {
+		rm := rawRoute.(map[string]any)
+		switch rm["name"] {
+		case "o00000001-star-first-exact":
+			hosts, _ := rm["hostnames"].([]any)
+			if len(hosts) == 1 && hosts[0] == "*.example.com" {
+				foundStarExact = true
+			}
+		case "o00000001-star-first-int-exact":
+			hosts, _ := rm["hostnames"].([]any)
+			if len(hosts) == 1 && hosts[0] == "*.corp.internal" {
+				foundStarIntExact = true
+			}
+		}
+	}
+	if !foundStarExact || !foundStarIntExact {
+		t.Fatalf("expected star-first -exact ([*.example.com]) and -int-exact ([*.corp.internal]):\n%s", wcRendered)
+	}
+
+	overflowRules := make([]RouteRule, 0, 37)
+	overflowRules = append(overflowRules, RouteRule{
+		ID:         "a-broad",
+		Group:      "default/overflow",
+		Order:      1,
+		External:   true,
+		Hostnames:  []string{"a.example"},
+		PathPrefix: "/a",
+		Splits:     []WeightedSplit{{ServiceHost: "svc-a-broad:80", Percent: 100}},
+	})
+	for i := 1; i <= 34; i++ {
+		overflowRules = append(overflowRules, RouteRule{
+			ID:         fmt.Sprintf("a-h%02d", i),
+			Group:      "default/overflow",
+			Order:      i + 1,
+			External:   true,
+			Hostnames:  []string{"a.example"},
+			PathPrefix: "/a",
+			Headers:    map[string]string{fmt.Sprintf("X-H%02d", i): "1"},
+			Splits:     []WeightedSplit{{ServiceHost: "svc-a:80", Percent: 100}},
+		})
+	}
+	overflowRules = append(overflowRules, RouteRule{
+		ID:         "b-only",
+		Group:      "default/overflow",
+		Order:      36,
+		External:   true,
+		Hostnames:  []string{"b.example"},
+		PathPrefix: "/b",
+		Splits:     []WeightedSplit{{ServiceHost: "svc-b:80", Percent: 100}},
+	})
+	ovRendered, err := RenderConfig(ConfigOptions{}, overflowRules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(ovRendered), "ordered:a-broad,") {
+		t.Fatalf("expected overflow group to use ordered:a-broad,... dispatch:\n%s", ovRendered)
+	}
+	var ovDoc map[string]any
+	if err := yaml.Unmarshal(ovRendered, &ovDoc); err != nil {
+		t.Fatal(err)
+	}
+	bBucketCount := 0
+	for _, rawRoute := range ovDoc["routes"].([]any) {
+		rm := rawRoute.(map[string]any)
+		hosts, _ := rm["hostnames"].([]any)
+		hasB := false
+		for _, h := range hosts {
+			if h == "b.example" {
+				hasB = true
+			}
+		}
+		if !hasB {
+			continue
+		}
+		bBucketCount++
+		setHdr, _ := rm["policies"].(map[string]any)["requestHeaderModifier"].(map[string]any)["set"].(map[string]any)["x-lampyr-route-id"].(string)
+		if !strings.HasPrefix(setHdr, "ordered:a-broad,") {
+			t.Fatalf("overflow route %v header x-lampyr-route-id = %q, want ordered:a-broad,...:\n%s", rm["name"], setHdr, ovRendered)
+		}
+		sawBPath := false
+		for _, rawMatch := range rm["matches"].([]any) {
+			mm := rawMatch.(map[string]any)
+			pm, _ := mm["path"].(map[string]any)
+			rx, _ := pm["regex"].(string)
+			if strings.Contains(rx, "/a") {
+				t.Fatalf("overflow route %v for b.example leaked /a predicate %q:\n%s", rm["name"], rx, ovRendered)
+			}
+			if strings.Contains(rx, "/b") {
+				sawBPath = true
+			}
+		}
+		if !sawBPath {
+			t.Fatalf("overflow route %v for b.example missing /b predicate:\n%s", rm["name"], ovRendered)
+		}
+	}
+	if bBucketCount < 2 {
+		t.Fatalf("expected both internal and external overflow route buckets for b.example, got %d:\n%s", bBucketCount, ovRendered)
+	}
+
+	for _, upgradeCase := range []bool{false, true} {
+		blockRouter, blockFC := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		blockFC.cloneNotify = make(chan struct{}, 1)
+		blockFC.blockClone = make(chan struct{})
+		t.Cleanup(func() { close(blockFC.blockClone) })
+		blockTbl := NewTable()
+		blockTbl.Replace([]RouteRule{{
+			ID:       "block-clone",
+			External: true,
+			Splits:   []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+		}})
+		wshBaseCtx, cancelWshBase := context.WithCancel(context.Background())
+		blockSrv := httptest.NewServer(&WebSocketHandler{
+			Router:  blockRouter,
+			Table:   blockTbl,
+			BaseCtx: wshBaseCtx,
+		})
+		t.Cleanup(blockSrv.Close)
+
+		reqDone := make(chan int, 1)
+		go func(isUpgrade bool) {
+			r, _ := http.NewRequest(http.MethodGet, blockSrv.URL+"/", nil)
+			r.Header.Set("X-Lampyr-Route-Id", "block-clone")
+			if isUpgrade {
+				r.Header.Set("Connection", "Upgrade")
+				r.Header.Set("Upgrade", "websocket")
+			}
+			resp, doErr := http.DefaultClient.Do(r)
+			if doErr != nil {
+				reqDone <- -1
+				return
+			}
+			_ = resp.Body.Close()
+			reqDone <- resp.StatusCode
+		}(upgradeCase)
+		select {
+		case <-blockFC.cloneNotify:
+		case <-time.After(time.Second):
+			t.Fatalf("Clone was never entered (upgrade=%v)", upgradeCase)
+		}
+		cancelWshBase()
+		select {
+		case code := <-reqDone:
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("canceled BaseCtx during Clone (upgrade=%v) returned %d, want 503", upgradeCase, code)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("WebSocketHandler.ServeHTTP remained blocked in Clone (upgrade=%v) after BaseCtx cancellation", upgradeCase)
+		}
+	}
 }
-
-
-
-
-
-

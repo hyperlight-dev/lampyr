@@ -522,6 +522,13 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	hasCustomTransport := (useH2C && h.H2CTransport != nil) || (!useH2C && h.Transport != nil)
 
 	clientCtx := request.Context()
+	if h.BaseCtx != nil {
+		var cancelAcq context.CancelFunc
+		traceCtx, cancelAcq = context.WithCancel(traceCtx)
+		stopBaseAcq := context.AfterFunc(h.BaseCtx, cancelAcq)
+		defer stopBaseAcq()
+		defer cancelAcq()
+	}
 	acqCtx := fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout)
 	var (
 		lease   *fiberdintegration.Lease
