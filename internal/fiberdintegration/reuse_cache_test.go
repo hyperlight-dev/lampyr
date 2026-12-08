@@ -2120,22 +2120,24 @@ func TestMultiConcurrentReverifyAndLeaderCancelSingleFlight(t *testing.T) {
 				}
 			case 2:
 				// Wait until all 8 burst callers hold seats on the slot (3 in
-				// /burst8 via pooled connections, 1 leader here, 4 followers
-				// coalesced onto readyCh) before completing reverify.
+				// /burst8 via pooled connections and all 5 unpooled seats
+				// coalesced in flight.waiting) before completing reverify.
 				for ctx.Err() == nil {
 					router.mu.RLock()
 					pool := router.pools[poolKey]
 					router.mu.RUnlock()
-					var active int
+					var active, waiting int
 					if pool != nil {
 						pool.mu.Lock()
 						if len(pool.slots) == 1 {
 							active = pool.slots[0].active
+							if pool.slots[0].flight != nil {
+								waiting = pool.slots[0].flight.waiting
+							}
 						}
 						pool.mu.Unlock()
 					}
-					if active == 8 && burstInHandler.Load() == 3 {
-						time.Sleep(5 * time.Millisecond)
+					if active == 8 && waiting == 5 && burstInHandler.Load() == 3 {
 						return
 					}
 					time.Sleep(time.Millisecond)
