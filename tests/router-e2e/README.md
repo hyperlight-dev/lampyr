@@ -5,10 +5,16 @@ router's endpoint cache **on and off**.
 
 ## What they test
 
-| Scenario | Expected result |
-| --- | --- |
-| Revoke a grant during idle keep-alive, streaming, or WebSocket traffic | Existing relays close; later requests return 503. |
-| Rebind a dead helper's address to another app or revision | Original requests never reach the replacement. The original route recovers without restarting its home. |
+| Scenario | What it checks | Coverage |
+| --- | --- | --- |
+| Remove the grant | Idle keep-alive, stream, and WebSocket relays close; later requests return 503. | CI |
+| Kill the Fiber | The dead guest is not reused; a new instance restores the route. | CI, within endpoint replacement |
+| Replace its endpoint with another app or revision | No original request reaches the replacement; the original route recovers without restarting its home. | CI |
+| Replace the Pod | Routing recovers with the correct app and revision. | Earlier local experiment only |
+| Interrupt control traffic | Cached routing stops. Recovery was checked but failed in both cache modes. | Earlier local experiment only |
+
+The local-only experiments are not part of this committed suite.
+The diagram shows the endpoint-replacement case:
 
 ```mermaid
 sequenceDiagram
@@ -18,11 +24,11 @@ sequenceDiagram
     participant B as Replacement Fiber
     T->>R: Original route
     R->>A: Relay request
-    Note over A,B: Stop helper; rebind its old address to B
+    Note over A,B: Stop helper and rebind its old address to B
     T->>R: Original route again
     Note over R,B: No original request may reach B
     R-->>T: Correct original app or 503
-    Note over R,A: Release old address; require route recovery
+    Note over R,A: Release old address and require route recovery
 ```
 
 These are end-to-end checks, not proof that a particular cache branch ran.
