@@ -741,7 +741,7 @@ func (h *WebSocketHandler) lookupOrderedRule(orderedList string, request *http.R
 	if hostOnly, _, err := net.SplitHostPort(reqHost); err == nil {
 		reqHost = hostOnly
 	}
-	reqPath := request.URL.Path
+	reqPath := request.URL.EscapedPath()
 	if reqPath == "" {
 		reqPath = "/"
 	}
@@ -760,7 +760,7 @@ func (h *WebSocketHandler) lookupOrderedRule(orderedList string, request *http.R
 		if !ruleHostMatchesRequest(cand.Hostnames, reqHost) {
 			continue
 		}
-		if !hasSegmentPrefix(normalizeRulePath(cand.PathPrefix), reqPath) {
+		if !hasLiteralPrefix(normalizeRulePath(cand.PathPrefix), reqPath) {
 			continue
 		}
 		headersMatch := true
