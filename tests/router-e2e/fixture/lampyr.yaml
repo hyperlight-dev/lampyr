@@ -1,0 +1,13 @@
+apiVersion: lampyr.dev/v1alpha1
+kind: Project
+name: connection-probe
+runtime: nodejs
+application:
+  type: standalone
+  command: /app/server.js
+execution:
+  mode: reuse
+  idleTimeout: 120s
+resources:
+  memory: 768Mi
+  cpu: 10m
