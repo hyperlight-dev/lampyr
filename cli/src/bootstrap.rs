@@ -3232,11 +3232,11 @@ metadata: {name: lampyr-grant-homes, namespace: default}
                 "conditions":[{"type":"Ready","status":"True"}]
             }
         })];
-        let certificate = |issuer: &str, observed: i64| {
+        let certificate = |host: &str, issuer: &str, observed: i64| {
             json!({
                 "metadata":{"generation":2},
                 "spec":{
-                    "dnsNames":["api.customer.example"],
+                    "dnsNames":[host],
                     "issuerRef":{
                         "name":issuer,
                         "kind":"ClusterIssuer",
@@ -3255,17 +3255,29 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         };
         assert!(external_services_have_tls(
             &services,
-            &[certificate("selected", 2)],
+            &[certificate("api.customer.example", "selected", 2)],
             &issuer_ref
         ));
         assert!(!external_services_have_tls(
             &services,
-            &[certificate("previous", 2)],
+            &[certificate("api.customer.example", "previous", 2)],
             &issuer_ref
         ));
         assert!(!external_services_have_tls(
             &services,
-            &[certificate("selected", 1)],
+            &[certificate("api.customer.example", "selected", 1)],
+            &issuer_ref
+        ));
+        let previous_domain = vec![json!({
+            "metadata":{"name":"app","namespace":"default"},
+            "status":{
+                "url":"https://api.previous.example",
+                "conditions":[{"type":"Ready","status":"True"}]
+            }
+        })];
+        assert!(!external_services_have_tls(
+            &previous_domain,
+            &[certificate("api.previous.example", "selected", 2)],
             &issuer_ref
         ));
     }
