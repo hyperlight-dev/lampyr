@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+package agentgateway
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	grpccodes "google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+)
+
+// ExtProcServer implements Envoy's ExternalProcessor gRPC service for
+// agentgateway, acquiring a Fiber endpoint before upstream dial and releasing
+// or returning the Fiber slot when the HTTP response or stream ends.
+type ExtProcServer struct {
+	extprocv3.UnimplementedExternalProcessorServer
+	Router  *fiberdintegration.Router
+	Table   *Table
+	BaseCtx context.Context
+}
+
+func headerVal(hv *corev3.HeaderValue) string {
+	if len(hv.RawValue) > 0 {
+		return string(hv.RawValue)
+	}
+	return hv.Value
+}
+
+func headerOption(key, value string) *corev3.HeaderValueOption {
+	return &corev3.HeaderValueOption{
+		Header: &corev3.HeaderValue{
+			Key:      strings.ToLower(key),
+			RawValue: []byte(value),
+		},
+		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+	}
+}
+
+func extractRouteID(req *extprocv3.ProcessingRequest) string {
+	meta := req.GetMetadataContext()
+	if meta == nil {
+		return ""
+	}
+	ns, ok := meta.FilterMetadata["lampyr.route"]
+	if !ok || ns == nil {
+		return ""
+	}
+	field, ok := ns.Fields["id"]
+	if !ok || field == nil {
+		return ""
+	}
+	return field.GetStringValue()
+}
+
+func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
+	setHeaders := []*corev3.HeaderValueOption{
+		headerOption("content-type", "text/plain; charset=utf-8"),
+		headerOption("x-content-type-options", "nosniff"),
+	}
+	if retryAfter != "" {
+		setHeaders = append(setHeaders, headerOption("retry-after", retryAfter))
+	}
+	setHeaders = append(setHeaders, extra...)
+	return &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+			ImmediateResponse: &extprocv3.ImmediateResponse{
+				Status:  &typev3.HttpStatus{Code: typev3.StatusCode(status)},
+				Headers: &extprocv3.HeaderMutation{SetHeaders: setHeaders},
+				Body:    []byte(body),
+			},
+		},
+	}
+}
+
+func sortedHeaderKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+type extProcRecv struct {
+	msg *extprocv3.ProcessingRequest
+	err error
+}
+
+func cancelOutcome(lease *fiberdintegration.Lease) fiberdintegration.LeaseOutcome {
+	if lease.AllowConcurrent {
+		return fiberdintegration.LeaseClientCanceled
+	}
+	return fiberdintegration.LeaseDestroySlot
+}
+
+func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer) error {
+	reqCtx := stream.Context()
+	if s.BaseCtx != nil {
+		merged, cancel := context.WithCancel(reqCtx)
+		stop := context.AfterFunc(s.BaseCtx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+		reqCtx = merged
+	}
+
+	first, err := stream.Recv()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	reqHeaders := first.GetRequestHeaders()
+	if reqHeaders == nil {
+		return nil
+	}
+
+	if s.Table == nil || s.Router == nil {
+		return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Route is not ready\n", ""))
+	}
+
+	var method, path, origHost string
+	if hm := reqHeaders.GetHeaders(); hm != nil {
+		for _, hv := range hm.Headers {
+			switch strings.ToLower(hv.Key) {
+			case ":method":
+				method = headerVal(hv)
+			case ":path":
+				path = headerVal(hv)
+			case "k-original-host":
+				origHost = headerVal(hv)
+			}
+		}
+	}
+	if method == "" {
+		method = http.MethodGet
+	}
+	if path == "" {
+		path = "/"
+	}
+
+	routeID := extractRouteID(first)
+	if routeID == "" {
+		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
+	}
+	rule, ok := s.Table.Lookup(routeID)
+	if !ok {
+		return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Route is not ready\n", ""))
+	}
+	split, ok := rule.SelectSplit()
+	if !ok {
+		return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Route has no traffic split\n", ""))
+	}
+	if split.Namespace == "" || split.Revision == "" {
+		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Revision selection\n", ""))
+	}
+
+	lease, failure := s.Router.BeginAcquisition(reqCtx, split.Namespace, split.Revision, method, path)
+	if failure != nil {
+		return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+	}
+
+	recordedStatus := http.StatusBadGateway
+	outcome := fiberdintegration.LeaseUpstreamFailed
+	defer func() {
+		lease.Finish(recordedStatus, outcome)
+	}()
+
+	dynMeta := &structpb.Struct{
+		Fields: map[string]*structpb.Value{
+			"fiberTarget": structpb.NewStringValue(lease.EndpointHostPort),
+		},
+	}
+
+	var setReq []*corev3.HeaderValueOption
+	for _, k := range sortedHeaderKeys(rule.Append) {
+		v := rule.Append[k]
+		lk := strings.ToLower(k)
+		if lk == "knative-serving-namespace" || lk == "knative-serving-revision" || lk == "k-original-host" || lk == "x-lampyr-route-id" {
+			if lk == "k-original-host" {
+				origHost = v
+			}
+			continue
+		}
+		setReq = append(setReq, headerOption(k, v))
+	}
+	for _, k := range sortedHeaderKeys(split.AppendHeaders) {
+		v := split.AppendHeaders[k]
+		lk := strings.ToLower(k)
+		if lk == "knative-serving-namespace" || lk == "knative-serving-revision" || lk == "k-original-host" || lk == "x-lampyr-route-id" {
+			if lk == "k-original-host" {
+				origHost = v
+			}
+			continue
+		}
+		setReq = append(setReq, headerOption(k, v))
+	}
+	if origHost != "" {
+		setReq = append(setReq,
+			headerOption(":authority", origHost),
+			headerOption("x-forwarded-host", origHost),
+		)
+	}
+
+	reqMutation := &extprocv3.HeaderMutation{
+		RemoveHeaders: []string{
+			"knative-serving-namespace",
+			"knative-serving-revision",
+			"k-original-host",
+			"x-lampyr-route-id",
+		},
+		SetHeaders: setReq,
+	}
+
+	if err := stream.Send(&extprocv3.ProcessingResponse{
+		DynamicMetadata: dynMeta,
+		Response: &extprocv3.ProcessingResponse_RequestHeaders{
+			RequestHeaders: &extprocv3.HeadersResponse{
+				Response: &extprocv3.CommonResponse{
+					HeaderMutation: reqMutation,
+				},
+			},
+		},
+	}); err != nil {
+		if !time.Now().Before(lease.Deadline) {
+			recordedStatus = http.StatusGatewayTimeout
+			outcome = fiberdintegration.LeaseUpstreamFailed
+		} else if reqCtx.Err() != nil {
+			recordedStatus = 499
+			outcome = cancelOutcome(lease)
+		}
+		return err
+	}
+
+	cloneHeaders := []*corev3.HeaderValueOption{
+		headerOption("x-fiberd-clone-ms", strconv.FormatInt(lease.CloneMS, 10)),
+		headerOption("x-fiberd-clone", lease.CloneKind),
+	}
+
+	return s.awaitResponse(stream, reqCtx, lease, cloneHeaders, &recordedStatus, &outcome)
+}
+
+func (s *ExtProcServer) awaitResponse(
+	stream extprocv3.ExternalProcessor_ProcessServer,
+	reqCtx context.Context,
+	lease *fiberdintegration.Lease,
+	cloneHeaders []*corev3.HeaderValueOption,
+	recordedStatus *int,
+	outcome *fiberdintegration.LeaseOutcome,
+) error {
+	recvCh := make(chan extProcRecv, 1)
+	stopRecv := make(chan struct{})
+	defer close(stopRecv)
+	go func() {
+		for {
+			m, rerr := stream.Recv()
+			select {
+			case recvCh <- extProcRecv{msg: m, err: rerr}:
+			case <-stopRecv:
+				return
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	deadlineTimer := time.NewTimer(max(time.Until(lease.Deadline), 0))
+	defer deadlineTimer.Stop()
+
+	timeoutOutcome := fiberdintegration.LeaseDestroySlot
+	if lease.AllowConcurrent {
+		timeoutOutcome = fiberdintegration.LeaseUpstreamFailed
+	}
+
+	for {
+		var msg *extprocv3.ProcessingRequest
+		select {
+		case <-deadlineTimer.C:
+			*recordedStatus = http.StatusGatewayTimeout
+			*outcome = timeoutOutcome
+			_ = stream.Send(immediateError(
+				http.StatusGatewayTimeout,
+				"the Revision's timeout passed before its Fiber answered\n",
+				"",
+				cloneHeaders...,
+			))
+			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
+		case <-reqCtx.Done():
+			if !time.Now().Before(lease.Deadline) {
+				*recordedStatus = http.StatusGatewayTimeout
+				*outcome = timeoutOutcome
+			} else {
+				*recordedStatus = 499
+				*outcome = cancelOutcome(lease)
+			}
+			return reqCtx.Err()
+		case res := <-recvCh:
+			if res.err != nil {
+				if !time.Now().Before(lease.Deadline) {
+					*recordedStatus = http.StatusGatewayTimeout
+					*outcome = timeoutOutcome
+				} else if reqCtx.Err() != nil {
+					*recordedStatus = 499
+					*outcome = cancelOutcome(lease)
+				} else if !lease.AllowConcurrent {
+					*recordedStatus = http.StatusBadGateway
+					*outcome = fiberdintegration.LeaseDestroySlot
+				} else if errors.Is(res.err, io.EOF) && !lease.Cached() {
+					*recordedStatus = 499
+					*outcome = fiberdintegration.LeaseClientCanceled
+				} else {
+					*recordedStatus = http.StatusBadGateway
+					*outcome = fiberdintegration.LeaseUpstreamFailed
+				}
+				return nil
+			}
+			msg = res.msg
+		}
+		respHeaders := msg.GetResponseHeaders()
+		if respHeaders == nil {
+			continue
+		}
+
+		status := http.StatusOK
+		if hm := respHeaders.GetHeaders(); hm != nil {
+			for _, hv := range hm.Headers {
+				if strings.EqualFold(hv.Key, ":status") {
+					if parsed, parseErr := strconv.Atoi(headerVal(hv)); parseErr == nil {
+						status = parsed
+					}
+				}
+			}
+		}
+
+		*recordedStatus = status
+		respMutation := &extprocv3.HeaderMutation{
+			SetHeaders: cloneHeaders,
+		}
+
+		if respHeaders.GetEndOfStream() {
+			err := stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+					ResponseHeaders: &extprocv3.HeadersResponse{
+						Response: &extprocv3.CommonResponse{
+							HeaderMutation: respMutation,
+						},
+					},
+				},
+			})
+			if err != nil {
+				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+					*recordedStatus = 499
+					*outcome = cancelOutcome(lease)
+				} else {
+					*outcome = fiberdintegration.LeaseUpstreamFailed
+				}
+				return err
+			}
+			*outcome = fiberdintegration.LeaseOK
+			return nil
+		}
+
+		if err := stream.Send(&extprocv3.ProcessingResponse{
+			ModeOverride: &filterextprocv3.ProcessingMode{
+				ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
+				RequestTrailerMode:  filterextprocv3.ProcessingMode_SKIP,
+				ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
+			},
+			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{
+						HeaderMutation: respMutation,
+					},
+				},
+			},
+		}); err != nil {
+			if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+				*recordedStatus = 499
+				*outcome = cancelOutcome(lease)
+			} else {
+				*outcome = fiberdintegration.LeaseUpstreamFailed
+			}
+			return err
+		}
+
+		return s.drainStreamedBodyWithChan(stream, reqCtx, lease, deadlineTimer, recvCh, recordedStatus, outcome)
+	}
+}
+
+func (s *ExtProcServer) drainStreamedBodyWithChan(
+	stream extprocv3.ExternalProcessor_ProcessServer,
+	reqCtx context.Context,
+	lease *fiberdintegration.Lease,
+	deadlineTimer *time.Timer,
+	recvCh <-chan extProcRecv,
+	recordedStatus *int,
+	outcome *fiberdintegration.LeaseOutcome,
+) error {
+	timeoutOutcome := fiberdintegration.LeaseDestroySlot
+	if lease.AllowConcurrent {
+		timeoutOutcome = fiberdintegration.LeaseUpstreamFailed
+	}
+	for {
+		var chunkMsg *extprocv3.ProcessingRequest
+		select {
+		case <-deadlineTimer.C:
+			*recordedStatus = http.StatusGatewayTimeout
+			*outcome = timeoutOutcome
+			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
+		case <-reqCtx.Done():
+			if !time.Now().Before(lease.Deadline) {
+				*recordedStatus = http.StatusGatewayTimeout
+				*outcome = timeoutOutcome
+			} else {
+				*recordedStatus = 499
+				*outcome = cancelOutcome(lease)
+			}
+			return reqCtx.Err()
+		case res := <-recvCh:
+			if res.err != nil {
+				if !time.Now().Before(lease.Deadline) {
+					*recordedStatus = http.StatusGatewayTimeout
+					*outcome = timeoutOutcome
+				} else if reqCtx.Err() != nil {
+					*recordedStatus = 499
+					*outcome = cancelOutcome(lease)
+				} else if !lease.AllowConcurrent {
+					*recordedStatus = http.StatusBadGateway
+					*outcome = fiberdintegration.LeaseDestroySlot
+				} else if errors.Is(res.err, io.EOF) {
+					*recordedStatus = 499
+					*outcome = fiberdintegration.LeaseClientCanceled
+				} else {
+					*recordedStatus = http.StatusBadGateway
+					*outcome = fiberdintegration.LeaseUpstreamFailed
+				}
+				return nil
+			}
+			chunkMsg = res.msg
+		}
+		if body := chunkMsg.GetResponseBody(); body != nil {
+			eos := body.EndOfStream
+			if sendErr := stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_ResponseBody{
+					ResponseBody: &extprocv3.BodyResponse{
+						Response: &extprocv3.CommonResponse{
+							BodyMutation: &extprocv3.BodyMutation{
+								Mutation: &extprocv3.BodyMutation_StreamedResponse{
+									StreamedResponse: &extprocv3.StreamedBodyResponse{
+										Body:        body.Body,
+										EndOfStream: eos,
+									},
+								},
+							},
+						},
+					},
+				},
+			}); sendErr != nil {
+				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+					*recordedStatus = 499
+					*outcome = cancelOutcome(lease)
+				} else {
+					*outcome = fiberdintegration.LeaseUpstreamFailed
+				}
+				return sendErr
+			}
+			if eos {
+				*outcome = fiberdintegration.LeaseOK
+				return nil
+			}
+		} else if trailers := chunkMsg.GetResponseTrailers(); trailers != nil {
+			if sendErr := stream.Send(&extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_ResponseTrailers{
+					ResponseTrailers: &extprocv3.TrailersResponse{},
+				},
+			}); sendErr != nil {
+				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+					*recordedStatus = 499
+					*outcome = cancelOutcome(lease)
+				} else {
+					*outcome = fiberdintegration.LeaseUpstreamFailed
+				}
+				return sendErr
+			}
+			*outcome = fiberdintegration.LeaseOK
+			return nil
+		}
+	}
+}
