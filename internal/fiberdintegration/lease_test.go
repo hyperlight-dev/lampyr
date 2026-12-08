@@ -422,9 +422,13 @@ func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
 		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
 		live:              true,
 	}
+	var reverifySawSpan atomic.Bool
 	gated := &gatedCloneHome{
 		watchedCountingHome: baseHome,
 		onClone: func(ctx context.Context) {
+			if trace.SpanFromContext(ctx).SpanContext().IsValid() {
+				reverifySawSpan.Store(true)
+			}
 			if blockNext.CompareAndSwap(true, false) {
 				close(revEntered)
 				select {
@@ -462,6 +466,7 @@ func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
 	if fail != nil {
 		t.Fatal(fail)
 	}
+	defer l1.Finish(http.StatusOK, LeaseOK)
 	// Verify idleOnly pool miss helper rejects unpooled cached dial before Reverify,
 	// and WithFiberPoolContext(..., false) clears idleOnly on a derived context.
 	missCtx := WithFiberPoolContext(l1.Context(), l1.FiberID, true)
@@ -473,9 +478,13 @@ func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
 	if _, rtErr := router.HTTP1Transport().RoundTrip(missReq); !IsCachedPoolMiss(rtErr) || wasRead() {
 		t.Fatalf("idleOnly RoundTrip err = %v wasRead=%v, want IsCachedPoolMiss", rtErr, wasRead())
 	}
+	reverifySawSpan.Store(false)
 	revSnap1, revFail := l1.Reverify(context.Background())
 	if revFail != nil {
 		t.Fatalf("initial Reverify failed: %+v", revFail)
+	}
+	if !reverifySawSpan.Load() {
+		t.Fatal("Reverify dropped acquisition trace span from Clone context")
 	}
 	retryCtx := WithFiberPoolContext(missCtx, revSnap1.FiberID, false)
 	retryReq, err := http.NewRequestWithContext(retryCtx, http.MethodGet, "http://"+revSnap1.EndpointHostPort+"/probe", nil)
