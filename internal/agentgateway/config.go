@@ -39,6 +39,7 @@ type WeightedSplit struct {
 	Revision      string
 	ServiceHost   string
 	H2C           bool
+	Reuse         bool
 	Percent       int
 	AppendHeaders map[string]string
 }
@@ -199,7 +200,7 @@ func StableRouteID(kind, namespace, name string, rule RouteRule) string {
 	writeSortedMap(h, "m", rule.Headers)
 	writeSortedMap(h, "a", rule.Append)
 	for _, split := range rule.Splits {
-		_, _ = fmt.Fprintf(h, "s:%s\x00%s\x00%s\x00%t:%d\x00", split.Namespace, split.Revision, split.ServiceHost, split.H2C, split.Percent)
+		_, _ = fmt.Fprintf(h, "s:%s\x00%s\x00%s\x00%t\x00%t:%d\x00", split.Namespace, split.Revision, split.ServiceHost, split.H2C, split.Reuse, split.Percent)
 		writeSortedMap(h, "sa", split.AppendHeaders)
 	}
 	sum := hex.EncodeToString(h.Sum(nil))[:20]
@@ -444,6 +445,49 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				}
 				activeSplits = append(activeSplits, split)
 			}
+			hasSvcH2C := rule.H2C
+			for _, split := range activeSplits {
+				if split.H2C {
+					hasSvcH2C = true
+				}
+			}
+			if hasSvcH2C {
+				wsHeaders := slices.Clone(baseHeaders)
+				wsHeaders = append(wsHeaders, map[string]any{
+					"name":  "Upgrade",
+					"value": map[string]any{"regex": "(?i)^websocket$"},
+				})
+				wsPolicies := map[string]any{
+					"requestHeaderModifier": map[string]any{
+						"set": map[string]string{
+							"x-lampyr-route-id": rule.ID,
+						},
+					},
+				}
+				if rule.RewriteHost != "" {
+					wsPolicies["urlRewrite"] = map[string]any{
+						"authority": map[string]any{"full": rule.RewriteHost},
+					}
+				}
+				wsRoute := map[string]any{
+					"name":     rule.ID + "-ws",
+					"gateways": attached,
+					"matches": []any{map[string]any{
+						"path":    map[string]any{"pathPrefix": pathPrefix},
+						"headers": wsHeaders,
+					}},
+					"policies": wsPolicies,
+					"backends": []any{map[string]any{
+						"weight": 1,
+						"host":   opts.WebSocketAddr,
+					}},
+				}
+				if len(rule.Hostnames) > 0 {
+					wsRoute["hostnames"] = rule.Hostnames
+				}
+				routes = append(routes, wsRoute)
+			}
+
 			svcHeaders := map[string]string{}
 			for k, v := range rule.Append {
 				svcHeaders[k] = v
@@ -459,20 +503,39 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				if w <= 0 {
 					w = 1
 				}
-				be := map[string]any{
-					"weight": w,
-					"host":   split.ServiceHost,
+				httpPol := map[string]any{}
+				if split.H2C || rule.H2C {
+					httpPol["version"] = "HTTP/2.0"
+				} else {
+					httpPol["version"] = "HTTP/1.1"
+				}
+				if rule.Timeout > 0 {
+					httpPol["requestTimeout"] = fmt.Sprintf("%ds", max(int(rule.Timeout.Seconds()), 1))
+				}
+				bePolicies := map[string]any{
+					"http": httpPol,
 				}
 				if len(activeSplits) > 1 && len(split.AppendHeaders) > 0 {
-					be["policies"] = map[string]any{
-						"requestHeaderModifier": map[string]any{
-							"set": split.AppendHeaders,
-						},
+					bePolicies["requestHeaderModifier"] = map[string]any{
+						"set": split.AppendHeaders,
 					}
+				}
+				be := map[string]any{
+					"weight":   w,
+					"host":     split.ServiceHost,
+					"policies": bePolicies,
 				}
 				svcBackends = append(svcBackends, be)
 			}
-			svcPolicies := map[string]any{}
+			svcPolicies := map[string]any{
+				"transformations": map[string]any{
+					"response": map[string]any{
+						"set": map[string]string{
+							":status": `default(proxy.error.reason, "") == "UpstreamFailure" && response.code == 503 ? 502 : response.code`,
+						},
+					},
+				},
+			}
 			if rule.RewriteHost != "" {
 				svcPolicies["urlRewrite"] = map[string]any{
 					"authority": map[string]any{"full": rule.RewriteHost},
@@ -487,10 +550,8 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 				"name":     rule.ID,
 				"gateways": attached,
 				"matches":  []any{matchEntry},
+				"policies": svcPolicies,
 				"backends": svcBackends,
-			}
-			if len(svcPolicies) > 0 {
-				svcRoute["policies"] = svcPolicies
 			}
 			if len(rule.Hostnames) > 0 {
 				svcRoute["hostnames"] = rule.Hostnames
@@ -538,14 +599,18 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 		hasH1 := false
 		hasH2C := false
+		hasReuse := false
 		for _, split := range rule.Splits {
 			if split.H2C {
 				hasH2C = true
 			} else {
 				hasH1 = true
 			}
+			if split.Reuse {
+				hasReuse = true
+			}
 		}
-		mixedProtocols := (hasH1 && hasH2C) || (hasService && hasFiber)
+		useLocalProxy := (hasH1 && hasH2C) || (hasService && hasFiber) || hasReuse
 
 		matchEntry := map[string]any{
 			"path": map[string]any{"pathPrefix": pathPrefix},
@@ -554,9 +619,11 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			matchEntry["headers"] = baseHeaders
 		}
 
-		if mixedProtocols {
-			// A single route mixing HTTP/1.1 and h2c Revision splits selects the
-			// per-split protocol in WebSocketHandler's local HTTP/h2c proxy.
+		if useLocalProxy {
+			// Routes mixing HTTP/1.1 + h2c splits, mixing Service + Fiber splits,
+			// or targeting reuse Revisions forward through WebSocketHandler's local
+			// proxy so per-split protocol selection and FiberID-keyed idle-only
+			// connection pooling + Reverify on pool miss are enforced.
 			mixedPolicies := map[string]any{
 				"requestHeaderModifier": map[string]any{
 					"set": map[string]string{
@@ -629,15 +696,15 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 		}
 		if rule.H2C || (hasH2C && !hasH1) {
 			httpPolicy["version"] = "HTTP/2.0"
+		} else {
+			httpPolicy["version"] = "HTTP/1.1"
 		}
 		backendEntry := map[string]any{
 			"weight": 1,
 			"dynamic": map[string]any{
 				"target": "extproc.fiberTarget",
 			},
-		}
-		if len(httpPolicy) > 0 {
-			backendEntry["policies"] = map[string]any{"http": httpPolicy}
+			"policies": map[string]any{"http": httpPolicy},
 		}
 
 		httpRoute := map[string]any{
