@@ -17,6 +17,10 @@ import (
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestLeaseLifecycleAndCachedReuseMetrics(t *testing.T) {
@@ -137,9 +141,9 @@ func TestLeaseLifecycleAndCachedReuseMetrics(t *testing.T) {
 	if !missLease.Cached() {
 		t.Fatal("expected Cached()=true on warm reuse lease")
 	}
-	verifiedHP, revFail := missLease.Reverify(context.Background())
-	if revFail != nil || verifiedHP == "" {
-		t.Fatalf("Lease.Reverify failed: hp=%q fail=%+v", verifiedHP, revFail)
+	verifiedSnap, revFail := missLease.Reverify(context.Background())
+	if revFail != nil || verifiedSnap.EndpointHostPort == "" {
+		t.Fatalf("Lease.Reverify failed: snap=%+v fail=%+v", verifiedSnap, revFail)
 	}
 	if missLease.Cached() {
 		t.Fatal("expected Cached()=false after Reverify")
@@ -397,3 +401,153 @@ func TestProbeHandlerReadinessAndProxyRejection(t *testing.T) {
 		t.Fatalf("NewRouter(homes, \"\") /readyz = %d before initial sync, want 503", ctrlRec.Code)
 	}
 }
+
+func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
+	spanRecorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spanRecorder))
+	prevTP := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		_ = tp.Shutdown(context.Background())
+	})
+
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	revEntered := make(chan struct{})
+	releaseRev := make(chan struct{})
+	var blockNext atomic.Bool
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	gated := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			if blockNext.CompareAndSwap(true, false) {
+				close(revEntered)
+				select {
+				case <-releaseRev:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+	router.homes = testHomeResolver{client: gated}
+
+	// Warm slot so subsequent BeginAcquisition returns a cached Lease.
+	warm, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/warm")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	// Verify SpanKindServer on lampyr.router.request.
+	var foundServerSpan bool
+	for _, sp := range spanRecorder.Ended() {
+		if sp.Name() == "lampyr.router.request" {
+			foundServerSpan = true
+			if sp.SpanKind() != trace.SpanKindServer {
+				t.Fatalf("lampyr.router.request SpanKind = %v, want SpanKindServer", sp.SpanKind())
+			}
+		}
+	}
+	if !foundServerSpan {
+		t.Fatal("missing lampyr.router.request span")
+	}
+
+	// 1. After Reverify succeeds and Finish runs, calling Reverify again must fail.
+	l1, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/post-finish")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	// Verify idleOnly pool miss helper rejects unpooled cached dial before Reverify,
+	// and WithFiberPoolContext(..., false) clears idleOnly on a derived context.
+	missCtx := WithFiberPoolContext(l1.Context(), l1.FiberID, true)
+	guardedBody, wasRead := NewVerifyBodyGuard(http.NoBody)
+	missReq, err := http.NewRequestWithContext(missCtx, http.MethodGet, "http://"+l1.EndpointHostPort+"/probe", guardedBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rtErr := router.HTTP1Transport().RoundTrip(missReq); !IsCachedPoolMiss(rtErr) || wasRead() {
+		t.Fatalf("idleOnly RoundTrip err = %v wasRead=%v, want IsCachedPoolMiss", rtErr, wasRead())
+	}
+	revSnap1, revFail := l1.Reverify(context.Background())
+	if revFail != nil {
+		t.Fatalf("initial Reverify failed: %+v", revFail)
+	}
+	retryCtx := WithFiberPoolContext(missCtx, revSnap1.FiberID, false)
+	retryReq, err := http.NewRequestWithContext(retryCtx, http.MethodGet, "http://"+revSnap1.EndpointHostPort+"/probe", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retryResp, rtErr := router.HTTP1Transport().RoundTrip(retryReq)
+	if rtErr != nil {
+		t.Fatalf("RoundTrip after clearing idleOnly failed: %v", rtErr)
+	}
+	_ = retryResp.Body.Close()
+	l1.Finish(http.StatusOK, LeaseOK)
+	if _, postFail := l1.Reverify(context.Background()); postFail == nil {
+		t.Fatal("Reverify after Finish succeeded on a finished Lease")
+	}
+
+	// 2. Evict session in fake client so Reverify creates a replacement Fiber
+	// (Kind=CREATE, new ID/Endpoint) and verify stage proxy -> acquire -> proxy.
+	client.mu.Lock()
+	clear(client.sessions)
+	client.mu.Unlock()
+
+	l2, fail := router.BeginAcquisition(context.Background(), revision.Namespace, revision.Revision, http.MethodGet, "/stage-and-meta")
+	if fail != nil {
+		t.Fatal(fail)
+	}
+	origID := l2.FiberID
+	origHost := l2.EndpointHostPort
+	blockNext.Store(true)
+	type revOut struct {
+		snap ReverifiedLease
+		fail *AcquireFailure
+	}
+	revCh := make(chan revOut, 1)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		s, rf := l2.Reverify(context.Background())
+		revCh <- revOut{snap: s, fail: rf}
+	}()
+	<-revEntered
+	if !l2.Cached() {
+		close(releaseRev)
+		t.Fatal("Cached() turned false while Reverify was still in flight")
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "acquire")); got != 1 {
+		close(releaseRev)
+		t.Fatalf("requests_in_flight{stage=acquire} during Reverify = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 0 {
+		close(releaseRev)
+		t.Fatalf("requests_in_flight{stage=proxy} during Reverify = %v, want 0", got)
+	}
+	close(releaseRev)
+	out := <-revCh
+	if out.fail != nil {
+		l2.Finish(http.StatusBadGateway, LeaseDestroySlot)
+		t.Fatalf("Reverify failed: %+v", out.fail)
+	}
+	if out.snap.FiberID == "" || out.snap.FiberID == origID || out.snap.EndpointHostPort == "" || out.snap.EndpointHostPort == origHost || out.snap.CloneKind != consumer.Create.String() {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("Reverify snapshot = %+v, want new FiberID (!=%s), new host (!=%s), Kind=CREATE", out.snap, origID, origHost)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 1 {
+		l2.Finish(http.StatusOK, LeaseOK)
+		t.Fatalf("requests_in_flight{stage=proxy} after Reverify = %v, want 1", got)
+	}
+	l2.Finish(http.StatusOK, LeaseOK)
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "proxy")); got != 0 {
+		t.Fatalf("requests_in_flight{stage=proxy} after Finish = %v, want 0", got)
+	}
+	if got := testutil.ToFloat64(requestsInFlight.WithLabelValues(revision.Namespace, revision.Revision, "acquire")); got != 0 {
+		t.Fatalf("requests_in_flight{stage=acquire} after Finish = %v, want 0", got)
+	}
+}
+

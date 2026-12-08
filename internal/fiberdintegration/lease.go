@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -21,6 +22,16 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// ReverifiedLease holds the verified endpoint, Fiber identity, Clone kind, and
+// acquisition duration returned by Lease.Reverify without mutating exported
+// Lease fields.
+type ReverifiedLease struct {
+	EndpointHostPort string
+	FiberID          string
+	CloneKind        string
+	CloneMS          int64
+}
+
 // Lease holds one acquired Fiber endpoint for an external data plane (such as
 // agentgateway) until the HTTP response, stream, or WebSocket finishes.
 type Lease struct {
@@ -32,33 +43,57 @@ type Lease struct {
 	Deadline         time.Time
 	AllowConcurrent  bool
 
-	once               sync.Once
-	mu                 sync.Mutex
-	finished           bool
-	switched           bool
-	wsStarted          time.Time
-	reverifyDone       chan struct{}
-	reverifiedHostPort string
-	reverifyFailure    *AcquireFailure
-	acquireRecorded    sync.Once
-	acquireSpan        trace.Span
-	received           time.Time
-	started            time.Time
-	acqStart           time.Time
-	initAcquired       time.Duration
-	namespace          string
-	revision           string
-	metric             RequestMetric
-	metrics            revisionMetrics
-	router             *Router
-	finishSlot         func(LeaseOutcome)
-	reverifyFn         reverifyFunc
-	onRetry            func(string)
-	recordReuseCache   func(string)
-	cancelCtx          context.CancelFunc
-	clientCtx          context.Context
-	revCtx             context.Context
-	serverSpan         trace.Span
+	once             sync.Once
+	mu               sync.Mutex
+	finished         bool
+	switched         bool
+	wasCached        bool
+	stage            string
+	wsStarted        time.Time
+	reverifyDone     chan struct{}
+	reverified       ReverifiedLease
+	reverifyFailure  *AcquireFailure
+	acquireRecorded  sync.Once
+	acquireSpan      trace.Span
+	received         time.Time
+	started          time.Time
+	acqStart         time.Time
+	initAcquired     time.Duration
+	namespace        string
+	revision         string
+	metric           RequestMetric
+	metrics          revisionMetrics
+	router           *Router
+	finishSlot       func(LeaseOutcome)
+	reverifyFn       reverifyFunc
+	onRetry          func(string)
+	recordReuseCache func(string)
+	cancelCtx        context.CancelFunc
+	clientCtx        context.Context
+	revCtx           context.Context
+	spanCtx          context.Context
+	serverSpan       trace.Span
+}
+
+// Context returns the request context carrying this Lease's server span and
+// Revision deadline for upstream trace propagation.
+func (lease *Lease) Context() context.Context {
+	return lease.spanCtx
+}
+
+func (lease *Lease) transitionStage(next string) {
+	lease.mu.Lock()
+	if lease.finished || lease.stage == "" || lease.stage == next {
+		lease.mu.Unlock()
+		return
+	}
+	prev := lease.stage
+	lease.stage = next
+	lease.mu.Unlock()
+	lease.metrics.record(func() {
+		requestsInFlight.WithLabelValues(lease.namespace, lease.revision, prev).Dec()
+		requestsInFlight.WithLabelValues(lease.namespace, lease.revision, next).Inc()
+	})
 }
 
 func (lease *Lease) recordAcquireSuccess(fiberID, fiberKind string, dur time.Duration, endAt time.Time) {
@@ -97,48 +132,62 @@ func (lease *Lease) recordAcquireFailure(err error, dur time.Duration) {
 	})
 }
 
-// Cached reports whether this Lease's endpoint came from fiber-router's warm
-// reuse endpoint cache without a per-request Clone RPC. Callers that maintain a
-// FiberID-keyed connection pool may call Reverify on a pool miss before dialing
-// a new TCP connection.
+// Cached reports whether this Lease's initial EndpointHostPort came from
+// fiber-router's warm reuse endpoint cache and has not yet completed Reverify.
+// After Reverify succeeds, callers dialing a new connection MUST use the
+// ReverifiedLease snapshot returned by Reverify rather than Lease's immutable
+// initial EndpointHostPort/FiberID fields.
 func (lease *Lease) Cached() bool {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	return lease.reverifyFn != nil && lease.reverifyDone == nil
+	return lease.wasCached && lease.reverified.EndpointHostPort == ""
 }
 
 // Reverify synchronously verifies a cached reuse slot via Clone(ATTACH) and
-// returns the verified host:port without mutating exported Lease fields.
-func (lease *Lease) Reverify(ctx context.Context) (string, *AcquireFailure) {
+// returns an immutable ReverifiedLease snapshot without mutating exported Lease
+// fields.
+func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFailure) {
 	lease.mu.Lock()
+	if lease.finished {
+		lease.mu.Unlock()
+		return ReverifiedLease{}, &AcquireFailure{
+			Status: http.StatusServiceUnavailable,
+			Body:   "lease is already finished\n",
+		}
+	}
 	if lease.reverifyDone != nil {
 		done := lease.reverifyDone
 		lease.mu.Unlock()
 		select {
 		case <-done:
 			lease.mu.Lock()
-			hp, fail := lease.reverifiedHostPort, lease.reverifyFailure
+			finished := lease.finished
+			rev, fail := lease.reverified, lease.reverifyFailure
 			lease.mu.Unlock()
-			return hp, fail
+			if finished && fail == nil {
+				return ReverifiedLease{}, &AcquireFailure{
+					Status: http.StatusServiceUnavailable,
+					Body:   "lease is already finished\n",
+				}
+			}
+			return rev, fail
 		case <-ctx.Done():
-			return "", &AcquireFailure{
+			return ReverifiedLease{}, &AcquireFailure{
 				Status: http.StatusServiceUnavailable,
 				Body:   "no Fiber is available for this Revision\n",
 			}
 		}
 	}
-	if lease.finished {
-		lease.mu.Unlock()
-		return "", &AcquireFailure{
-			Status: http.StatusServiceUnavailable,
-			Body:   "lease is already finished\n",
-		}
-	}
 	fn := lease.reverifyFn
 	if fn == nil {
-		hp := lease.EndpointHostPort
+		snap := ReverifiedLease{
+			EndpointHostPort: lease.EndpointHostPort,
+			FiberID:          lease.FiberID,
+			CloneKind:        lease.CloneKind,
+			CloneMS:          lease.CloneMS,
+		}
 		lease.mu.Unlock()
-		return hp, nil
+		return snap, nil
 	}
 	done := make(chan struct{})
 	lease.reverifyDone = done
@@ -146,6 +195,7 @@ func (lease *Lease) Reverify(ctx context.Context) (string, *AcquireFailure) {
 	lease.mu.Unlock()
 
 	lease.recordReuseCache("reverify")
+	lease.transitionStage("acquire")
 	mergedCtx, cancelMerged := context.WithCancel(lease.revCtx)
 	stop := context.AfterFunc(ctx, cancelMerged)
 	reverified, keepRunning, err := fn(mergedCtx, lease.onRetry)
@@ -188,10 +238,10 @@ func (lease *Lease) Reverify(ctx context.Context) (string, *AcquireFailure) {
 		lease.mu.Lock()
 		lease.reverifyFailure = failure
 		lease.metric.CloneDuration = totalAcquired
-		lease.mu.Unlock()
 		close(done)
+		lease.mu.Unlock()
 		lease.Finish(recorded, outcome)
-		return "", failure
+		return ReverifiedLease{}, failure
 	}
 
 	target, parseErr := url.Parse(strings.Replace(reverified.Endpoint, "tcp://", "http://", 1))
@@ -206,21 +256,41 @@ func (lease *Lease) Reverify(ctx context.Context) (string, *AcquireFailure) {
 		lease.metric.CloneDuration = totalAcquired
 		lease.metric.FiberID = reverified.ID
 		lease.metric.FiberKind = reverified.Kind.String()
-		lease.mu.Unlock()
 		close(done)
+		lease.mu.Unlock()
 		lease.Finish(http.StatusBadGateway, LeaseDestroySlot)
-		return "", failure
+		return ReverifiedLease{}, failure
 	}
 
 	lease.recordAcquireSuccess(reverified.ID, reverified.Kind.String(), totalAcquired, time.Time{})
+	lease.transitionStage("proxy")
+	snap := ReverifiedLease{
+		EndpointHostPort: target.Host,
+		FiberID:          reverified.ID,
+		CloneKind:        reverified.Kind.String(),
+		CloneMS:          totalAcquired.Milliseconds(),
+	}
 	lease.mu.Lock()
-	lease.reverifiedHostPort = target.Host
+	if lease.finished {
+		failure := &AcquireFailure{
+			Status: http.StatusServiceUnavailable,
+			Body:   "lease is already finished\n",
+		}
+		lease.reverifyFailure = failure
+		lease.metric.CloneDuration = totalAcquired
+		lease.metric.FiberID = reverified.ID
+		lease.metric.FiberKind = reverified.Kind.String()
+		close(done)
+		lease.mu.Unlock()
+		return ReverifiedLease{}, failure
+	}
+	lease.reverified = snap
 	lease.metric.CloneDuration = totalAcquired
 	lease.metric.FiberID = reverified.ID
 	lease.metric.FiberKind = reverified.Kind.String()
-	lease.mu.Unlock()
 	close(done)
-	return target.Host, nil
+	lease.mu.Unlock()
+	return snap, nil
 }
 
 // OnWebSocketSwitch records that the leased connection upgraded to WebSocket.
@@ -259,6 +329,8 @@ func (lease *Lease) Finish(status int, outcome LeaseOutcome) {
 		lease.mu.Lock()
 		switched := lease.switched
 		wsStarted := lease.wsStarted
+		finalStage := lease.stage
+		lease.stage = ""
 		metricSnap := lease.metric
 		lease.mu.Unlock()
 
@@ -314,7 +386,9 @@ func (lease *Lease) Finish(status int, outcome LeaseOutcome) {
 		}
 
 		lease.metrics.record(func() {
-			requestsInFlight.WithLabelValues(lease.namespace, lease.revision, "proxy").Dec()
+			if finalStage != "" {
+				requestsInFlight.WithLabelValues(lease.namespace, lease.revision, finalStage).Dec()
+			}
 			if !lease.AllowConcurrent {
 				fibersBusy.WithLabelValues(lease.namespace, lease.revision).Dec()
 			}
@@ -351,16 +425,55 @@ type AcquireFailure struct {
 	RetryAfter string
 }
 
+// HTTP1Transport returns the router's FiberID-keyed HTTP/1.1 transport with
+// idle-only dial enforcement and OpenTelemetry client tracing.
+func (router *Router) HTTP1Transport() http.RoundTripper {
+	return router.transport
+}
+
+// H2CTransport returns the router's FiberID-keyed cleartext HTTP/2 transport
+// with idle-only dial enforcement and OpenTelemetry client tracing.
+func (router *Router) H2CTransport() http.RoundTripper {
+	return router.h2cTransport
+}
+
+// WithFiberPoolContext tags ctx with fiberID for FiberID-keyed connection
+// pooling and optionally restricts the transport to existing idle keep-alive
+// connections (returning an error matched by IsCachedPoolMiss when no idle
+// connection exists so the caller can invoke Lease.Reverify before dialing).
+func WithFiberPoolContext(ctx context.Context, fiberID string, idleOnly bool) context.Context {
+	ctx = context.WithValue(ctx, fiberPoolIDKey{}, fiberID)
+	ctx = context.WithValue(ctx, idleOnlyDialKey{}, idleOnly)
+	return ctx
+}
+
+// NewVerifyBodyGuard wraps a request body so an idle-only RoundTrip that fails
+// with IsCachedPoolMiss before reading any bytes does not close the underlying
+// body stream before a reverified retry.
+func NewVerifyBodyGuard(body io.ReadCloser) (io.ReadCloser, func() bool) {
+	if body == nil || body == http.NoBody {
+		return body, func() bool { return false }
+	}
+	g := &preserveOnVerifyBody{ReadCloser: body}
+	return g, g.wasRead.Load
+}
+
+// IsCachedPoolMiss reports whether err came from an idle-only Fiber transport
+// refusing to open a new TCP connection on a cached reuse endpoint.
+func IsCachedPoolMiss(err error) bool {
+	return errors.Is(err, errCachedEndpointNeedsVerify)
+}
+
 // BeginAcquisition acquires or reuses a Fiber for namespace/revisionName without
-// proxying HTTP bytes, returning a Lease whose EndpointHostPort an external
-// gateway routes to. Callers that maintain a FiberID-keyed connection pool may
-// check Lease.Cached() and call Lease.Reverify on a pool miss before dialing a
-// new TCP socket; external proxies that delegate upstream pooling (such as
-// agentgateway ext_proc) rely on fiberd's Watch departure ledger
-// (Latest.Seq - Running), sequential port allocation, and Finish(_, LeaseUpstreamFailed)
-// cache invalidation, or may disable CacheReuseEndpoints for per-request Clone(ATTACH).
-// Callers that always open an unpooled TCP socket (such as HTTP/1.1 WebSocket
-// upgrades) should call BeginUpgradeAcquisition instead.
+// proxying HTTP bytes, returning a Lease whose EndpointHostPort a gateway
+// routes to. When CacheReuseEndpoints is enabled, callers MUST pair cached
+// Leases (Lease.Cached() == true) with FiberID-keyed idle-only pooling
+// (Router.HTTP1Transport / Router.H2CTransport + WithFiberPoolContext) and call
+// Lease.Reverify on every pool miss (IsCachedPoolMiss) before dialing a new TCP
+// socket so a lagging Watch snapshot cannot connect to a recycled port of
+// another session. External proxies that only pool by host:port without
+// FiberID-keyed idle-only enforcement MUST either call BeginUpgradeAcquisition
+// or run with CacheReuseEndpoints disabled.
 func (router *Router) BeginAcquisition(
 	clientCtx context.Context,
 	namespace, revisionName, method, path string,
@@ -455,7 +568,11 @@ func (router *Router) beginAcquisition(
 			cancel()
 		}
 	}()
-	spanCtx, serverSpan := otel.Tracer(tracerName).Start(revCtx, "lampyr.router.request")
+	spanCtx, serverSpan := otel.Tracer(tracerName).Start(
+		revCtx,
+		"lampyr.router.request",
+		trace.WithSpanKind(trace.SpanKindServer),
+	)
 	serverSpan.SetAttributes(
 		attribute.String("lampyr.namespace", namespace),
 		attribute.String("lampyr.revision", revision.Revision),
@@ -624,6 +741,8 @@ func (router *Router) beginAcquisition(
 		Timeout:          timeout,
 		Deadline:         deadline,
 		AllowConcurrent:  allowConcurrent,
+		wasCached:        reverify != nil,
+		stage:            "proxy",
 		acquireSpan:      acquireSpan,
 		received:         received,
 		started:          requestStarted,
@@ -641,6 +760,7 @@ func (router *Router) beginAcquisition(
 		cancelCtx:        cancel,
 		clientCtx:        clientCtx,
 		revCtx:           revCtx,
+		spanCtx:          spanCtx,
 		serverSpan:       serverSpan,
 	}
 	if reverify == nil {
