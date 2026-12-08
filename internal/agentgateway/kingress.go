@@ -1,0 +1,912 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+package agentgateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	"github.com/hyperlight-dev/lampyr/internal/project"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	"knative.dev/networking/pkg/apis/networking"
+	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
+	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
+)
+
+var (
+	kingressGVR = schema.GroupVersionResource{
+		Group:    "networking.internal.knative.dev",
+		Version:  "v1alpha1",
+		Resource: "ingresses",
+	}
+	revisionGVR = schema.GroupVersionResource{
+		Group:    "serving.knative.dev",
+		Version:  "v1",
+		Resource: "revisions",
+	}
+	secretGVR = schema.GroupVersionResource{
+		Group:    "",
+		Version:  "v1",
+		Resource: "secrets",
+	}
+	serviceGVR = schema.GroupVersionResource{
+		Group:    "",
+		Version:  "v1",
+		Resource: "services",
+	}
+)
+
+// Controller reconciles Knative Revision and Ingress resources directly from
+// Kubernetes into Router's in-memory Revision table and agentgateway's live
+// configuration file.
+type Controller struct {
+	API                dynamic.Interface
+	Router             *fiberdintegration.Router
+	Table              *Table
+	SyncRevisions      bool
+	ConfigPath         string
+	CertsDir           string
+	DefaultCert        string
+	DefaultKey         string
+	Options            ConfigOptions
+	ReadinessURL       string
+	GenerationProbeURL string
+	PublicDomain       string
+	PrivateDomain      string
+	HTTPClient         *http.Client
+
+	syncMu         sync.Mutex
+	lastReadyGen   string
+	liveRules      []RouteRule
+	liveCertDirs   map[string]bool
+	liveReferenced map[string]bool
+}
+
+func acceptsIngressClass(annotations map[string]string) bool {
+	class := strings.TrimSpace(annotations[networking.IngressClassAnnotationKey])
+	return class == "" || class == IngressClass || class == KourierIngressClass
+}
+
+type clusterRevisionSnapshot struct {
+	routes    map[string]fiberdintegration.RevisionRoute
+	active    map[string]bool
+	lampyr    map[string]bool
+	nonLampyr map[string]bool
+}
+
+func (c *Controller) buildClusterRevisions(
+	ctx context.Context,
+	referenced map[string]bool,
+) (clusterRevisionSnapshot, error) {
+	prev := c.Router.Revisions()
+	list, err := c.API.Resource(revisionGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return clusterRevisionSnapshot{}, fmt.Errorf("list Knative Revisions: %w", err)
+	}
+	snap := clusterRevisionSnapshot{
+		routes:    make(map[string]fiberdintegration.RevisionRoute, len(list.Items)),
+		active:    make(map[string]bool, len(list.Items)),
+		lampyr:    make(map[string]bool, len(list.Items)),
+		nonLampyr: make(map[string]bool),
+	}
+	for i := range list.Items {
+		item := &list.Items[i]
+		if item.GetDeletionTimestamp() != nil {
+			continue
+		}
+		key := item.GetNamespace() + "/" + item.GetName()
+		if strings.TrimSpace(item.GetAnnotations()["lampyr.dev/fiberd-template"]) == "" {
+			snap.nonLampyr[key] = true
+			continue
+		}
+		snap.lampyr[key] = true
+		var rev servingv1.Revision
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &rev); err != nil {
+			log.Printf("decode Knative Revision %s: %v", key, err)
+			continue
+		}
+		prevRev, hadPrev := prev[key]
+		previouslyReady := hadPrev && prevRev.UID != "" && prevRev.UID == string(rev.UID)
+		if !rev.IsReady() && !previouslyReady {
+			continue
+		}
+		execPolicy := project.ExecutionPolicy{
+			Mode:        rev.Annotations["lampyr.dev/execution-mode"],
+			IdleTimeout: rev.Annotations["lampyr.dev/idle-timeout"],
+		}
+		if execPolicy.Mode == "" {
+			execPolicy.Mode = project.ExecutionFresh
+		}
+		effective, err := (project.Manifest{Execution: &execPolicy}).EffectiveExecution()
+		if err != nil {
+			continue
+		}
+		timeoutSeconds := int64(300)
+		if rev.Spec.TimeoutSeconds != nil {
+			if *rev.Spec.TimeoutSeconds <= 0 {
+				continue
+			}
+			timeoutSeconds = *rev.Spec.TimeoutSeconds
+		}
+		cc := rev.Spec.GetContainerConcurrency()
+		if cc < 0 || cc > fiberdintegration.MaxReuseSlotConcurrency || (effective.Mode == project.ExecutionFresh && cc != 1) {
+			continue
+		}
+		var ccPtr *int64
+		if effective.Mode == project.ExecutionReuse && cc != 1 {
+			val := cc
+			ccPtr = &val
+		}
+		isActive := rev.GetRoutingState() == servingv1.RoutingStateActive
+		if isActive {
+			snap.active[key] = true
+		}
+		route := fiberdintegration.RevisionRoute{
+			Kind:                 "revision",
+			Namespace:            rev.Namespace,
+			Revision:             rev.Name,
+			UID:                  string(rev.UID),
+			Execution:            effective,
+			ContainerConcurrency: ccPtr,
+			H2C:                  rev.GetProtocol() == networking.ProtocolH2C,
+			Timeout:              (time.Duration(timeoutSeconds) * time.Second).String(),
+			Routed:               isActive || referenced[key],
+		}
+		if err := route.Validate(); err != nil {
+			continue
+		}
+		snap.routes[key] = route
+	}
+	return snap, nil
+}
+
+func collectReferencedServices(items []unstructured.Unstructured) map[string]bool {
+	referenced := map[string]bool{}
+	for i := range items {
+		item := &items[i]
+		if !acceptsIngressClass(item.GetAnnotations()) || item.GetDeletionTimestamp() != nil {
+			continue
+		}
+		var ing netv1alpha1.Ingress
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &ing); err != nil {
+			continue
+		}
+		for _, rule := range ing.Spec.Rules {
+			if rule.HTTP == nil {
+				continue
+			}
+			for _, p := range rule.HTTP.Paths {
+				for _, sp := range p.Splits {
+					ns := sp.ServiceNamespace
+					if ns == "" {
+						ns = ing.Namespace
+					}
+					if sp.ServiceName != "" {
+						referenced[ns+"/"+sp.ServiceName] = true
+					}
+				}
+			}
+		}
+	}
+	return referenced
+}
+
+// Sync reconciles all current Knative Revisions and Ingresses once.
+func (c *Controller) Sync(ctx context.Context) error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
+	list, err := c.API.Resource(kingressGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return fmt.Errorf("list Knative Ingresses: %w", err)
+	}
+	desiredReferenced := collectReferencedServices(list.Items)
+	stagedReferenced := make(map[string]bool, len(desiredReferenced)+len(c.liveReferenced))
+	for k := range desiredReferenced {
+		stagedReferenced[k] = true
+	}
+	for k := range c.liveReferenced {
+		stagedReferenced[k] = true
+	}
+
+	var revisions map[string]fiberdintegration.RevisionRoute
+	var revSnap clusterRevisionSnapshot
+	if c.SyncRevisions {
+		revSnap, err = c.buildClusterRevisions(ctx, stagedReferenced)
+		if err != nil {
+			return err
+		}
+		revisions = revSnap.routes
+	} else {
+		revisions = c.Router.Revisions()
+	}
+
+	var rules []RouteRule
+	seenRuleIDs := map[string]bool{}
+	addRule := func(rule RouteRule) {
+		if !seenRuleIDs[rule.ID] {
+			seenRuleIDs[rule.ID] = true
+			rules = append(rules, rule)
+		}
+	}
+	var sniTLS []SNITLS
+	activeCertDirs := map[string]bool{}
+	type pendingIngress struct {
+		ing     *netv1alpha1.Ingress
+		reason  string
+		message string
+	}
+	var toMarkReady []*netv1alpha1.Ingress
+	var toMarkPending []pendingIngress
+
+	for i := range list.Items {
+		item := &list.Items[i]
+		if !acceptsIngressClass(item.GetAnnotations()) {
+			continue
+		}
+		if item.GetDeletionTimestamp() != nil {
+			continue
+		}
+		var ing netv1alpha1.Ingress
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &ing); err != nil {
+			log.Printf("decode Knative Ingress %s/%s: %v", item.GetNamespace(), item.GetName(), err)
+			continue
+		}
+		tlsEntries, certDirs, transientErr, tlsErr := c.syncIngressTLS(ctx, &ing)
+		if transientErr != nil {
+			return transientErr
+		}
+		if tlsErr != nil {
+			log.Printf("sync Knative Ingress TLS %s/%s: %v", ing.Namespace, ing.Name, tlsErr)
+			toMarkPending = append(toMarkPending, pendingIngress{
+				ing:     &ing,
+				reason:  "TLSNotReady",
+				message: tlsErr.Error(),
+			})
+			continue
+		}
+		for _, d := range certDirs {
+			activeCertDirs[d] = true
+		}
+		ingRules, transientErr, targetsReady := c.extractIngressRules(ctx, &ing, revisions, revSnap.lampyr, revSnap.nonLampyr)
+		if transientErr != nil {
+			return transientErr
+		}
+		for _, r := range ingRules {
+			addRule(r)
+		}
+		sniTLS = append(sniTLS, tlsEntries...)
+		if targetsReady {
+			toMarkReady = append(toMarkReady, &ing)
+		} else {
+			toMarkPending = append(toMarkPending, pendingIngress{
+				ing:     &ing,
+				reason:  "RevisionNotReady",
+				message: "target Knative Revision is not ready yet",
+			})
+		}
+	}
+
+	// Direct cluster-local routes for every routed Revision Service alias so
+	// direct calls to <revision>.<namespace>.svc.cluster.local also work.
+	revKeys := make([]string, 0, len(revisions))
+	for key := range revisions {
+		revKeys = append(revKeys, key)
+	}
+	slices.Sort(revKeys)
+	for _, key := range revKeys {
+		rev := revisions[key]
+		if !rev.Routed {
+			continue
+		}
+		timeout, _ := time.ParseDuration(rev.Timeout)
+		revRule := RouteRule{
+			External: false,
+			Hostnames: []string{
+				fmt.Sprintf("%s.%s.svc.cluster.local", rev.Revision, rev.Namespace),
+				fmt.Sprintf("%s.%s.svc", rev.Revision, rev.Namespace),
+				fmt.Sprintf("%s.%s", rev.Revision, rev.Namespace),
+			},
+			PathPrefix: "/",
+			Splits: []WeightedSplit{{
+				Namespace: rev.Namespace,
+				Revision:  rev.Revision,
+				H2C:       rev.H2C,
+				Percent:   100,
+			}},
+			Timeout: timeout,
+			H2C:     rev.H2C,
+		}
+		revRule.ID = StableRouteID("rev", rev.Namespace, rev.Revision, revRule)
+		addRule(revRule)
+	}
+
+	opts := c.Options
+	if fileExists(c.DefaultCert) && fileExists(c.DefaultKey) {
+		opts.DefaultCert = c.DefaultCert
+		opts.DefaultKey = c.DefaultKey
+	} else {
+		cert, key, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
+		if transientErr != nil {
+			return transientErr
+		}
+		if ok {
+			opts.DefaultCert = cert
+			opts.DefaultKey = key
+			activeCertDirs[dirName] = true
+		}
+	}
+	opts.ExtraTLS = sniTLS
+	opts.Generation = ""
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	seedRendered, err := RenderConfig(opts, rules)
+	if err != nil {
+		return err
+	}
+	gen := ConfigGeneration(seedRendered)
+	opts.Generation = gen
+	rendered, err := RenderConfig(opts, rules)
+	if err != nil {
+		return err
+	}
+	if c.SyncRevisions {
+		c.Router.SetRevisions(revisions)
+	}
+	keepCertDirs := make(map[string]bool, len(c.liveCertDirs)+len(activeCertDirs))
+	for k := range c.liveCertDirs {
+		keepCertDirs[k] = true
+	}
+	for k := range activeCertDirs {
+		keepCertDirs[k] = true
+	}
+	c.Table.Stage(c.liveRules, rules)
+	changed, err := WriteAtomic(c.ConfigPath, rendered)
+	if err != nil {
+		c.Table.Stage(c.liveRules, nil)
+		c.pruneStaleCertDirs(c.liveCertDirs)
+		return fmt.Errorf("write agentgateway config %s: %w", c.ConfigPath, err)
+	}
+	if changed {
+		c.lastReadyGen = ""
+	}
+	c.pruneStaleCertDirs(keepCertDirs)
+
+	if changed || gen != c.lastReadyGen {
+		if err := c.waitAgentgatewayReady(ctx, gen); err != nil {
+			return err
+		}
+		c.lastReadyGen = gen
+	}
+	c.liveRules = slices.Clone(rules)
+	c.liveCertDirs = activeCertDirs
+	c.liveReferenced = desiredReferenced
+	if c.SyncRevisions {
+		var shrunk bool
+		finalRoutes := make(map[string]fiberdintegration.RevisionRoute, len(revisions))
+		for k, r := range revisions {
+			wantRouted := revSnap.active[k] || desiredReferenced[k]
+			if r.Routed != wantRouted {
+				r.Routed = wantRouted
+				shrunk = true
+			}
+			finalRoutes[k] = r
+		}
+		if shrunk {
+			c.Router.SetRevisions(finalRoutes)
+		}
+	}
+	c.Table.Replace(rules)
+	c.pruneStaleCertDirs(activeCertDirs)
+	c.Router.SetReady(true)
+
+	pubDomain := c.PublicDomain
+	if pubDomain == "" {
+		pubDomain = PublicServiceDomain
+	}
+	privDomain := c.PrivateDomain
+	if privDomain == "" {
+		privDomain = PrivateServiceDomain
+	}
+	publicLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: pubDomain}}
+	privateLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: privDomain}}
+
+	for _, ing := range toMarkReady {
+		if err := c.ensureIngressReady(ctx, ing, publicLB, privateLB); err != nil {
+			log.Printf("update Knative Ingress status %s/%s: %v", ing.Namespace, ing.Name, err)
+		}
+	}
+	for _, p := range toMarkPending {
+		if err := c.ensureIngressPending(ctx, p.ing, p.reason, p.message); err != nil {
+			log.Printf("update pending Knative Ingress status %s/%s: %v", p.ing.Namespace, p.ing.Name, err)
+		}
+	}
+	return nil
+}
+
+func (c *Controller) resolveNamedServicePort(ctx context.Context, namespace, serviceName, portName string) (int, error, bool) {
+	raw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, serviceName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil, false
+		}
+		return 0, fmt.Errorf("get Service %s/%s: %w", namespace, serviceName, err), false
+	}
+	var svc corev1.Service
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &svc); err != nil {
+		return 0, nil, false
+	}
+	for _, p := range svc.Spec.Ports {
+		if p.Name == portName && p.Port > 0 {
+			return int(p.Port), nil, true
+		}
+	}
+	return 0, nil, false
+}
+
+func (c *Controller) extractIngressRules(
+	ctx context.Context,
+	ing *netv1alpha1.Ingress,
+	revisions map[string]fiberdintegration.RevisionRoute,
+	knownLampyr map[string]bool,
+	knownNonLampyr map[string]bool,
+) ([]RouteRule, error, bool) {
+	var out []RouteRule
+	targetsReady := true
+	seenIDs := map[string]bool{}
+	for _, rule := range ing.Spec.Rules {
+		if rule.HTTP == nil {
+			continue
+		}
+		external := rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal
+		hostnames := expandHosts(rule.Hosts)
+		for _, httpPath := range rule.HTTP.Paths {
+			var splits []WeightedSplit
+			var maxTimeout time.Duration
+			allH2C := true
+			anyH2C := false
+			pathIncomplete := false
+			for _, split := range httpPath.Splits {
+				ns := split.ServiceNamespace
+				if ns == "" {
+					ns = ing.Namespace
+				}
+				revName := split.ServiceName
+				percent := split.Percent
+				if len(httpPath.Splits) == 1 && percent == 0 {
+					percent = 100
+				}
+				splitH2C := split.ServicePort.IntVal == 81 || strings.EqualFold(split.ServicePort.StrVal, "h2c")
+				key := ns + "/" + revName
+				_, hasKnativeRevHeader := split.AppendHeaders["Knative-Serving-Revision"]
+				if !hasKnativeRevHeader {
+					_, hasKnativeRevHeader = httpPath.AppendHeaders["Knative-Serving-Revision"]
+				}
+				isPendingLampyr := knownLampyr[key] || (!c.SyncRevisions && hasKnativeRevHeader) || (c.SyncRevisions && hasKnativeRevHeader && !knownNonLampyr[key])
+				var serviceHost string
+				if rev, ok := revisions[key]; ok {
+					// Authoritative protocol from the watched Revision overrides any
+					// single-port rollout simplification on KIngress splits.
+					splitH2C = rev.H2C
+					if !rev.Routed {
+						targetsReady = false
+					}
+					if d, err := time.ParseDuration(rev.Timeout); err == nil && d > maxTimeout {
+						maxTimeout = d
+					}
+				} else if isPendingLampyr {
+					targetsReady = false
+				} else {
+					port := int(split.ServicePort.IntVal)
+					if port <= 0 && split.ServicePort.StrVal != "" {
+						resolved, transientErr, ok := c.resolveNamedServicePort(ctx, ns, revName, split.ServicePort.StrVal)
+						if transientErr != nil {
+							return nil, transientErr, false
+						}
+						if !ok {
+							targetsReady = false
+							pathIncomplete = true
+							break
+						}
+						port = resolved
+					}
+					if port <= 0 {
+						port = 80
+					}
+					serviceHost = fmt.Sprintf("%s.%s.svc.cluster.local:%d", revName, ns, port)
+				}
+				if splitH2C {
+					anyH2C = true
+				} else {
+					allH2C = false
+				}
+				splits = append(splits, WeightedSplit{
+					Namespace:     ns,
+					Revision:      revName,
+					ServiceHost:   serviceHost,
+					H2C:           splitH2C,
+					Percent:       percent,
+					AppendHeaders: split.AppendHeaders,
+				})
+			}
+			if pathIncomplete || len(splits) == 0 {
+				continue
+			}
+			h2c := anyH2C && allH2C
+			headers := map[string]string{}
+			for k, match := range httpPath.Headers {
+				if match.Exact != "" {
+					headers[k] = match.Exact
+				}
+			}
+			isACME := strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge")
+			candidate := RouteRule{
+				External:     external,
+				HTTPRedirect: external && !isACME && ing.Spec.HTTPOption == netv1alpha1.HTTPOptionRedirected,
+				Hostnames:    hostnames,
+				PathPrefix:   httpPath.Path,
+				Headers:      headers,
+				Append:       httpPath.AppendHeaders,
+				RewriteHost:  httpPath.RewriteHost,
+				Splits:       splits,
+				Timeout:      maxTimeout,
+				H2C:          h2c,
+			}
+			candidate.ID = StableRouteID("ing", ing.Namespace, ing.Name, candidate)
+			if seenIDs[candidate.ID] {
+				continue
+			}
+			seenIDs[candidate.ID] = true
+			out = append(out, candidate)
+		}
+	}
+	return out, nil, targetsReady
+}
+
+func expandHosts(hosts []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+func stableSNIName(namespace, name string, idx, hostIdx int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%d\x00%d", namespace, name, idx, hostIdx)))
+	return "sni-" + hex.EncodeToString(sum[:8])
+}
+
+func certDirKey(namespace, name string, certBytes, keyBytes []byte) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%s\x00%s\x00", namespace, name)
+	_, _ = h.Write(certBytes)
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(keyBytes)
+	return "tls-" + hex.EncodeToString(h.Sum(nil)[:12])
+}
+
+func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingress) ([]SNITLS, []string, error, error) {
+	if len(ing.Spec.TLS) == 0 {
+		return nil, nil, nil, nil
+	}
+	if c.CertsDir == "" {
+		return nil, nil, nil, fmt.Errorf("SNI TLS requested on %s/%s without a configured certs directory", ing.Namespace, ing.Name)
+	}
+	var out []SNITLS
+	var dirs []string
+	for idx, tlsSpec := range ing.Spec.TLS {
+		ns := tlsSpec.SecretNamespace
+		if ns == "" {
+			ns = ing.Namespace
+		}
+		if ns != ing.Namespace {
+			return nil, nil, nil, fmt.Errorf("cross-namespace TLS secret %s/%s is not permitted on %s/%s", ns, tlsSpec.SecretName, ing.Namespace, ing.Name)
+		}
+		if tlsSpec.SecretName == "" {
+			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s has an empty secretName", idx, ing.Namespace, ing.Name)
+		}
+		certPath, keyPath, dirName, transientErr, ok := c.materializeTLSSecret(ctx, ns, tlsSpec.SecretName)
+		if transientErr != nil {
+			return nil, nil, transientErr, nil
+		}
+		if !ok {
+			return nil, nil, nil, fmt.Errorf("TLS secret %s/%s is missing or invalid", ns, tlsSpec.SecretName)
+		}
+		dirs = append(dirs, dirName)
+		if len(tlsSpec.Hosts) == 0 {
+			out = append(out, SNITLS{
+				Name:     stableSNIName(ing.Namespace, ing.Name, idx, -1),
+				CertFile: certPath,
+				KeyFile:  keyPath,
+			})
+			continue
+		}
+		for hostIdx, host := range tlsSpec.Hosts {
+			out = append(out, SNITLS{
+				Name:     stableSNIName(ing.Namespace, ing.Name, idx, hostIdx),
+				Hostname: host,
+				CertFile: certPath,
+				KeyFile:  keyPath,
+			})
+		}
+	}
+	return out, dirs, nil, nil
+}
+
+func (c *Controller) syncFallbackKourierTLS(ctx context.Context) (string, string, string, error, bool) {
+	if c.CertsDir == "" {
+		return "", "", "", nil, false
+	}
+	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
+}
+
+func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string) (string, string, string, error, bool) {
+	if namespace == "" || name == "" {
+		return "", "", "", nil, false
+	}
+	raw, err := c.API.Resource(secretGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", "", "", nil, false
+		}
+		return "", "", "", fmt.Errorf("get TLS secret %s/%s: %w", namespace, name, err), false
+	}
+	var secret corev1.Secret
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &secret); err != nil {
+		return "", "", "", nil, false
+	}
+	certBytes := secret.Data[corev1.TLSCertKey]
+	keyBytes := secret.Data[corev1.TLSPrivateKeyKey]
+	if len(certBytes) == 0 || len(keyBytes) == 0 {
+		return "", "", "", nil, false
+	}
+	if _, err := tls.X509KeyPair(certBytes, keyBytes); err != nil {
+		return "", "", "", nil, false
+	}
+	dirName := certDirKey(namespace, name, certBytes, keyBytes)
+	dir := filepath.Join(c.CertsDir, dirName)
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+	if _, err := writeAtomicMode(certPath, certBytes, 0o644, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("write TLS cert %s/%s: %w", namespace, name, err), false
+	}
+	if _, err := writeAtomicMode(keyPath, keyBytes, 0o600, 0o700); err != nil {
+		return "", "", "", fmt.Errorf("write TLS key %s/%s: %w", namespace, name, err), false
+	}
+	return certPath, keyPath, dirName, nil, true
+}
+
+func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
+	if c.CertsDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.CertsDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "tls-") {
+			continue
+		}
+		if !active[entry.Name()] {
+			_ = os.RemoveAll(filepath.Join(c.CertsDir, entry.Name()))
+		}
+	}
+}
+
+func (c *Controller) waitAgentgatewayReady(ctx context.Context, gen string) error {
+	if c.ReadinessURL == "" && c.GenerationProbeURL == "" {
+		return nil
+	}
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 2 * time.Second}
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		readyOK := c.ReadinessURL == ""
+		if !readyOK {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.ReadinessURL, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				readyOK = resp.StatusCode == http.StatusOK
+			}
+		}
+		genOK := c.GenerationProbeURL == "" || gen == ""
+		var lastErr error
+		if readyOK && !genOK {
+			probeURL := strings.TrimRight(c.GenerationProbeURL, "/") + "/__lampyr_config_gen/" + gen + "/"
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
+			if err != nil {
+				return err
+			}
+			req.Host = ConfigProbeHost
+			resp, err := client.Do(req)
+			if err == nil {
+				_ = resp.Body.Close()
+				genOK = resp.StatusCode == http.StatusOK
+			} else {
+				lastErr = err
+			}
+		}
+		if readyOK && genOK {
+			return nil
+		}
+		if !time.Now().Before(deadline) || ctx.Err() != nil {
+			if lastErr != nil {
+				return fmt.Errorf("agentgateway config %s is not active yet: %w", gen, lastErr)
+			}
+			return fmt.Errorf("agentgateway is not ready (gen=%s)", gen)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+func (c *Controller) ensureIngressReady(
+	ctx context.Context,
+	ing *netv1alpha1.Ingress,
+	publicLB, privateLB []netv1alpha1.LoadBalancerIngressStatus,
+) error {
+	desired := ing.DeepCopy()
+	desired.Status.InitializeConditions()
+	desired.Status.ObservedGeneration = desired.Generation
+	desired.Status.MarkNetworkConfigured()
+	desired.Status.MarkLoadBalancerReady(publicLB, privateLB)
+
+	if ing.Status.ObservedGeneration == desired.Status.ObservedGeneration &&
+		ing.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() &&
+		ing.Status.PublicLoadBalancer != nil &&
+		ing.Status.PrivateLoadBalancer != nil &&
+		slices.Equal(ing.Status.PublicLoadBalancer.Ingress, publicLB) &&
+		slices.Equal(ing.Status.PrivateLoadBalancer.Ingress, privateLB) {
+		return nil
+	}
+	objMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
+	if err != nil {
+		return err
+	}
+	_, err = c.API.Resource(kingressGVR).Namespace(ing.Namespace).UpdateStatus(
+		ctx,
+		&unstructured.Unstructured{Object: objMap},
+		metav1.UpdateOptions{},
+	)
+	return err
+}
+
+func (c *Controller) ensureIngressPending(
+	ctx context.Context,
+	ing *netv1alpha1.Ingress,
+	reason, message string,
+) error {
+	cond := ing.Status.GetCondition(netv1alpha1.IngressConditionReady)
+	if cond != nil &&
+		!cond.IsTrue() &&
+		cond.Reason == reason &&
+		cond.Message == message &&
+		ing.Status.ObservedGeneration == ing.Generation {
+		return nil
+	}
+	desired := ing.DeepCopy()
+	desired.Status.InitializeConditions()
+	desired.Status.ObservedGeneration = desired.Generation
+	desired.Status.MarkLoadBalancerNotReady()
+	desired.Status.MarkIngressNotReady(reason, message)
+	objMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(desired)
+	if err != nil {
+		return err
+	}
+	_, err = c.API.Resource(kingressGVR).Namespace(ing.Namespace).UpdateStatus(
+		ctx,
+		&unstructured.Unstructured{Object: objMap},
+		metav1.UpdateOptions{},
+	)
+	return err
+}
+
+func (c *Controller) Run(ctx context.Context) {
+	if err := c.Sync(ctx); err != nil {
+		log.Printf("initial agentgateway sync: %v", err)
+	}
+	dirty := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case dirty <- struct{}{}:
+		default:
+		}
+	}
+	go c.watchLoop(ctx, kingressGVR, metav1.ListOptions{}, notify)
+	// Watch only Knative-managed TLS certificate Secrets rather than streaming
+	// unrelated cluster Secrets into the gateway Pod.
+	go c.watchLoop(ctx, secretGVR, metav1.ListOptions{
+		LabelSelector: "networking.internal.knative.dev/certificate-uid",
+	}, notify)
+	if c.SyncRevisions {
+		go c.watchLoop(ctx, revisionGVR, metav1.ListOptions{}, notify)
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-dirty:
+			if err := c.Sync(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("agentgateway sync: %v", err)
+			}
+		case <-ticker.C:
+			if err := c.Sync(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("agentgateway sync: %v", err)
+			}
+		}
+	}
+}
+
+func (c *Controller) watchLoop(ctx context.Context, gvr schema.GroupVersionResource, opts metav1.ListOptions, notify func()) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		watcher, err := c.API.Resource(gvr).Namespace(metav1.NamespaceAll).Watch(ctx, opts)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+				continue
+			}
+		}
+		for range watcher.ResultChan() {
+			notify()
+		}
+		watcher.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
