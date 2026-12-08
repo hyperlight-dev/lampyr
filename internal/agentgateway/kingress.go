@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/dynamic"
 	"knative.dev/networking/pkg/apis/networking"
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
@@ -113,14 +114,15 @@ type Controller struct {
 	PrivateDomain      string
 	HTTPClient         *http.Client
 
-	syncMu         sync.Mutex
-	lastReadyGen   string
-	readyUIDs      map[string]string
-	liveRules      []RouteRule
-	liveCertDirs   map[string]bool
-	liveReferenced map[string]bool
-	liveRevisions  map[string]fiberdintegration.RevisionRoute
-	pendingGens    []stagedGeneration
+	syncMu          sync.Mutex
+	hasConfirmedGen bool
+	lastReadyGen    string
+	readyUIDs       map[string]string
+	liveRules       []RouteRule
+	liveCertDirs    map[string]bool
+	liveReferenced  map[string]bool
+	liveRevisions   map[string]fiberdintegration.RevisionRoute
+	pendingGens     []stagedGeneration
 }
 
 func acceptsIngressClass(annotations map[string]string) bool {
@@ -172,7 +174,7 @@ func (c *Controller) buildClusterRevisions(
 		previouslyReady := uidStr != "" && c.readyUIDs[key] == uidStr
 		resCond := rev.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
 		metadataPending := resCond != nil && resCond.IsUnknown() && resCond.Reason == "RouterMetadataPending"
-		readyNow := rev.IsReady() || previouslyReady
+		readyNow := rev.IsReady() || (previouslyReady && metadataPending)
 		if readyNow && uidStr != "" {
 			nextReadyUIDs[key] = uidStr
 		}
@@ -251,6 +253,13 @@ func collectReferencedServices(items []unstructured.Unstructured) map[string]boo
 			}
 			for _, p := range rule.HTTP.Paths {
 				for _, sp := range p.Splits {
+					pct := sp.Percent
+					if len(p.Splits) == 1 && pct == 0 {
+						pct = 100
+					}
+					if pct <= 0 {
+						continue
+					}
 					ns := sp.ServiceNamespace
 					if ns == "" {
 						ns = ing.Namespace
@@ -511,6 +520,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 		}
 		c.lastReadyGen = gen
 	}
+	c.hasConfirmedGen = true
 	c.pendingGens = nil
 	c.liveRules = slices.Clone(rules)
 	c.liveCertDirs = cloneBoolMap(activeCertDirs)
@@ -559,25 +569,52 @@ func (c *Controller) Sync(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) resolveNamedServicePort(ctx context.Context, namespace, serviceName, portName string) (int, bool, error, bool) {
+func isServicePortH2C(p corev1.ServicePort) bool {
+	return isH2CPortName(p.Name) || (p.AppProtocol != nil && (strings.EqualFold(*p.AppProtocol, "kubernetes.io/h2c") || strings.EqualFold(*p.AppProtocol, "h2c")))
+}
+
+func (c *Controller) resolveServicePort(ctx context.Context, namespace, serviceName string, sp intstr.IntOrString) (int, bool, error, bool) {
 	raw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, serviceName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
+			if sp.Type == intstr.Int && sp.IntVal > 0 {
+				return int(sp.IntVal), false, nil, true
+			}
 			return 0, false, nil, false
 		}
 		return 0, false, fmt.Errorf("get Service %s/%s: %w", namespace, serviceName, err), false
 	}
 	var svc corev1.Service
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &svc); err != nil {
+		if sp.Type == intstr.Int && sp.IntVal > 0 {
+			return int(sp.IntVal), false, nil, true
+		}
 		return 0, false, nil, false
 	}
+	if sp.Type == intstr.String && sp.StrVal != "" {
+		for _, p := range svc.Spec.Ports {
+			if p.Protocol != "" && p.Protocol != corev1.ProtocolTCP {
+				continue
+			}
+			if p.Name == sp.StrVal && p.Port > 0 {
+				return int(p.Port), isServicePortH2C(p), nil, true
+			}
+		}
+		return 0, false, nil, false
+	}
+	wantPort := int(sp.IntVal)
+	if wantPort <= 0 {
+		wantPort = 80
+	}
 	for _, p := range svc.Spec.Ports {
-		if p.Name == portName && p.Port > 0 {
-			portH2C := isH2CPortName(p.Name) || (p.AppProtocol != nil && (strings.EqualFold(*p.AppProtocol, "kubernetes.io/h2c") || strings.EqualFold(*p.AppProtocol, "h2c")))
-			return int(p.Port), portH2C, nil, true
+		if p.Protocol != "" && p.Protocol != corev1.ProtocolTCP {
+			continue
+		}
+		if int(p.Port) == wantPort {
+			return wantPort, isServicePortH2C(p), nil, true
 		}
 	}
-	return 0, false, nil, false
+	return wantPort, false, nil, true
 }
 
 func (c *Controller) extractIngressRules(
@@ -613,7 +650,11 @@ func (c *Controller) extractIngressRules(
 				if len(httpPath.Splits) == 1 && percent == 0 {
 					percent = 100
 				}
-				splitH2C := split.ServicePort.IntVal == 81 || isH2CPortName(split.ServicePort.StrVal)
+				if percent <= 0 {
+					continue
+				}
+				knativePortH2C := split.ServicePort.IntVal == 81 || isH2CPortName(split.ServicePort.StrVal)
+				var splitH2C bool
 				var splitReuse bool
 				key := ns + "/" + revName
 				_, hasKnativeRevHeader := split.AppendHeaders["Knative-Serving-Revision"]
@@ -623,6 +664,7 @@ func (c *Controller) extractIngressRules(
 				isPendingLampyr := knownLampyr[key] || (!c.SyncRevisions && hasKnativeRevHeader) || (c.SyncRevisions && hasKnativeRevHeader && !knownNonLampyr[key])
 				var serviceHost string
 				if rev, ok := revisions[key]; ok {
+					splitH2C = knativePortH2C
 					if c.SyncRevisions {
 						// Authoritative protocol from the watched Kubernetes Revision
 						// overrides any single-port rollout simplification on KIngress splits.
@@ -638,27 +680,19 @@ func (c *Controller) extractIngressRules(
 						maxTimeout = d
 					}
 				} else if isPendingLampyr {
+					splitH2C = knativePortH2C
 					targetsReady = false
 				} else {
-					port := int(split.ServicePort.IntVal)
-					if port <= 0 && split.ServicePort.StrVal != "" {
-						resolved, portH2C, transientErr, ok := c.resolveNamedServicePort(ctx, ns, revName, split.ServicePort.StrVal)
-						if transientErr != nil {
-							return nil, transientErr, false
-						}
-						if !ok {
-							targetsReady = false
-							pathIncomplete = true
-							break
-						}
-						port = resolved
-						if portH2C {
-							splitH2C = true
-						}
+					port, portH2C, transientErr, ok := c.resolveServicePort(ctx, ns, revName, split.ServicePort)
+					if transientErr != nil {
+						return nil, transientErr, false
 					}
-					if port <= 0 {
-						port = 80
+					if !ok {
+						targetsReady = false
+						pathIncomplete = true
+						break
 					}
+					splitH2C = isH2CPortName(split.ServicePort.StrVal) || portH2C || (hasKnativeRevHeader && knativePortH2C)
 					serviceHost = fmt.Sprintf("%s.%s.svc.cluster.local:%d", revName, ns, port)
 				}
 				if splitH2C {
@@ -830,7 +864,7 @@ func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name s
 }
 
 func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
-	if c.CertsDir == "" {
+	if !c.hasConfirmedGen || c.CertsDir == "" {
 		return
 	}
 	entries, err := os.ReadDir(c.CertsDir)
