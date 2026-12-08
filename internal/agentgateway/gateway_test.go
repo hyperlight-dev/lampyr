@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/structpb"
+	"gopkg.in/yaml.v3"
 )
 
 type fakeFiberClient struct {
@@ -1212,6 +1213,150 @@ func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T
 	}
 	t.Fatal("fresh Fiber lease was not released after blocked stream.Send hit deadline")
 }
+
+func TestRenderConfigInternalHTTPSIsolatesPrivateRoutes(t *testing.T) {
+	privRule := RouteRule{
+		ID:         "priv-1",
+		External:   false,
+		Hostnames:  []string{"priv.default.svc.cluster.local"},
+		PathPrefix: "/",
+		Splits:     []WeightedSplit{{Namespace: "default", Revision: "priv-00001", Percent: 100}},
+	}
+	pubRule := RouteRule{
+		ID:         "pub-1",
+		External:   true,
+		Hostnames:  []string{"pub.default.example.com"},
+		PathPrefix: "/",
+		Splits:     []WeightedSplit{{Namespace: "default", Revision: "pub-00001", Percent: 100}},
+	}
+	rendered, err := RenderConfig(ConfigOptions{
+		DefaultCert: "/tls/default.crt",
+		DefaultKey:  "/tls/default.key",
+		ExtraTLS: []SNITLS{
+			{
+				Name:         "sni-priv",
+				Hostname:     "priv.default.svc.cluster.local",
+				CertFile:     "/tls/priv.crt",
+				KeyFile:      "/tls/priv.key",
+				InternalOnly: true,
+			},
+			{
+				Name:     "sni-pub",
+				Hostname: "pub.default.example.com",
+				CertFile: "/tls/pub.crt",
+				KeyFile:  "/tls/pub.key",
+			},
+		},
+	}, []RouteRule{privRule, pubRule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgText := string(rendered)
+	if !strings.Contains(cfgText, "internal-https:") || !strings.Contains(cfgText, "port: 8444") {
+		t.Fatalf("expected internal-https gateway on port 8444:\n%s", cfgText)
+	}
+
+	// Internal-only SNI cert must be served only on internal-https, never external-https.
+	var doc map[string]any
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatal(err)
+	}
+	gws := doc["gateways"].(map[string]any)
+	extHTTPS := gws["external-https"].(map[string]any)
+	for _, raw := range extHTTPS["listeners"].([]any) {
+		l := raw.(map[string]any)
+		if l["hostname"] == "priv.default.svc.cluster.local" {
+			t.Fatalf("private SNI certificate leaked onto external-https:\n%s", cfgText)
+		}
+	}
+	intHTTPS := gws["internal-https"].(map[string]any)
+	foundPrivSNI := false
+	for _, raw := range intHTTPS["listeners"].([]any) {
+		l := raw.(map[string]any)
+		if l["hostname"] == "priv.default.svc.cluster.local" {
+			foundPrivSNI = true
+		}
+	}
+	if !foundPrivSNI {
+		t.Fatalf("internal-https missing private SNI certificate:\n%s", cfgText)
+	}
+
+	for _, raw := range doc["routes"].([]any) {
+		r := raw.(map[string]any)
+		name, _ := r["name"].(string)
+		var gwNames []string
+		for _, g := range r["gateways"].([]any) {
+			gwNames = append(gwNames, g.(string))
+		}
+		joined := strings.Join(gwNames, ",")
+		if strings.HasPrefix(name, "priv-1") {
+			if joined != "internal-http,internal-https" {
+				t.Fatalf("route %s gateways = %q, want internal-http,internal-https", name, joined)
+			}
+		}
+		if name == "pub-1" {
+			if joined != "external-http,external-https,internal-http,internal-https" {
+				t.Fatalf("route %s gateways = %q, want external-http,external-https,internal-http,internal-https", name, joined)
+			}
+		}
+	}
+
+	// ClusterLocal TLS without DefaultCert must create internal-https only (no external-https).
+	privOnlyRendered, err := RenderConfig(ConfigOptions{
+		ExtraTLS: []SNITLS{{
+			Name:         "sni-priv-only",
+			Hostname:     "priv.default.svc.cluster.local",
+			CertFile:     "/tls/priv.crt",
+			KeyFile:      "/tls/priv.key",
+			InternalOnly: true,
+		}},
+	}, []RouteRule{privRule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var privDoc map[string]any
+	if err := yaml.Unmarshal(privOnlyRendered, &privDoc); err != nil {
+		t.Fatal(err)
+	}
+	privGWs := privDoc["gateways"].(map[string]any)
+	if _, exists := privGWs["external-https"]; exists {
+		t.Fatalf("external-https must not be created when only internal-only TLS exists:\n%s", privOnlyRendered)
+	}
+	if _, exists := privGWs["internal-https"]; !exists {
+		t.Fatalf("internal-https must be created when internal-only TLS exists:\n%s", privOnlyRendered)
+	}
+
+	// Hostless SNI entries must not emit competing catch-all listeners alongside default-tls.
+	catchAllRendered, err := RenderConfig(ConfigOptions{
+		DefaultCert: "/tls/default.crt",
+		DefaultKey:  "/tls/default.key",
+		ExtraTLS: []SNITLS{
+			{Name: "catchall-1", CertFile: "/tls/ca1.crt", KeyFile: "/tls/ca1.key", InternalOnly: true},
+			{Name: "catchall-2", CertFile: "/tls/ca2.crt", KeyFile: "/tls/ca2.key", InternalOnly: true},
+		},
+	}, []RouteRule{privRule})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var catchAllDoc map[string]any
+	if err := yaml.Unmarshal(catchAllRendered, &catchAllDoc); err != nil {
+		t.Fatal(err)
+	}
+	intListeners := catchAllDoc["gateways"].(map[string]any)["internal-https"].(map[string]any)["listeners"].([]any)
+	hostlessCount := 0
+	var catchAllCert string
+	for _, raw := range intListeners {
+		m := raw.(map[string]any)
+		if _, hasHost := m["hostname"]; !hasHost {
+			hostlessCount++
+			catchAllCert, _ = m["tls"].(map[string]any)["cert"].(string)
+		}
+	}
+	if hostlessCount != 1 || catchAllCert != "/tls/default.crt" {
+		t.Fatalf("internal-https catch-all = (%d, %q), want (1, /tls/default.crt):\n%s", hostlessCount, catchAllCert, catchAllRendered)
+	}
+}
+
 
 
 

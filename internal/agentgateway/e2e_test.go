@@ -7,10 +7,19 @@ package agentgateway
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -454,3 +463,185 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 	defer fc.mu.Unlock()
 	t.Fatalf("released %d fibers, want all 17", len(fc.released))
 }
+
+func writeSelfSignedCert(t *testing.T, dir, prefix, dnsName string) (string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, prefix+".crt")
+	keyFile := filepath.Join(dir, prefix+".key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		t.Skip("docker not installed")
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok:"+r.Host)
+	}))
+	t.Cleanup(backend.Close)
+	backendHost := strings.TrimPrefix(backend.URL, "http://")
+
+	cfgDir := t.TempDir()
+	if err := os.Chmod(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSelfSignedCert(t, cfgDir, "default", "*.default.example.com")
+	writeSelfSignedCert(t, cfgDir, "priv", "priv.default.svc.cluster.local")
+
+	httpPort := freeTCPPort(t)
+	httpsPort := freeTCPPort(t)
+	internalPort := freeTCPPort(t)
+	internalHTTPSPort := freeTCPPort(t)
+	adminPort := freeTCPPort(t)
+	statsPort := freeTCPPort(t)
+	readyPort := freeTCPPort(t)
+
+	rules := []RouteRule{
+		{
+			ID:         "priv-https",
+			External:   false,
+			Hostnames:  []string{"priv.default.svc.cluster.local"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "pub-https",
+			External:   true,
+			Hostnames:  []string{"pub.default.example.com"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+	}
+
+	cfgBytes, err := RenderConfig(ConfigOptions{
+		AdminAddr:         fmt.Sprintf("127.0.0.1:%d", adminPort),
+		StatsAddr:         fmt.Sprintf("127.0.0.1:%d", statsPort),
+		ReadinessAddr:     fmt.Sprintf("127.0.0.1:%d", readyPort),
+		HTTPPort:          httpPort,
+		HTTPSPort:         httpsPort,
+		InternalPort:      internalPort,
+		InternalHTTPSPort: internalHTTPSPort,
+		DefaultCert:       "/cfg/default.crt",
+		DefaultKey:        "/cfg/default.key",
+		ExtraTLS: []SNITLS{{
+			Name:         "sni-priv",
+			Hostname:     "priv.default.svc.cluster.local",
+			CertFile:     "/cfg/priv.crt",
+			KeyFile:      "/cfg/priv.key",
+			InternalOnly: true,
+		}},
+	}, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	if _, err := WriteAtomic(cfgPath, cfgBytes); err != nil {
+		t.Fatal(err)
+	}
+
+	const image = "cr.agentgateway.dev/agentgateway:v1.8.1@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695"
+	if out, err := exec.Command("docker", "run", "--rm", "-v", cfgDir+":/cfg:ro", image, "-f", "/cfg/config.yaml", "--validate-only").CombinedOutput(); err != nil {
+		t.Fatalf("validate-only failed: %v\n%s\nconfig:\n%s", err, out, cfgBytes)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	containerName := fmt.Sprintf("agw-tls-test-%d", time.Now().UnixNano())
+	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--name", containerName, "--network=host", "-v", cfgDir+":/cfg:ro", image, "-f", "/cfg/config.yaml")
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("docker", "rm", "-f", containerName).Run()
+		cancel()
+		_ = cmd.Wait()
+	})
+
+	readyURL := fmt.Sprintf("http://127.0.0.1:%d/healthz/ready", readyPort)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Get(readyURL)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("agentgateway did not become ready at %s", readyURL)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	newTLSClient := func(serverName string) *http.Client {
+		return &http.Client{
+			Timeout: 5 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					InsecureSkipVerify: true,
+					ServerName:         serverName,
+				},
+			},
+		}
+	}
+
+	// Internal HTTPS serves private ClusterLocal route with private SNI certificate.
+	privClient := newTLSClient("priv.default.svc.cluster.local")
+	privReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/check", internalHTTPSPort), nil)
+	privReq.Host = "priv.default.svc.cluster.local"
+	privResp, err := privClient.Do(privReq)
+	if err != nil {
+		t.Fatalf("internal HTTPS GET failed: %v", err)
+	}
+	privBody, _ := io.ReadAll(privResp.Body)
+	_ = privResp.Body.Close()
+	if privResp.StatusCode != http.StatusOK || string(privBody) != "ok:priv.default.svc.cluster.local" {
+		t.Fatalf("internal HTTPS private = %d %q", privResp.StatusCode, privBody)
+	}
+	if privResp.TLS == nil || len(privResp.TLS.PeerCertificates) == 0 || privResp.TLS.PeerCertificates[0].Subject.CommonName != "priv.default.svc.cluster.local" {
+		t.Fatalf("internal HTTPS did not present private SNI cert: %+v", privResp.TLS)
+	}
+
+	// External HTTPS must NOT route private ClusterLocal host OR present private SNI cert.
+	extPrivReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/check", httpsPort), nil)
+	extPrivReq.Host = "priv.default.svc.cluster.local"
+	extPrivResp, err := privClient.Do(extPrivReq)
+	if err != nil {
+		t.Fatalf("external HTTPS GET failed: %v", err)
+	}
+	_ = extPrivResp.Body.Close()
+	if extPrivResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("external HTTPS routed private host: status=%d, want 404", extPrivResp.StatusCode)
+	}
+	if extPrivResp.TLS != nil && len(extPrivResp.TLS.PeerCertificates) > 0 && extPrivResp.TLS.PeerCertificates[0].Subject.CommonName == "priv.default.svc.cluster.local" {
+		t.Fatal("external HTTPS leaked private SNI certificate")
+	}
+}
+
