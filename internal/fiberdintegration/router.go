@@ -82,8 +82,10 @@ type RevisionRoute struct {
 	Kind                 string                  `json:"kind"`
 	Namespace            string                  `json:"namespace"`
 	Revision             string                  `json:"revision"`
+	UID                  string                  `json:"uid,omitempty"`
 	Execution            project.ExecutionPolicy `json:"execution"`
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+	H2C                  bool                    `json:"h2c,omitempty"`
 	Timeout              string                  `json:"timeout"`
 	Routed               bool                    `json:"routed"`
 }
@@ -615,7 +617,24 @@ func newH2CTransport() http.RoundTripper {
 	return transport
 }
 
+// SetRevisions replaces the active Revision routes directly from Kubernetes
+// Revision resources without reading a projected ConfigMap directory.
+func (router *Router) SetRevisions(revisions map[string]RevisionRoute) {
+	valid := make(map[string]RevisionRoute, len(revisions))
+	for key, rev := range revisions {
+		if err := rev.Validate(); err != nil {
+			log.Printf("Revision route %s: %v", key, err)
+			continue
+		}
+		valid[rev.Namespace+"/"+rev.Revision] = rev
+	}
+	router.applyRevisions(valid)
+}
+
 func (router *Router) Reload() error {
+	if router.routesDir == "" {
+		return nil
+	}
 	return router.reload(os.ReadFile)
 }
 
@@ -721,10 +740,16 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		}
 	}
 	router.mu.Lock()
+	var replacedKeys []string
 	for key, previous := range router.revisions {
-		if _, kept := revisions[key]; !kept {
+		next, kept := revisions[key]
+		uidChanged := kept && previous.UID != "" && next.UID != "" && previous.UID != next.UID
+		if !kept || uidChanged {
 			delete(router.generations, key)
 			forgetRevision(previous.Namespace, previous.Revision)
+			if uidChanged {
+				replacedKeys = append(replacedKeys, key)
+			}
 		}
 	}
 	for key := range revisions {
@@ -733,10 +758,33 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 			router.generations[key] = router.nextGeneration
 		}
 	}
+	var resetKeys []string
+	for key, next := range revisions {
+		previous, hadPrev := router.revisions[key]
+		if (!hadPrev && next.UID != "") || (hadPrev && previous.UID != "" && next.UID != "" && previous.UID != next.UID) {
+			resetKeys = append(resetKeys, key)
+		}
+	}
+	type revisionResetter interface {
+		Reset(namespace, name string)
+	}
+	for _, key := range resetKeys {
+		if ns, revName, ok := strings.Cut(key, "/"); ok {
+			if resetter, hasReset := router.homes.(revisionResetter); hasReset {
+				resetter.Reset(ns, revName)
+			} else {
+				router.homes.Forget(ns, revName, "")
+			}
+		}
+	}
 	router.revisions = revisions
+	replacedSet := make(map[string]bool, len(replacedKeys))
+	for _, key := range replacedKeys {
+		replacedSet[key] = true
+	}
 	var removed []*routerPool
 	for key, pool := range router.pools {
-		if !retain[key] {
+		if !retain[key] || replacedSet[key] {
 			delete(router.pools, key)
 			if router.generations[pool.namespace+"/"+pool.revision] != 0 {
 				reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(0)
