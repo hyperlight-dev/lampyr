@@ -866,3 +866,219 @@ func TestControllerBootstrapVersionUnackedGenerationsAndPortH2C(t *testing.T) {
 	}
 }
 
+func TestControllerFollowUpReviewFixes(t *testing.T) {
+	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
+	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, uerr := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if uerr != nil {
+			t.Fatal(uerr)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	// 1. Pre-existing cert directory on disk before first successful probe must NOT be pruned.
+	dir := t.TempDir()
+	certsDir := filepath.Join(dir, "certs")
+	preRestartCert := filepath.Join(certsDir, "tls-pre-restart", "tls.key")
+	if err := os.MkdirAll(filepath.Dir(preRestartCert), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(preRestartCert, []byte("old-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var allowProbe bool
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !allowProbe {
+			http.Error(w, "hold", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	one := int64(1)
+	rev := &servingv1.Revision{
+		TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "rev-1",
+			Namespace: "default",
+			UID:       "uid-1",
+			Labels:    map[string]string{"serving.knative.dev/routingState": "active"},
+			Annotations: map[string]string{
+				"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("c", 64),
+				"lampyr.dev/execution-mode":  project.ExecutionFresh,
+			},
+		},
+		Spec: servingv1.RevisionSpec{ContainerConcurrency: &one},
+	}
+	rev.Status.InitializeConditions()
+	rev.Status.MarkResourcesAvailableTrue()
+	rev.Status.MarkContainerHealthyTrue()
+	rev.Status.MarkActiveTrue()
+
+	svc81 := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "http-svc-81", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Name: "http", Port: 81}},
+		},
+	}
+	svcNumericH2C := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "grpc-numeric", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Name: networking.ServicePortNameH2C, Port: 9000}},
+		},
+	}
+	ing := &netv1alpha1.Ingress{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "app-ing",
+			Namespace:   "default",
+			Generation:  1,
+			Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass},
+		},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"app.default.localhost"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{
+						{
+							Path: "/rev",
+							Splits: []netv1alpha1.IngressBackendSplit{
+								{
+									IngressBackend: netv1alpha1.IngressBackend{
+										ServiceNamespace: "default",
+										ServiceName:      "rev-1",
+										ServicePort:      intstr.FromInt(80),
+									},
+									Percent: 100,
+								},
+								{
+									// 0% split with unresolved named port must be ignored!
+									IngressBackend: netv1alpha1.IngressBackend{
+										ServiceNamespace: "default",
+										ServiceName:      "missing-zero-svc",
+										ServicePort:      intstr.FromString("unresolved-port"),
+									},
+									Percent: 0,
+								},
+							},
+						},
+						{
+							Path: "/svc",
+							Splits: []netv1alpha1.IngressBackendSplit{
+								{
+									IngressBackend: netv1alpha1.IngressBackend{
+										ServiceNamespace: "default",
+										ServiceName:      "http-svc-81",
+										ServicePort:      intstr.FromInt(81),
+									},
+									Percent: 50,
+								},
+								{
+									IngressBackend: netv1alpha1.IngressBackend{
+										ServiceNamespace: "default",
+										ServiceName:      "grpc-numeric",
+										ServicePort:      intstr.FromInt(9000),
+									},
+									Percent: 50,
+								},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(rev), toU(svc81), toU(svcNumericH2C), toU(ing),
+	)
+
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           certsDir,
+		GenerationProbeURL: probeSrv.URL,
+	}
+
+	holdCtx, cancelHold := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelHold()
+	if err := ctrl.Sync(holdCtx); err == nil {
+		t.Fatal("expected initial Sync to time out while probe holds")
+	}
+	if _, err := os.Stat(preRestartCert); err != nil {
+		t.Fatalf("pre-restart TLS cert was deleted before first confirmed probe: %v", err)
+	}
+
+	allowProbe = true
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync after probe allowed failed: %v", err)
+	}
+	if _, err := os.Stat(preRestartCert); !os.IsNotExist(err) {
+		t.Fatalf("expected pre-restart TLS cert to be pruned after first confirmed probe, err=%v", err)
+	}
+
+	// Verify /rev path survived despite 0% unresolved split and KIngress became Ready!
+	ingRaw, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "app-ing", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curIng netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(ingRaw.Object, &curIng)
+	if !curIng.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("app-ing not Ready (0%% split blocked readiness): %+v", curIng.Status)
+	}
+
+	// Verify http-svc-81 has H2C=false while grpc-numeric:9000 has H2C=true.
+	var saw81H1, saw9000H2C bool
+	for _, r := range ctrl.liveRules {
+		if r.PathPrefix == "/svc" {
+			for _, sp := range r.Splits {
+				if sp.ServiceHost == "http-svc-81.default.svc.cluster.local:81" && !sp.H2C {
+					saw81H1 = true
+				}
+				if sp.ServiceHost == "grpc-numeric.default.svc.cluster.local:9000" && sp.H2C {
+					saw9000H2C = true
+				}
+			}
+		}
+	}
+	if !saw81H1 || !saw9000H2C {
+		t.Fatalf("unexpected Service H2C detection (saw81H1=%v saw9000H2C=%v): %+v", saw81H1, saw9000H2C, ctrl.liveRules)
+	}
+
+	// 2. Previously-Ready Revision reporting CapacityGrantFailed (ResourcesAvailable=False)
+	// must stop admitting traffic and mark KIngress unready.
+	rev.Status.MarkResourcesAvailableFalse("CapacityGrantFailed", "grant failed")
+	if _, err := fakeAPI.Resource(revisionGVR).Namespace("default").Update(context.Background(), toU(rev), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, fail := router.BeginAcquisition(context.Background(), "default", "rev-1", http.MethodGet, "/"); fail == nil {
+		t.Fatal("failed Revision (CapacityGrantFailed) remained routable via previouslyReady")
+	}
+}
+
+

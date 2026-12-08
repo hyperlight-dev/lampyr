@@ -1475,3 +1475,81 @@ func TestWatchSnapshotRejectsExpiredCycleBeforeWatchReturns(t *testing.T) {
 		t.Fatal("WatchSnapshot remained live after cycleCtx expired while Watch had not yet returned")
 	}
 }
+
+func TestCallerGrantsResetThenRetainRejectsStaleInFlightRefresh(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1", "kind": "CapacityGrant",
+			"metadata": map[string]any{"namespace": "default", "name": name},
+			"spec":     map[string]any{"fibers": map[string]any{"max": 4}},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	askEntered := make(chan struct{})
+	allowAsk := make(chan struct{})
+	var blockDemo atomic.Bool
+	blockDemo.Store(true)
+	var askSeq atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqBody map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&reqBody)
+		if reqBody["name"] == "demo" && blockDemo.CompareAndSwap(true, false) {
+			close(askEntered)
+			<-allowAsk
+		}
+		seq := askSeq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"serverName":"home","grants":[{"uid":"uid-%s-%d","address":"127.0.0.1:19999","token":"tok-%s-%d","expiresAt":%q}]}`,
+			reqBody["name"], seq, reqBody["name"], seq, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(issuer.Close)
+
+	grants := &CallerGrants{
+		API:    apiAt(t, apiSrv.URL),
+		Issuer: issuer.URL,
+		HTTP:   issuer.Client(),
+		Dial: func(context.Context, string, string) (FiberClient, error) {
+			return &testFiberClient{}, nil
+		},
+	}
+	t.Cleanup(func() { _ = grants.Close() })
+
+	// Warm an unrelated Revision ("keep-rev") first.
+	firstKeep, err := grants.Resolve(context.Background(), "default", "keep-rev")
+	if err != nil {
+		t.Fatalf("initial Resolve(keep-rev): %v", err)
+	}
+
+	resDone := make(chan error, 1)
+	go func() {
+		_, err := grants.Resolve(context.Background(), "default", "demo")
+		resDone <- err
+	}()
+	<-askEntered
+
+	// Recreated unrouted "demo" triggers Reset("demo") followed by Retain({"default/keep-rev": true}).
+	grants.Reset("default", "demo")
+	grants.Retain(map[string]bool{"default/keep-rev": true})
+
+	close(allowAsk)
+	if err := <-resDone; err == nil {
+		t.Fatal("expected stale Resolve before Reset+Retain to fail")
+	}
+	grants.mu.Lock()
+	_, reinserted := grants.homes["default/demo"]
+	_, epochLeaked := grants.resetEpochs["default/demo"]
+	grants.mu.Unlock()
+	if reinserted || epochLeaked {
+		t.Fatalf("stale refresh reinserted=%v or leaked resetEpochs=%v after Reset+Retain", reinserted, epochLeaked)
+	}
+
+	// Verify Reset("demo") did NOT break subsequent refreshes on unrelated "keep-rev".
+	grants.Forget("default", "keep-rev", firstKeep.UID)
+	if g, err := grants.Resolve(context.Background(), "default", "keep-rev"); err != nil || g.UID == firstKeep.UID {
+		t.Fatalf("unrelated Revision refresh after Reset(demo) = (%+v, %v), want fresh uid != %s", g, err, firstKeep.UID)
+	}
+}
+
