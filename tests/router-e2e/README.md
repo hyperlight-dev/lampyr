@@ -2,9 +2,9 @@
 
 This standalone suite is opt-in. It requires a disposable, single-node Kind
 cluster with working KVM, a running Lampyr installation, and **real guest apps**.
-It does not install a cluster or run in CI. Use a router image built from the
-branch under test; the suite records its image ID and arguments, but does not
-rebuild or replace it.
+The portable runner does not install a cluster. The CI flow below prepares one.
+Use a router image built from the branch under test; the runner records its
+image ID and arguments, but does not rebuild or replace it.
 
 The host needs Python 3, Go (see `go.mod`), Docker, and kubectl. The Kind node
 needs `crictl`, `nsenter`, `ss`, and curl. All four grant homes and the sole
@@ -131,6 +131,41 @@ side open and sends a one-second request. It records either the known timeout
 or an exact 503 if cleanup has since been fixed, then closes the held client
 and checks recovery. The output is labelled `DIAGNOSTIC`, not a passing
 slot-cleanup check. The fix belongs in a follow-up PR.
+
+## CI
+
+The `router-boundaries` row uses the existing disposable Kind integration flow,
+not an existing developer cluster:
+
+```sh
+LAMPYR_CLUSTER_INPUTS="$PWD/build/cluster-inputs" \
+  just router_e2e::test-integration
+```
+
+Use the prepared cluster-input directory produced by the CI build; its actual
+path may differ. The job must first build this checkout's CLI, runtime assets,
+Node rootfs, platform binaries, and controller/helper inputs, as for the other
+Kind integration rows. The direct suite command is:
+
+```sh
+LAMPYR_CI_SUITE=router-boundaries bash scripts/test-kind-integration.sh
+```
+
+This creates an owned single-node Kind cluster with KVM and a fresh, private
+kubeconfig under `build/`. It installs the same branch-built router and the
+prepared controller/helper images as the other integration suites. Four real
+standalone snapshots are built from `fixture/` before rootfs-image reclamation.
+Each build has a separate fixture workspace, so both `reuse-a` builds retain
+their own sources and artifacts while sharing one app name. Deploying A2 uses
+`--traffic A1=50,current=50`, keeping A1 active throughout.
+
+The portable runner receives the isolated kubeconfig and context, actual
+revision names, expected markers, and explicit mutation consent. It runs both
+cache modes and the separately labelled half-open diagnostic. New run
+directories and fixture manifests are kept under `build/router-e2e-results/`
+for workflow upload, including on failure. The existing integration cleanup
+removes the owned cluster, registries, and fixture workspaces; it does not
+remove these results. Existing clusters are never adopted or replaced.
 
 ## Local checks
 

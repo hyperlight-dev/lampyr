@@ -455,6 +455,19 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("release-gate.py", self.text)
         self.assertNotIn("ttl" + ".sh", self.text)
 
+    def test_router_boundaries_run_as_a_required_kind_shard(self):
+        job = self.ci["jobs"]["kind-runtime-integration"]
+        shard = next(entry for entry in job["strategy"]["matrix"]["include"]
+                     if entry["name"] == "router-boundaries")
+        self.assertEqual(shard["suite"], "router-boundaries")
+        self.assertEqual(shard["eventing"], "0")
+        self.assertEqual(shard["extras"], "0")
+        self.assertNotIn("continue-on-error", job)
+        self.assertIn("kind-runtime-integration", self.ci["jobs"]["ci-passed"]["needs"])
+        evidence = named(job, "Upload router boundary evidence")
+        self.assertEqual(evidence["if"], "always()")
+        self.assertEqual(evidence["with"]["path"], "build/router-e2e-results/")
+
     def test_ci_passed_includes_native_macos(self):
         self.assertIn("macos-cli", self.ci["jobs"]["ci-passed"]["needs"])
 

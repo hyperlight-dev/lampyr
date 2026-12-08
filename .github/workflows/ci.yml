@@ -780,6 +780,12 @@ jobs:
             extras: "1"
             release_gates: "0"
             mode_checks: reuse
+          - name: router-boundaries
+            suite: router-boundaries
+            examples: ""
+            eventing: "0"
+            extras: "0"
+            release_gates: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -905,6 +911,15 @@ jobs:
         with:
           name: lampyr-release-gates-${{ matrix.name }}-${{ github.sha }}
           path: build/release-results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload router boundary evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lampyr-router-boundaries-${{ matrix.name }}-${{ github.sha }}
+          path: build/router-e2e-results/
           if-no-files-found: ignore
           retention-days: 30
 
