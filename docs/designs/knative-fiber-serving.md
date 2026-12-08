@@ -94,15 +94,12 @@ Knative routing.
 
 ### Revision route identities
 
-The router uses `namespace/revision` as its pool key. The controller writes
-`revision-<namespace>_<revision>.json` in the `lampyr-routes` ConfigMap.
-Kubernetes namespace and Revision names cannot contain an underscore.
-
-The router can still read the old filenames. When the controller publishes
-a route, it removes the old `--` filename only if its document identifies
-the same Revision. One ConfigMap update removes the old file and adds the
-new file. The readiness check still uses the namespace, Revision name,
-and document version. This change does not enable other namespaces.
+The router uses `namespace/revision` as its pool key and watches Knative
+`Revision` and `Ingress` resources directly from the Kubernetes API, marking a
+Knative `Ingress` Ready only after its target `Revision` routes are loaded in
+memory and `agentgateway` has activated the corresponding `config.yaml`
+generation. Local `ly dev` continues to load route definitions from its
+workspace directory.
 
 ## Revision backend feasibility gate
 
@@ -211,12 +208,12 @@ Lampyr does not install KPA.
 
 | Knative setting | Lampyr meaning |
 |---|---|
-| `containerConcurrency` | must be `1`; one active request is admitted per Fiber |
+| `containerConcurrency` | `1` for `fresh-per-request`; `0` (auto, 8 per Fiber) or `1..32` for `reuse` |
 | `maxScale` | maximum concurrent Fibers for the Revision |
 | `minScale` | must be `0` until reserved Fiber capacity is implemented |
 | `timeoutSeconds` | maximum request, stream, or WebSocket lifetime |
 
-Both execution modes require `containerConcurrency=1` and `minScale=0`.
+Fresh-per-request mode requires `containerConcurrency=1`; both modes require `minScale=0`.
 Unsupported autoscaling classes or metrics make the Revision Ready condition
 false.
 

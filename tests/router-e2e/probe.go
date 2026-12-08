@@ -57,8 +57,7 @@ func request(client *http.Client, base, namespace, revision, path string) (*http
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Knative-Serving-Namespace", namespace)
-	req.Header.Set("Knative-Serving-Revision", revision)
+	req.Host = fmt.Sprintf("%s.%s.svc.cluster.local", revision, namespace)
 	return client.Do(req)
 }
 
@@ -160,8 +159,7 @@ func held(base, namespace, revision, marker, mode string) (func(), <-chan error,
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Sec-WebSocket-Version", "13")
 		req.Header.Set("Sec-WebSocket-Key", key)
-		req.Header.Set("Knative-Serving-Namespace", namespace)
-		req.Header.Set("Knative-Serving-Revision", revision)
+		req.Host = fmt.Sprintf("%s.%s.svc.cluster.local", revision, namespace)
 		if err := req.Write(conn); err != nil {
 			closeClient()
 			return nil, nil, err
@@ -271,7 +269,20 @@ func revoked(root, uid string, audit *os.File) error {
 	return fmt.Errorf("missing revoke evidence: deny=%t audit=%t", denySeen, auditSeen)
 }
 
-func connection(root, base, namespace, revision, marker, mode string) error {
+const noFiberBody = "no Fiber is available for this Revision\n"
+
+func acceptPostRevoke(status int, body string, invalidationBudget *int) (bool, bool) {
+	if status == 503 && body == noFiberBody {
+		return false, true
+	}
+	if invalidationBudget != nil && *invalidationBudget > 0 && status == 502 && strings.TrimSpace(body) == "connection refused" {
+		*invalidationBudget--
+		return true, true
+	}
+	return false, false
+}
+
+func connection(root, base, namespace, revision, marker, mode string, cacheEnabled bool) error {
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
 	var previous payload
@@ -382,6 +393,10 @@ func connection(root, base, namespace, revision, marker, mode string) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	invalidationBudget := 0
+	if cacheEnabled {
+		invalidationBudget = 1
+	}
 	if closeClient != nil {
 		if mode == "websocket-half-open" {
 			diagnostic := &http.Client{Timeout: time.Second}
@@ -395,8 +410,12 @@ func connection(root, base, namespace, revision, marker, mode string) error {
 				data, readErr := io.ReadAll(res.Body)
 				_ = res.Body.Close()
 				event("half-open-diagnostic", map[string]any{"status": res.StatusCode, "body": string(data)})
-				if readErr != nil || res.StatusCode != 503 || string(data) != "no Fiber is available for this Revision\n" {
+				consumed, ok := acceptPostRevoke(res.StatusCode, string(data), &invalidationBudget)
+				if readErr != nil || !ok {
 					return fmt.Errorf("half-open diagnostic HTTP %d: %s (%v)", res.StatusCode, data, readErr)
+				}
+				if consumed {
+					time.Sleep(25 * time.Millisecond)
 				}
 			}
 			diagnostic.CloseIdleConnections()
@@ -406,17 +425,23 @@ func connection(root, base, namespace, revision, marker, mode string) error {
 		closeClient()
 		event("held-client-closed", nil)
 	}
-	for i := 0; i < 10; i++ {
+	for i, exact503s := 0, 0; exact503s < 10; i++ {
 		res, err := request(client, base, namespace, revision, fmt.Sprintf("/?id=post-revoke-%d", i))
 		if err != nil {
 			return err
 		}
-		data, err := io.ReadAll(res.Body)
+		data, readErr := io.ReadAll(res.Body)
 		_ = res.Body.Close()
 		event("post-revoke", map[string]any{"status": res.StatusCode, "body": string(data)})
-		if err != nil || res.StatusCode != 503 || string(data) != "no Fiber is available for this Revision\n" {
-			return fmt.Errorf("post-revoke HTTP %d: %s (%v)", res.StatusCode, data, err)
+		consumed, ok := acceptPostRevoke(res.StatusCode, string(data), &invalidationBudget)
+		if readErr != nil || !ok {
+			return fmt.Errorf("post-revoke HTTP %d: %s (%v)", res.StatusCode, data, readErr)
 		}
+		if consumed {
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		exact503s++
 	}
 	return nil
 }
@@ -449,6 +474,7 @@ func proxy(listen, upstream string) error {
 
 func main() {
 	mode := flag.String("mode", "", "idle, stream, websocket, websocket-half-open, proxy, or control")
+	cacheEnabled := flag.Bool("cache", false, "whether router endpoint caching is enabled")
 	root := flag.String("root", "", "fiberd /proc/PID/root")
 	base := flag.String("router", "", "router HTTP URL")
 	namespace := flag.String("namespace", "", "Serving namespace")
@@ -461,7 +487,7 @@ func main() {
 	var err error
 	switch *mode {
 	case "idle", "stream", "websocket", "websocket-half-open":
-		err = connection(*root, *base, *namespace, *revision, *marker, *mode)
+		err = connection(*root, *base, *namespace, *revision, *marker, *mode, *cacheEnabled)
 	case "proxy":
 		err = proxy(*listen, *upstream)
 	case "control":

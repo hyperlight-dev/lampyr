@@ -17,7 +17,6 @@ const BUNDLED_SOURCES: &str = include_str!("../../k8s/upstream/sources.json");
 const BUNDLED_MANIFESTS: &[&str] = &[
     "serving-crds.yaml",
     "serving-core.yaml",
-    "kourier.yaml",
     "cert-manager.yaml",
 ];
 /// fiberd-k8s-controller labels every grant Pod it creates with this.
@@ -496,14 +495,55 @@ const RETIRED: &[(&str, &str, Option<&str>, &str)] = &[
     (RBAC, "RoleBinding", Some("default"), "lampyr-grant-home"),
     (RBAC, "Role", Some("default"), "lampyr-grant-home"),
 ];
+
+/// Ingress and route-projection objects retired only AFTER the replacement
+/// `lampyr-serving-controller` and `fiber-router` Deployments have rolled out
+/// (and after `lampyr-gateway` acquires its LoadBalancer IP on cloud clusters).
+const POST_CUTOVER_RETIRED: &[(&str, &str, Option<&str>, &str)] = &[
+    ("v1", "ConfigMap", Some(SYSTEM), "lampyr-routes"),
+    (
+        "apps/v1",
+        "Deployment",
+        Some("knative-serving"),
+        "net-kourier-controller",
+    ),
+    (
+        "apps/v1",
+        "Deployment",
+        Some("kourier-system"),
+        "3scale-kourier-gateway",
+    ),
+    ("v1", "Service", Some("kourier-system"), "kourier"),
+    ("v1", "Service", Some("kourier-system"), "kourier-internal"),
+    (
+        "v1",
+        "Service",
+        Some("knative-serving"),
+        "net-kourier-controller",
+    ),
+    ("v1", "ConfigMap", Some("knative-serving"), "config-kourier"),
+    ("v1", "Secret", Some("kourier-system"), "lampyr-kourier-tls"),
+    (
+        "v1",
+        "ServiceAccount",
+        Some("knative-serving"),
+        "net-kourier",
+    ),
+    (RBAC, "ClusterRoleBinding", None, "net-kourier"),
+    (RBAC, "ClusterRole", None, "net-kourier"),
+    ("v1", "Namespace", None, "kourier-system"),
+];
 const RBAC: &str = "rbac.authorization.k8s.io/v1";
 
-/// Removes from `inventory` the retired objects it records, and returns
-/// them. Only those are deleted, so an object of the same name Lampyr
+/// Removes from `inventory` the retired objects listed in `entries`, and
+/// returns them. Only those are deleted, so an object of the same name Lampyr
 /// never made is left alone.
-fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
+fn take_retired_from(
+    inventory: &mut Vec<Value>,
+    entries: &[(&str, &str, Option<&str>, &str)],
+) -> Vec<Value> {
     let mut retired = Vec::new();
-    for (api_version, kind, namespace, name) in RETIRED {
+    for (api_version, kind, namespace, name) in entries {
         let mut metadata = json!({ "name": name });
         if let Some(namespace) = namespace {
             metadata["namespace"] = (*namespace).into();
@@ -514,6 +554,126 @@ fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
         }
     }
     retired
+}
+
+fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
+    take_retired_from(inventory, RETIRED)
+}
+
+const KOURIER_INGRESS_FINALIZER: &str = "ingresses.networking.internal.knative.dev";
+
+fn strip_kourier_finalizer_json_patch(ingress: &Value) -> Option<(&str, &str, Value)> {
+    let namespace = ingress["metadata"]["namespace"].as_str()?;
+    let name = ingress["metadata"]["name"].as_str()?;
+    let finalizers = ingress["metadata"]["finalizers"].as_array()?;
+    let index = finalizers
+        .iter()
+        .position(|f| f.as_str() == Some(KOURIER_INGRESS_FINALIZER))?;
+    Some((
+        namespace,
+        name,
+        json!([
+            {
+                "op": "test",
+                "path": format!("/metadata/finalizers/{index}"),
+                "value": KOURIER_INGRESS_FINALIZER,
+            },
+            {
+                "op": "remove",
+                "path": format!("/metadata/finalizers/{index}"),
+            },
+        ]),
+    ))
+}
+
+fn clear_legacy_kourier_finalizers(kube: &Kube<'_>) -> Result<()> {
+    for attempt in 0..3 {
+        let raw = kube.capture(kube.command(None)?.args([
+            "get",
+            "ingresses.networking.internal.knative.dev",
+            "--all-namespaces",
+            "--ignore-not-found",
+            "--output",
+            "json",
+        ]))?;
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let list: Value = serde_json::from_str(&raw).context("decode Knative Ingresses")?;
+        let mut conflicted = false;
+        if let Some(items) = list["items"].as_array() {
+            for item in items {
+                if let Some((namespace, name, patch)) = strip_kourier_finalizer_json_patch(item) {
+                    let payload = serde_json::to_string(&patch)?;
+                    let output = kube.host.output_timeout(
+                        kube.command(Some(namespace))?.args([
+                            "patch",
+                            "ingresses.networking.internal.knative.dev",
+                            name,
+                            "--type",
+                            "json",
+                            "--patch",
+                            &payload,
+                        ]),
+                        Duration::from_secs(30),
+                    )?;
+                    if output.exit != 0 {
+                        let stderr = output.stderr.to_ascii_lowercase();
+                        if stderr.contains("notfound") || stderr.contains("not found") {
+                            continue;
+                        }
+                        if attempt < 2
+                            && (stderr.contains("test")
+                                || stderr.contains("invalid")
+                                || stderr.contains("conflict"))
+                        {
+                            conflicted = true;
+                            continue;
+                        }
+                        anyhow::bail!(
+                            "clear legacy Kourier finalizer on {namespace}/{name}: {}",
+                            output.stderr.trim()
+                        );
+                    }
+                }
+            }
+        }
+        if !conflicted {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn has_post_cutover_retired(inventory: &[Value]) -> bool {
+    POST_CUTOVER_RETIRED
+        .iter()
+        .any(|(api_version, kind, namespace, name)| {
+            let mut metadata = json!({ "name": name });
+            if let Some(namespace) = namespace {
+                metadata["namespace"] = (*namespace).into();
+            }
+            let identity = json!({ "apiVersion": api_version, "kind": kind, "metadata": metadata });
+            inventory.contains(&identity)
+        })
+}
+
+fn delete_post_cutover_retired(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let retired = take_retired_from(inventory, POST_CUTOVER_RETIRED);
+    if !retired.is_empty() {
+        // Defer persisting the trimmed inventory until finalizers are cleared
+        // so an interrupted upgrade retries finalizer cleanup on the next run.
+        delete_retired_objects(kube, installation_id, &[], retired)?;
+        clear_legacy_kourier_finalizers(kube)?;
+        if !inventory.is_empty() {
+            persist_core_inventory(kube, installation_id, inventory.clone())?;
+        }
+    }
+    Ok(())
 }
 
 fn delete_retired(
@@ -657,54 +817,6 @@ fn install_platform(
         })?;
     kube.host
         .step("Wiring your network and HTTPS ingress", || {
-            apply_bundled_manifest(kube, options, "kourier.yaml", inventory)?;
-            rollout(
-                kube,
-                "knative-serving",
-                "deployment",
-                "net-kourier-controller",
-                "180s",
-            )?;
-            rollout(
-                kube,
-                "kourier-system",
-                "deployment",
-                "3scale-kourier-gateway",
-                "180s",
-            )?;
-            if let Some(ports) = &options.ingress_ports {
-                ensure!(ports.is_array(), "ingress ports must be an array");
-                kube.patch(
-                    "kourier-system",
-                    "service",
-                    "kourier",
-                    &json!({ "spec": { "ports": ports } }),
-                )?;
-            } else {
-                kube.wait("public ingress address", Duration::from_secs(600), || {
-                    let service: Value = kube.get("kourier-system", "service", "kourier")?;
-                    Ok(service
-                        .pointer("/status/loadBalancer/ingress")
-                        .and_then(Value::as_array)
-                        .filter(|addresses| !addresses.is_empty())
-                        .map(|_| ()))
-                })?;
-            }
-            tls(kube, options.domain)?;
-            kube.patch(
-                "knative-serving",
-                "configmap",
-                "config-kourier",
-                &json!({ "data": {
-            "certs-secret-name": "lampyr-kourier-tls", "certs-secret-namespace": "kourier-system"
-        } }),
-            )?;
-            kube.patch(
-                "knative-serving",
-                "configmap",
-                "config-network",
-                &json!({ "data": { "ingress-class": "kourier.ingress.networking.knative.dev" } }),
-            )?;
             run(
                 kube,
                 Some("knative-serving"),
@@ -741,22 +853,13 @@ fn install_platform(
         )?;
         kvm_capacity(kube, Duration::from_secs(120))
     })?;
-    kube.host.step("Making things fast (fiberd-k8s-controller and protocol consumer)", || {
+    kube.host.step("Making things fast (fiberd-k8s-controller and agentgateway)", || {
         kube.apply(&json!({
             "apiVersion": "v1", "kind": "Namespace",
             "metadata": { "name": SYSTEM, "labels": { "app.kubernetes.io/managed-by": "lampyr" } }
         }))?;
+        tls(kube, options.domain, has_post_cutover_retired(inventory))?;
         install_controller(kube, options, inventory)?;
-        let router = deployment_manifest(
-            &options.root.join("k8s/fiber-router.yaml"),
-            "fiber-router",
-            "router",
-            options.router_image,
-        )?;
-        record_manifest(&router, inventory)?;
-        persist_core_inventory(kube, options.installation_id, inventory.clone())?;
-        kube.apply(&router)?;
-        rollout(kube, SYSTEM, "deployment", "fiber-router", "180s")?;
         let mut serving = deployment_manifest(
             &options.root.join("k8s/serving-controller.yaml"),
             "lampyr-serving-controller",
@@ -772,7 +875,15 @@ fn install_platform(
             env.push(json!({ "name": "FIBERD_REGISTRY_MIRRORS", "value": serde_json::to_string(&options.registry_mirrors)? }));
         }
         record_manifest(&serving, inventory)?;
+        let router = deployment_manifest(
+            &options.root.join("k8s/fiber-router.yaml"),
+            "fiber-router",
+            "router",
+            options.router_image,
+        )?;
+        record_manifest(&router, inventory)?;
         persist_core_inventory(kube, options.installation_id, inventory.clone())?;
+        kube.apply(&router)?;
         kube.apply(&serving)?;
         rollout(
             kube,
@@ -781,6 +892,61 @@ fn install_platform(
             "lampyr-serving-controller",
             "180s",
         )?;
+        rollout(kube, SYSTEM, "deployment", "fiber-router", "180s")?;
+        kube.patch(
+            "knative-serving",
+            "configmap",
+            "config-network",
+            &json!({ "data": { "ingress-class": "lampyr.ingress.networking.knative.dev" } }),
+        )?;
+        if let Some(ports) = &options.ingress_ports {
+            ensure!(ports.is_array(), "ingress ports must be an array");
+            // Free fixed NodePorts (30080/30443) held by legacy Kourier only
+            // once the new controller and router are healthy.
+            delete_post_cutover_retired(kube, options.installation_id, inventory)?;
+            kube.patch(
+                SYSTEM,
+                "service",
+                "lampyr-gateway",
+                &json!({ "spec": { "ports": ports } }),
+            )?;
+        } else {
+            let mut new_ingress_ip = String::new();
+            kube.wait("public ingress address", Duration::from_secs(600), || {
+                let service: Value = kube.get(SYSTEM, "service", "lampyr-gateway")?;
+                if let Some(addresses) = service
+                    .pointer("/status/loadBalancer/ingress")
+                    .and_then(Value::as_array)
+                    .filter(|addresses| !addresses.is_empty())
+                {
+                    if let Some(addr) = addresses[0]["ip"]
+                        .as_str()
+                        .or_else(|| addresses[0]["hostname"].as_str())
+                    {
+                        new_ingress_ip = addr.to_owned();
+                    }
+                    return Ok(Some(()));
+                }
+                Ok(None)
+            })?;
+            if has_post_cutover_retired(inventory) && !new_ingress_ip.is_empty() {
+                let old_svc = kube.optional("kourier-system", "service", "kourier")?;
+                let old_ip = old_svc.as_ref().and_then(|svc| {
+                    svc.pointer("/status/loadBalancer/ingress/0/ip")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            svc.pointer("/status/loadBalancer/ingress/0/hostname")
+                                .and_then(Value::as_str)
+                        })
+                });
+                if old_ip != Some(new_ingress_ip.as_str()) {
+                    eprintln!(
+                        "Note: public ingress moved to lampyr-gateway ({new_ingress_ip}); update wildcard DNS records from Kourier to this address."
+                    );
+                }
+            }
+            delete_post_cutover_retired(kube, options.installation_id, inventory)?;
+        }
         Ok(())
     })?;
     kube.patch("kube-system", "configmap", "lampyr-install", &json!({ "data": {
@@ -988,6 +1154,24 @@ pub fn deployment_manifest(
         .map(Value::deserialize)
         .collect::<std::result::Result<_, _>>()?;
     let mut resources = json!({ "apiVersion": "v1", "kind": "List", "items": items.into_iter().filter(|item| !item.is_null()).collect::<Vec<_>>() });
+    let init_name = format!("init-{container}");
+    if let Some(init_containers) = resources["items"]
+        .as_array_mut()
+        .and_then(|items| {
+            items.iter_mut().find(|resource| {
+                resource["kind"] == "Deployment" && resource["metadata"]["name"] == deployment
+            })
+        })
+        .and_then(|resource| resource.pointer_mut("/spec/template/spec/initContainers"))
+        .and_then(Value::as_array_mut)
+    {
+        for init in init_containers {
+            if init["name"] == init_name {
+                init["image"] = image.into();
+                init["imagePullPolicy"] = "IfNotPresent".into();
+            }
+        }
+    }
     let container = find_container(&mut resources, deployment, container)?;
     container["image"] = image.into();
     container["imagePullPolicy"] = "IfNotPresent".into();
@@ -1018,15 +1202,39 @@ pub(crate) fn find_container<'a>(
         })
 }
 
-fn tls(kube: &Kube<'_>, domain: &str) -> Result<()> {
+fn tls(kube: &Kube<'_>, domain: &str, migrate_legacy: bool) -> Result<()> {
     crate::platform_host::validate_domain(domain)?;
-    if let Some(secret) = kube.optional("kourier-system", "secret", "lampyr-kourier-tls")?
+    if let Some(secret) = kube.optional(SYSTEM, "secret", "lampyr-gateway-tls")?
         && secret
             .pointer("/metadata/annotations/lampyr.dev~1domain")
             .and_then(Value::as_str)
             == Some(domain)
     {
         return Ok(());
+    }
+    if migrate_legacy
+        && let Some(legacy) = kube.optional("kourier-system", "secret", "lampyr-kourier-tls")?
+    {
+        let legacy_domain = legacy
+            .pointer("/metadata/annotations/lampyr.dev~1domain")
+            .and_then(Value::as_str);
+        let crt = legacy.pointer("/data/tls.crt").and_then(Value::as_str);
+        let key = legacy.pointer("/data/tls.key").and_then(Value::as_str);
+        if legacy_domain == Some(domain)
+            && let (Some(crt), Some(key)) = (crt, key)
+        {
+            return kube.apply(&json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "type": "kubernetes.io/tls",
+                "metadata": {
+                    "name": "lampyr-gateway-tls",
+                    "namespace": SYSTEM,
+                    "annotations": { "lampyr.dev/domain": domain }
+                },
+                "data": { "tls.crt": crt, "tls.key": key }
+            }));
+        }
     }
     let mut parameters =
         rcgen::CertificateParams::new(vec![format!("*.{domain}"), format!("*.default.{domain}")])?;
@@ -1043,7 +1251,7 @@ fn tls(kube: &Kube<'_>, domain: &str) -> Result<()> {
     let certificate = parameters.self_signed(&key)?;
     kube.apply(&json!({
         "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
-        "metadata": { "name": "lampyr-kourier-tls", "namespace": "kourier-system", "annotations": { "lampyr.dev/domain": domain } },
+        "metadata": { "name": "lampyr-gateway-tls", "namespace": SYSTEM, "annotations": { "lampyr.dev/domain": domain } },
         "data": { "tls.crt": STANDARD.encode(certificate.pem()), "tls.key": STANDARD.encode(key.serialize_pem()) }
     }))
 }
@@ -1228,8 +1436,6 @@ pub fn health(kube: &Kube<'_>) -> Result<()> {
         (SYSTEM, "deployment", "fiber-router"),
         ("knative-serving", "deployment", "lampyr-serving-controller"),
         ("knative-serving", "deployment", "webhook"),
-        ("knative-serving", "deployment", "net-kourier-controller"),
-        ("kourier-system", "deployment", "3scale-kourier-gateway"),
     ] {
         rollout(kube, namespace, kind, name, "10s")?;
     }
@@ -1331,7 +1537,7 @@ pub(crate) fn single_node_pdbs(kube: &Kube<'_>) -> Result<()> {
             .context("Pod disruption budget namespace is missing")?;
         if matches!(
             namespace,
-            "knative-serving" | "knative-eventing" | "kourier-system"
+            "knative-serving" | "knative-eventing" | "lampyr-system"
         ) {
             kube.patch(
                 namespace,
@@ -1595,8 +1801,36 @@ metadata: {name: lampyr-grant-homes, namespace: default}
         let cert_manager = json!({"apiVersion":"v1","kind":"Namespace",
             "metadata":{"name":"cert-manager"}});
         inventory.push(cert_manager.clone());
+        let kourier_service = json!({"apiVersion":"v1","kind":"Service",
+            "metadata":{"name":"kourier","namespace":"kourier-system"}});
+        inventory.push(kourier_service.clone());
         let retired = take_retired(&mut inventory);
         assert_eq!(retired.len(), RETIRED.len());
+        assert!(!retired.contains(&kourier_service));
+        let post = take_retired_from(&mut inventory, POST_CUTOVER_RETIRED);
+        assert_eq!(post, vec![kourier_service]);
+        let kingress = json!({
+            "metadata": {
+                "name": "demo",
+                "namespace": "default",
+                "finalizers": ["custom.example/keep", "ingresses.networking.internal.knative.dev"]
+            }
+        });
+        let (ns, name, patch) = strip_kourier_finalizer_json_patch(&kingress).unwrap();
+        assert_eq!((ns, name), ("default", "demo"));
+        assert_eq!(
+            patch,
+            json!([
+                {"op": "test", "path": "/metadata/finalizers/1", "value": "ingresses.networking.internal.knative.dev"},
+                {"op": "remove", "path": "/metadata/finalizers/1"}
+            ])
+        );
+        assert!(
+            strip_kourier_finalizer_json_patch(
+                &json!({"metadata":{"name":"clean","namespace":"default"}})
+            )
+            .is_none()
+        );
         assert_eq!(
             retired[0],
             json!({"apiVersion":"apps/v1","kind":"Deployment",
@@ -1642,6 +1876,7 @@ metadata: {name: lampyr-grant-homes, namespace: default}
                 record_manifest(&item, &mut current).unwrap();
             }
             assert!(take_retired(&mut current).is_empty());
+            assert!(take_retired_from(&mut current, POST_CUTOVER_RETIRED).is_empty());
         }
     }
 

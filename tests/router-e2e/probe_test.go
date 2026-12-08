@@ -62,3 +62,27 @@ func TestPayloadIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAcceptPostRevokeBoundsCachedInvalidationToSingleClosedRelayProbe(t *testing.T) {
+	offBudget := 0
+	if _, ok := acceptPostRevoke(502, "connection refused", &offBudget); ok {
+		t.Fatal("cache-off mode must reject 502 connection refused")
+	}
+	if consumed, ok := acceptPostRevoke(503, noFiberBody, &offBudget); !ok || consumed {
+		t.Fatalf("cache-off 503 = (%v, %v), want (false, true)", consumed, ok)
+	}
+
+	onBudget := 1
+	if _, ok := acceptPostRevoke(502, "upstream call failed", &onBudget); ok {
+		t.Fatal("must reject non-refused 502 body")
+	}
+	if consumed, ok := acceptPostRevoke(502, "connection refused\n", &onBudget); !ok || !consumed || onBudget != 0 {
+		t.Fatalf("first cache-on 502 = (%v, %v) budget=%d, want (true, true) budget=0", consumed, ok, onBudget)
+	}
+	if _, ok := acceptPostRevoke(502, "connection refused", &onBudget); ok {
+		t.Fatal("second 502 must be rejected after cached endpoint invalidation")
+	}
+	if consumed, ok := acceptPostRevoke(503, noFiberBody, &onBudget); !ok || consumed {
+		t.Fatalf("subsequent 503 = (%v, %v), want (false, true)", consumed, ok)
+	}
+}

@@ -139,8 +139,7 @@ class Suite:
         args = ["curl", "--max-time", "5", "--silent", "--show-error",
                 "--write-out", "\n%{http_code}"]
         if revision:
-            args += ["-H", "Knative-Serving-Namespace: " + self.args.namespace,
-                     "-H", "Knative-Serving-Revision: " + revision]
+            args += ["-H", f"Host: {revision}.{self.args.namespace}.svc.cluster.local"]
         text = self.node_command(*args, url)
         body, code = text.rsplit("\n", 1)
         row = {"url": url, "revision": revision, "status": int(code), "body": body}
@@ -159,7 +158,7 @@ class Suite:
 
     def routed(self, revision, request_id):
         router = self.router()
-        return self.get(f"http://{router['status']['podIP']}:8080/?id={request_id}", revision)
+        return self.get(f"http://{router['status']['podIP']}:8090/?id={request_id}", revision)
 
     def cache_hits(self, revision):
         router = self.router()
@@ -255,8 +254,9 @@ class Suite:
                 ["docker", "exec", self.node, "sh", "-c",
                  'echo $$ > "$1"; shift; exec "$@"', "fixture", pidfile,
                  self.remote + "/probe", "-mode", case,
+                 "-cache=" + str(mode == "on").lower(),
                  "-root", f"/proc/{self.pid(home, 'fiberd')}/root",
-                 "-router", f"http://{router['status']['podIP']}:8080",
+                 "-router", f"http://{router['status']['podIP']}:8090",
                  "-namespace", self.args.namespace, "-revision", revision,
                  "-marker", self.args.connection_marker],
                 text=True, stdout=logfile, stderr=subprocess.PIPE)

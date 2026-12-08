@@ -58,10 +58,8 @@ flight on the old home are dropped, and requests that arrive before the new
 home is ready get 503; clients should retry. A request that still finds the
 old home asks for the new one and clones there instead.
 
-Requests reach the home through Kourier's Envoy gateway and fiber-router. Envoy's
-default circuit breakers allow about 1,024 concurrent requests to one Revision,
-so beyond roughly 1,000 Fibers at once the extra requests fail with 503 even
-when `--max-fibers` allows more. Kourier doesn't expose those limits yet.
+Requests reach the home directly from Lampyr's agentgateway ingress after its
+control sidecar acquires a Fiber endpoint.
 
 A home restores at most two Fibers per CPU at once, at most 16, and refuses a
 clone whose deadline can't cover the restores ahead of it: grant Pods run stock
