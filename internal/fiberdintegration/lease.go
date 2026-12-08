@@ -464,6 +464,10 @@ func (router *Router) Revisions() map[string]RevisionRoute {
 			target := *v.TargetConcurrency
 			v.TargetConcurrency = &target
 		}
+		if v.ActiveState != nil {
+			as := *v.ActiveState
+			v.ActiveState = &as
+		}
 		out[k] = v
 	}
 	return out
@@ -581,7 +585,7 @@ func (router *Router) beginAcquisition(
 	router.mu.RLock()
 	revision, known := router.revisions[namespace+"/"+revisionName]
 	router.mu.RUnlock()
-	if !known {
+	if !known || revision.Unready {
 		return nil, &AcquireFailure{
 			Status: http.StatusServiceUnavailable,
 			Body:   "Knative Revision is not ready\n",
