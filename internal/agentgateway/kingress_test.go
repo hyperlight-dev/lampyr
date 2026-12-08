@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,8 +24,14 @@ import (
 	"testing"
 	"time"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/structpb"
+	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -35,7 +42,6 @@ import (
 	"knative.dev/networking/pkg/apis/networking"
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
-	"gopkg.in/yaml.v3"
 )
 
 func generateTestCert(t *testing.T, host string) ([]byte, []byte) {
@@ -1931,8 +1937,357 @@ func TestWave8ExplicitTLSHostMismatchProbeTimeoutAndNumericServicePortValidation
 	}
 }
 
+func generateCustomTestCert(t *testing.T, cn string, sans []string) ([]byte, []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     sans,
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
 
+func TestWave11CNOnlyCertUnresolvedPathShadowingAndSANlessSecret(t *testing.T) {
+	gotSANs := usableCertDNSNames([]string{"ok.example.com", "*.ok.example.com", "127.0.0.1", "::1", "padded.example.com ", "foo*.example.com", "-bad.example.com", "*"})
+	if !slices.Equal(gotSANs, []string{"ok.example.com", "*.ok.example.com"}) {
+		t.Fatalf("usableCertDNSNames = %v, want [ok.example.com *.ok.example.com]", gotSANs)
+	}
 
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
 
+	dir := t.TempDir()
+	certsDir := filepath.Join(dir, "certs")
 
+	// 1. CN-only default certificate (no DNS SANs) must NOT count as TLS coverage for redirected Ingress.
+	cnDefCert, cnDefKey := generateCustomTestCert(t, "app.example.com", nil)
+	cnDefCertPath := filepath.Join(dir, "cn-default.crt")
+	cnDefKeyPath := filepath.Join(dir, "cn-default.key")
+	if err := os.WriteFile(cnDefCertPath, cnDefCert, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cnDefKeyPath, cnDefKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
+	redirCNDefaultIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "redir-cn-default", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"app.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	// 2. TLS Secrets without usable DNS SANs (CN-only or completely unnamed) must be rejected BEFORE materializing
+	// and must never mark an Ingress Ready via CommonName or rule-host fallback.
+	cnOnlyCert, cnOnlyKey := generateCustomTestCert(t, "cn-secret.example.com", nil)
+	cnOnlySecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cn-only-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: cnOnlyCert, corev1.TLSPrivateKeyKey: cnOnlyKey},
+	}
+	unnamedCert, unnamedKey := generateCustomTestCert(t, "", nil)
+	unnamedSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "unnamed-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: unnamedCert, corev1.TLSPrivateKeyKey: unnamedKey},
+	}
+	malformedCert, malformedKey := generateCustomTestCert(t, "", []string{"foo*.example.com", "-bad.example.com", "padded.example.com ", "127.0.0.1"})
+	malformedSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "malformed-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: malformedCert, corev1.TLSPrivateKeyKey: malformedKey},
+	}
+	shortCert, shortKey := generateCustomTestCert(t, "", []string{"short.default.svc"})
+	shortSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "short-svc-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: shortCert, corev1.TLSPrivateKeyKey: shortKey},
+	}
+
+	cnSecretIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cn-secret-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			TLS:        []netv1alpha1.IngressTLS{{SecretName: "cn-only-tls"}},
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"cn-secret.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	unnamedSecretIng := cnSecretIng.DeepCopy()
+	unnamedSecretIng.Name = "unnamed-secret-ing"
+	unnamedSecretIng.Spec.TLS = []netv1alpha1.IngressTLS{{SecretName: "unnamed-tls"}}
+	unnamedSecretIng.Spec.Rules[0].Hosts = []string{"rulehost.example.com"}
+
+	malformedSecretIng := cnSecretIng.DeepCopy()
+	malformedSecretIng.Name = "malformed-secret-ing"
+	malformedSecretIng.Spec.TLS = []netv1alpha1.IngressTLS{{SecretName: "malformed-tls"}}
+	malformedSecretIng.Spec.Rules[0].Hosts = []string{"padded.example.com"}
+
+	shortSvcIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "short-svc-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			TLS: []netv1alpha1.IngressTLS{{SecretName: "short-svc-tls"}},
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"short.default.svc.cluster.local"},
+				Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	// 3. Unresolved earlier path (/private -> missing-auth-svc) before healthy fallback (/ -> public-svc)
+	// must emit a rejecting route for /private so /private never falls through to public-svc!
+	publicSvc := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "public-svc", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Type:  corev1.ServiceTypeClusterIP,
+			Ports: []corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	shadowIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "shadow-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"shadow.default.svc.cluster.local"},
+				Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{
+						{
+							Path: "/private",
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "missing-auth-svc", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						},
+						{
+							Path: "/",
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "public-svc", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(redirCNDefaultIng),
+		toU(cnOnlySecret), toU(unnamedSecret), toU(malformedSecret), toU(shortSecret),
+		toU(cnSecretIng), toU(unnamedSecretIng), toU(malformedSecretIng), toU(shortSvcIng),
+		toU(publicSvc), toU(shadowIng),
+	)
+
+	tbl := NewTable()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              tbl,
+		SyncRevisions:      false,
+		ConfigPath:         cfgPath,
+		CertsDir:           certsDir,
+		DefaultCert:        cnDefCertPath,
+		DefaultKey:         cnDefKeyPath,
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ingName := range []string{"redir-cn-default", "cn-secret-ing", "unnamed-secret-ing", "malformed-secret-ing", "shadow-ing"} {
+		got, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), ingName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur netv1alpha1.Ingress
+		_ = runtime.DefaultUnstructuredConverter.FromUnstructured(got.Object, &cur)
+		if cur.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+			t.Fatalf("Ingress %s unexpectedly marked Ready: %+v", ingName, cur.Status)
+		}
+	}
+
+	cnKeyPath := filepath.Join(certsDir, certDirKey("default", "cn-only-tls", cnOnlyCert, cnOnlyKey), "tls.key")
+	if _, err := os.Stat(cnKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("CN-only TLS secret was materialized at %s (stat err=%v)", cnKeyPath, err)
+	}
+	unnamedKeyPath := filepath.Join(certsDir, certDirKey("default", "unnamed-tls", unnamedCert, unnamedKey), "tls.key")
+	if _, err := os.Stat(unnamedKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("SAN-less TLS secret was materialized at %s (stat err=%v)", unnamedKeyPath, err)
+	}
+	malformedKeyPath := filepath.Join(certsDir, certDirKey("default", "malformed-tls", malformedCert, malformedKey), "tls.key")
+	if _, err := os.Stat(malformedKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("malformed-SAN TLS secret was materialized at %s (stat err=%v)", malformedKeyPath, err)
+	}
+	gotShort, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "short-svc-ing", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curShort netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotShort.Object, &curShort)
+	if !curShort.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("short-svc-ing with cert covering expanded alias short.default.svc failed: %+v", curShort.Status)
+	}
+
+	var privRuleID, rootRuleID string
+	var privOrder, rootOrder int
+	for _, r := range ctrl.liveRules {
+		if r.Group != "default/shadow-ing" {
+			continue
+		}
+		switch r.PathPrefix {
+		case "/private":
+			privRuleID = r.ID
+			privOrder = r.Order
+			if len(r.Splits) != 0 {
+				t.Fatalf("expected /private rejecting rule to have 0 splits, got %+v", r.Splits)
+			}
+		case "/":
+			rootRuleID = r.ID
+			rootOrder = r.Order
+		}
+	}
+	if privRuleID == "" || rootRuleID == "" || privOrder >= rootOrder {
+		t.Fatalf("expected /private rejecting rule ordered before / rule, got priv=(%q,%d) root=(%q,%d) rules=%+v",
+			privRuleID, privOrder, rootRuleID, rootOrder, ctrl.liveRules)
+	}
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(cfgBytes), `^(?s:/private.*)`) {
+		t.Fatalf("rendered config missing /private rejecting regex:\n%s", cfgBytes)
+	}
+
+	// Verify ExtProcServer rejects the normal HTTP/H2C path for /private with 503.
+	epLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	epGRPC := grpc.NewServer()
+	extprocv3.RegisterExternalProcessorServer(epGRPC, &ExtProcServer{Router: router, Table: tbl})
+	go func() { _ = epGRPC.Serve(epLis) }()
+	t.Cleanup(epGRPC.Stop)
+
+	epConn, err := grpc.NewClient(epLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = epConn.Close() })
+	epStream, err := extprocv3.NewExternalProcessorClient(epConn).Process(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeMeta, _ := structpb.NewStruct(map[string]any{"id": privRuleID})
+	if err := epStream.Send(&extprocv3.ProcessingRequest{
+		MetadataContext: &corev3.Metadata{
+			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
+		},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{
+					Headers: []*corev3.HeaderValue{
+						{Key: ":method", Value: "GET"},
+						{Key: ":path", Value: "/private/secret"},
+					},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	epReply, err := epStream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if epReply.GetImmediateResponse().GetStatus().GetCode() != 503 {
+		t.Fatalf("ExtProcServer /private status = %v, want 503: %+v", epReply.GetImmediateResponse().GetStatus(), epReply)
+	}
+
+	wsSrv := httptest.NewServer(&WebSocketHandler{Router: router, Table: tbl})
+	t.Cleanup(wsSrv.Close)
+	privReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/private/secret", nil)
+	privReq.Host = "shadow.default.svc.cluster.local"
+	privReq.Header.Set("X-Lampyr-Route-Id", "ordered:"+privRuleID+","+rootRuleID)
+	privResp, err := http.DefaultClient.Do(privReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = privResp.Body.Close()
+	if privResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("unresolved /private request returned %d, want 503", privResp.StatusCode)
+	}
+}
