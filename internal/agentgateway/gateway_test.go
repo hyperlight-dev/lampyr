@@ -1571,6 +1571,198 @@ func TestWave3ConfigDurationOrderProbeExtProcRecvAndWSDrain(t *testing.T) {
 	}
 }
 
+func TestWave5PrecedenceOverflowStreamingUploadAndFiberWSBaseCtx(t *testing.T) {
+	// 1. Pathological 14 single-header rules + 1 final two-header rule (>4096 combinations if expanded)
+	// must render cleanly via ordered group dispatch without failing or truncating!
+	echoSvc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("X-Picked"))
+	}))
+	t.Cleanup(echoSvc.Close)
+	echoHost := strings.TrimPrefix(echoSvc.URL, "http://")
+
+	rules := make([]RouteRule, 0, 16)
+	rules = append(rules, RouteRule{
+		ID:         "unconditional-first",
+		Group:      "default/many",
+		Order:      1,
+		External:   true,
+		Hostnames:  []string{"many.default.localhost"},
+		PathPrefix: "/",
+		Append:     map[string]string{"X-Picked": "first"},
+		Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+	})
+	for i := 0; i < 14; i++ {
+		rules = append(rules, RouteRule{
+			ID:         fmt.Sprintf("hdr-%02d", i),
+			Group:      "default/many",
+			Order:      i + 2,
+			External:   true,
+			Hostnames:  []string{"many.default.localhost"},
+			PathPrefix: "/",
+			Headers:    map[string]string{fmt.Sprintf("X-Hdr-%02d", i): "1"},
+			Append:     map[string]string{"X-Picked": fmt.Sprintf("hdr-%02d", i)},
+			Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+		})
+	}
+	rules = append(rules, RouteRule{
+		ID:         "two-hdr-last",
+		Group:      "default/many",
+		Order:      16,
+		External:   true,
+		Hostnames:  []string{"many.default.localhost"},
+		PathPrefix: "/",
+		Headers:    map[string]string{"X-Two-A": "1", "X-Two-B": "2"},
+		Append:     map[string]string{"X-Picked": "two-hdr"},
+		Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+	})
+	rendered, err := RenderConfig(ConfigOptions{}, rules)
+	if err != nil {
+		t.Fatalf("RenderConfig failed on 14 single-header + 1 two-header rules: %v", err)
+	}
+	if !strings.Contains(string(rendered), "ordered:unconditional-first,") {
+		t.Fatalf("expected overflow group to use ordered: dispatch header:\n%s", rendered)
+	}
+
+	// 2. Streaming HTTP/1.1 POST with open upload body must be interrupted at route timeout and release Fiber lease.
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	router, fc := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			c, uErr := upgrader.Upgrade(w, r, nil)
+			if uErr != nil {
+				return
+			}
+			defer c.Close()
+			for {
+				if _, _, rErr := c.ReadMessage(); rErr != nil {
+					return
+				}
+			}
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	table := NewTable()
+	table.Replace([]RouteRule{
+		{
+			ID:         "upload-timeout",
+			External:   true,
+			PathPrefix: "/upload",
+			Timeout:    70 * time.Millisecond,
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+		},
+		{
+			ID:         "fiber-ws",
+			External:   true,
+			PathPrefix: "/ws",
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+		},
+	})
+	wsBaseCtx, cancelWSBase := context.WithCancel(context.Background())
+	defer cancelWSBase()
+	wsh := &WebSocketHandler{Router: router, Table: table, BaseCtx: wsBaseCtx}
+	srv := httptest.NewServer(wsh)
+	t.Cleanup(srv.Close)
+
+	// 1b. Verify ordered: dispatch evaluates rules in exact Order!
+	manyTable := NewTable()
+	manyTable.Replace(rules[1:]) // hdr-00 .. hdr-13 + two-hdr-last
+	manySrv := httptest.NewServer(&WebSocketHandler{Router: router, Table: manyTable})
+	t.Cleanup(manySrv.Close)
+	var ids []string
+	for _, r := range rules[1:] {
+		ids = append(ids, r.ID)
+	}
+	ordReq, _ := http.NewRequest(http.MethodGet, manySrv.URL+"/any", nil)
+	ordReq.Host = "many.default.localhost"
+	ordReq.Header.Set("X-Lampyr-Route-Id", "ordered:"+strings.Join(ids, ","))
+	ordReq.Header.Set("X-Hdr-13", "1")
+	ordReq.Header.Set("X-Two-A", "1")
+	ordReq.Header.Set("X-Two-B", "2")
+	ordResp, err := http.DefaultClient.Do(ordReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordBody, _ := io.ReadAll(ordResp.Body)
+	_ = ordResp.Body.Close()
+	if string(ordBody) != "hdr-13" {
+		t.Fatalf("ordered dispatch picked %q, want hdr-13 before two-hdr", ordBody)
+	}
+	// ClusterLocal rule in same Group must NEVER be reachable via external-https ordered dispatch!
+	privOrdRule := RouteRule{
+		ID:         "priv-in-group",
+		Group:      "default/many",
+		Order:      17,
+		External:   false,
+		Hostnames:  []string{"priv.default.svc.cluster.local"},
+		PathPrefix: "/",
+		Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+	}
+	manyTable.Replace(append([]RouteRule{privOrdRule}, rules[1:]...))
+	extPrivReq, _ := http.NewRequest(http.MethodGet, manySrv.URL+"/any", nil)
+	extPrivReq.Host = "priv.default.svc.cluster.local"
+	extPrivReq.Header.Set("X-Lampyr-Route-Id", "ordered:priv-in-group")
+	extPrivReq.Header.Set("X-Lampyr-External", "1")
+	extPrivResp, err := http.DefaultClient.Do(extPrivReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = extPrivResp.Body.Close()
+	if extPrivResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("external ordered dispatch matched ClusterLocal rule: status=%d, want 404", extPrivResp.StatusCode)
+	}
+
+	postConn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer postConn.Close()
+	_, _ = io.WriteString(postConn, "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nX-Lampyr-Route-Id: upload-timeout\r\n\r\n4\r\ndata\r\n")
+
+	uploadRelDeadline := time.Now().Add(600 * time.Millisecond)
+	uploadReleased := false
+	for time.Now().Before(uploadRelDeadline) {
+		fc.mu.Lock()
+		n := len(fc.released)
+		fc.mu.Unlock()
+		if n == 1 {
+			uploadReleased = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !uploadReleased {
+		t.Fatal("open HTTP/1.1 chunked upload held Fiber lease past route timeout")
+	}
+
+	// 3. Fiber-backed WebSocket must close and release Fiber lease when wsh.BaseCtx cancels.
+	wsConn, _, err := websocket.DefaultDialer.Dial("ws://"+strings.TrimPrefix(srv.URL, "http://")+"/ws", http.Header{
+		"X-Lampyr-Route-Id": []string{"fiber-ws"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+
+	wsh.StopAccepting()
+	cancelWSBase()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancelWait()
+	if err := wsh.Wait(waitCtx); err != nil {
+		t.Fatalf("Fiber-backed WebSocket did not exit when wsh.BaseCtx canceled: %v", err)
+	}
+	wsRelDeadline := time.Now().Add(600 * time.Millisecond)
+	for time.Now().Before(wsRelDeadline) {
+		fc.mu.Lock()
+		n := len(fc.released)
+		fc.mu.Unlock()
+		if n == 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("Fiber-backed WebSocket lease was not released after BaseCtx cancellation")
+}
+
 
 
 
