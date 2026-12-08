@@ -1254,10 +1254,25 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 	extHTTPS := doc["gateways"].(map[string]any)["external-https"].(map[string]any)
 	if listeners, ok := extHTTPS["listeners"].([]any); ok {
 		for _, raw := range listeners {
-			if raw.(map[string]any)["hostname"] == "priv.default.svc.cluster.local" {
-				t.Fatalf("ClusterLocal SNI cert leaked onto external-https:\n%s", cfgBytes)
+			h := raw.(map[string]any)["hostname"]
+			if h == "priv.default.svc.cluster.local" || h == "*.svc.cluster.local" {
+				t.Fatalf("ClusterLocal SNI cert leaked onto external-https (%v):\n%s", h, cfgBytes)
 			}
 		}
+	}
+	intHTTPS := doc["gateways"].(map[string]any)["internal-https"].(map[string]any)
+	sawExactPrivSNI := false
+	for _, raw := range intHTTPS["listeners"].([]any) {
+		h := raw.(map[string]any)["hostname"]
+		if h == "*.svc.cluster.local" {
+			t.Fatalf("single-host certificate widened into wildcard SNI listener *.svc.cluster.local:\n%s", cfgBytes)
+		}
+		if h == "priv.default.svc.cluster.local" {
+			sawExactPrivSNI = true
+		}
+	}
+	if !sawExactPrivSNI {
+		t.Fatalf("expected narrower SNI listener priv.default.svc.cluster.local on internal-https:\n%s", cfgBytes)
 	}
 
 	// Public catch-all rule (omitted Hosts) must publish unclaimed named TLS cert on external-https,
