@@ -223,17 +223,30 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			svcProxy.Transport = h.http1Transport()
 		}
 		svcProxy.FlushInterval = -1
+		svcClientCtx := request.Context()
 		svcReqCtx := traceCtx
+		var svcDeadline time.Time
 		if rule.Timeout > 0 {
+			svcDeadline = time.Now().Add(rule.Timeout)
 			var cancelSvc context.CancelFunc
-			svcReqCtx, cancelSvc = context.WithTimeout(svcReqCtx, rule.Timeout)
+			svcReqCtx, cancelSvc = context.WithDeadline(svcReqCtx, svcDeadline)
 			defer cancelSvc()
 		}
-		stopClient := context.AfterFunc(request.Context(), func() {})
-		if svcReqCtx != request.Context() {
+		svcProxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+			if !svcDeadline.IsZero() && svcClientCtx.Err() == nil && (errors.Is(svcReqCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(svcDeadline)) {
+				http.Error(w, "upstream service timed out", http.StatusGatewayTimeout)
+				return
+			}
+			if svcClientCtx.Err() != nil {
+				return
+			}
+			http.Error(w, "upstream service did not answer", http.StatusBadGateway)
+		}
+		stopClient := context.AfterFunc(svcClientCtx, func() {})
+		if svcReqCtx != svcClientCtx {
 			var cancelOnClient context.CancelFunc
 			svcReqCtx, cancelOnClient = context.WithCancel(svcReqCtx)
-			stopClient = context.AfterFunc(request.Context(), cancelOnClient)
+			stopClient = context.AfterFunc(svcClientCtx, cancelOnClient)
 			defer cancelOnClient()
 		}
 		defer stopClient()
@@ -254,13 +267,14 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	hasCustomTransport := (useH2C && h.H2CTransport != nil) || (!useH2C && h.Transport != nil)
 
 	clientCtx := request.Context()
+	acqCtx := fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout)
 	var (
 		lease   *fiberdintegration.Lease
 		failure *fiberdintegration.AcquireFailure
 	)
 	if isWSUpgrade || hasCustomTransport {
 		lease, failure = h.Router.BeginUpgradeAcquisition(
-			traceCtx,
+			acqCtx,
 			split.Namespace,
 			split.Revision,
 			request.Method,
@@ -268,7 +282,7 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		)
 	} else {
 		lease, failure = h.Router.BeginAcquisition(
-			traceCtx,
+			acqCtx,
 			split.Namespace,
 			split.Revision,
 			request.Method,

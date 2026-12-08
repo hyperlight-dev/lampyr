@@ -764,7 +764,7 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	start := time.Now()
 	toReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/slow-route", nil)
 	toReq.Header.Set("X-Lampyr-Route-Id", "short-timeout")
-	toReq.Header.Set("Traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	toReq.Header.Set("Traceparent", "00-33333333333333333333333333333333-4444444444444444-01")
 	toResp, err := http.DefaultClient.Do(toReq)
 	if err != nil {
 		t.Fatal(err)
@@ -773,8 +773,8 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	if toResp.StatusCode != http.StatusGatewayTimeout || time.Since(start) > 600*time.Millisecond {
 		t.Fatalf("route timeout status=%d elapsed=%v, want 504 within ~80ms", toResp.StatusCode, time.Since(start))
 	}
-	if gotTP, _ := upstreamTraceparent.Load("/slow-route"); !strings.Contains(fmt.Sprint(gotTP), "4bf92f3577b34da6a3ce929d0e0e4736") {
-		t.Fatalf("upstream Traceparent = %v, want trace ID 4bf92f3577b34da6a3ce929d0e0e4736", gotTP)
+	if gotTP, _ := upstreamTraceparent.Load("/slow-route"); !strings.Contains(fmt.Sprint(gotTP), "33333333333333333333333333333333") {
+		t.Fatalf("upstream Traceparent = %v, want trace ID 33333333333333333333333333333333", gotTP)
 	}
 
 	// 2b. Full-duplex HTTP/1.1 streaming: server flushes "ready\n" before client writes "ping".
@@ -997,10 +997,13 @@ func TestWebSocketHandlerReusePoolMissReverifiesAndPreservesBody(t *testing.T) {
 		t.Fatalf("clones after warm pooled hit = %d, want 1", clonesAfterWarm)
 	}
 
-	// 3. Close idle upstream connections and move session to a new server while
-	// Watch lags; streaming POST body must hit IsCachedPoolMiss, Reverify to new
-	// server, and deliver full body intact.
+	// 3. Close upstream server so http.Transport's readLoop evicts the pooled
+	// keep-alive socket, then move session to a new server while Watch lags;
+	// streaming POST body must hit IsCachedPoolMiss, Reverify to new server,
+	// and deliver full body intact.
 	upstream.CloseClientConnections()
+	upstream.Close()
+	time.Sleep(30 * time.Millisecond)
 	rebornSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		_, _ = fmt.Fprintf(w, "REBORN:%s", b)
@@ -1034,5 +1037,181 @@ func (r watchedHomeResolver) Resolve(context.Context, string, string) (fiberdint
 func (watchedHomeResolver) Forget(string, string, string) {}
 func (watchedHomeResolver) Retain(map[string]bool)        {}
 func (watchedHomeResolver) Close() error                  { return nil }
+
+type slowHomeResolver struct {
+	client fiberdintegration.FiberClient
+}
+
+func (r slowHomeResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	return fiberdintegration.HomeGrant{UID: "grant-1", Token: "token-1", MaxFibers: 8, Client: r.client}, nil
+}
+func (slowHomeResolver) Forget(string, string, string) {}
+func (slowHomeResolver) Retain(map[string]bool)        {}
+func (slowHomeResolver) Close() error                  { return nil }
+
+type slowCloneFiberClient struct {
+	*fakeFiberClient
+	delay time.Duration
+}
+
+func (s *slowCloneFiberClient) Clone(ctx context.Context, tok, sess string, d time.Duration, p []byte) (consumer.Fiber, error) {
+	select {
+	case <-time.After(s.delay):
+		return s.fakeFiberClient.Clone(ctx, tok, sess, d, p)
+	case <-ctx.Done():
+		return consumer.Fiber{}, ctx.Err()
+	}
+}
+
+type blockingSendServerStream struct {
+	grpc.ServerStream
+	ctx       context.Context
+	reqs      chan *extprocv3.ProcessingRequest
+	blockBody bool
+	unblock   chan struct{}
+}
+
+func (b *blockingSendServerStream) Context() context.Context { return b.ctx }
+func (b *blockingSendServerStream) Recv() (*extprocv3.ProcessingRequest, error) {
+	m, ok := <-b.reqs
+	if !ok {
+		return nil, io.EOF
+	}
+	return m, nil
+}
+func (b *blockingSendServerStream) Send(resp *extprocv3.ProcessingResponse) error {
+	if b.blockBody && resp.GetResponseBody() != nil {
+		<-b.unblock
+	}
+	return nil
+}
+
+func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T) {
+	// 1. Service split exceeding rule.Timeout in WebSocketHandler must return 504 (not 502).
+	slowSvc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+			w.WriteHeader(http.StatusOK)
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(slowSvc.Close)
+	svcHost := strings.TrimPrefix(slowSvc.URL, "http://")
+
+	baseFC := &fakeFiberClient{endpoint: svcHost}
+	slowFC := &slowCloneFiberClient{fakeFiberClient: baseFC, delay: 500 * time.Millisecond}
+	routesDir := t.TempDir()
+	raw, _ := json.Marshal(fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "hello-00001",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionFresh},
+		Timeout:   "30s",
+		Routed:    true,
+	})
+	if err := os.WriteFile(filepath.Join(routesDir, "revision-default_hello-00001.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	slowRouter, err := fiberdintegration.NewRouter(slowHomeResolver{client: slowFC}, routesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = slowRouter.Close() })
+
+	table := NewTable()
+	table.Replace([]RouteRule{
+		{
+			ID:         "svc-timeout",
+			External:   true,
+			PathPrefix: "/",
+			Timeout:    60 * time.Millisecond,
+			Splits:     []WeightedSplit{{ServiceHost: svcHost, Percent: 100}},
+		},
+		{
+			ID:         "acq-timeout",
+			External:   true,
+			PathPrefix: "/",
+			Timeout:    60 * time.Millisecond,
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+		},
+	})
+	wsSrv := httptest.NewServer(&WebSocketHandler{Router: slowRouter, Table: table})
+	t.Cleanup(wsSrv.Close)
+
+	svcReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/svc", nil)
+	svcReq.Header.Set("X-Lampyr-Route-Id", "svc-timeout")
+	svcResp, err := http.DefaultClient.Do(svcReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = svcResp.Body.Close()
+	if svcResp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("Service timeout status = %d, want 504", svcResp.StatusCode)
+	}
+
+	// 2. Slow Clone acquisition exceeding rule.Timeout must return 504 (not 503).
+	acqReq, _ := http.NewRequest(http.MethodGet, wsSrv.URL+"/acq", nil)
+	acqReq.Header.Set("X-Lampyr-Route-Id", "acq-timeout")
+	acqResp, err := http.DefaultClient.Do(acqReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = acqResp.Body.Close()
+	if acqResp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("Acquisition route timeout status = %d, want 504", acqResp.StatusCode)
+	}
+
+	// 3. Blocked stream.Send on body chunk must not hold Lease past route timeout.
+	fastRouter, fastFC := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	epSrv := &ExtProcServer{Router: fastRouter, Table: table}
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	reqs := make(chan *extprocv3.ProcessingRequest, 4)
+	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "acq-timeout"})
+	reqs <- &extprocv3.ProcessingRequest{
+		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				EndOfStream: true,
+				Headers:     &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":method", RawValue: []byte("GET")}, {Key: ":path", RawValue: []byte("/stream")}}},
+			},
+		},
+	}
+	reqs <- &extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{
+				EndOfStream: false,
+				Headers:     &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", RawValue: []byte("200")}}},
+			},
+		},
+	}
+	reqs <- &extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseBody{
+			ResponseBody: &extprocv3.HttpBody{Body: []byte("chunk"), EndOfStream: false},
+		},
+	}
+	bs := &blockingSendServerStream{ctx: context.Background(), reqs: reqs, blockBody: true, unblock: unblock}
+	done := make(chan error, 1)
+	go func() { done <- epSrv.Process(bs) }()
+	select {
+	case <-done:
+	case <-time.After(600 * time.Millisecond):
+		t.Fatal("ExtProcServer.Process hung past 60ms route timeout while stream.Send was blocked")
+	}
+	waitRel := time.Now().Add(time.Second)
+	for time.Now().Before(waitRel) {
+		fastFC.mu.Lock()
+		n := len(fastFC.released)
+		fastFC.mu.Unlock()
+		if n == 1 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("fresh Fiber lease was not released after blocked stream.Send hit deadline")
+}
+
 
 
