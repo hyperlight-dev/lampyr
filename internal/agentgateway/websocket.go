@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -277,19 +278,28 @@ func observeWSBody(body io.ReadWriteCloser, failed *atomic.Bool) io.ReadWriteClo
 }
 
 type duplexSafeBody struct {
-	body    io.ReadCloser
-	rc      *http.ResponseController
-	wg      sync.WaitGroup
-	closing atomic.Bool
-	sawEOF  atomic.Bool
+	body        io.ReadCloser
+	rc          *http.ResponseController
+	mu          sync.Mutex
+	drained     bool
+	wg          sync.WaitGroup
+	interrupted atomic.Bool
+	closing     atomic.Bool
+	sawEOF      atomic.Bool
 }
 
 func (d *duplexSafeBody) Read(p []byte) (int, error) {
+	if d.interrupted.Load() {
+		return 0, context.DeadlineExceeded
+	}
 	if d.closing.Load() {
 		return 0, io.EOF
 	}
 	d.wg.Add(1)
 	defer d.wg.Done()
+	if d.interrupted.Load() {
+		return 0, context.DeadlineExceeded
+	}
 	if d.closing.Load() {
 		return 0, io.EOF
 	}
@@ -304,11 +314,23 @@ func (d *duplexSafeBody) Close() error {
 	return nil
 }
 
+func (d *duplexSafeBody) interrupt() {
+	d.interrupted.Store(true)
+	d.mu.Lock()
+	if !d.drained && !d.sawEOF.Load() {
+		_ = d.rc.SetReadDeadline(time.Now())
+	}
+	d.mu.Unlock()
+}
+
 func (d *duplexSafeBody) drainBeforeReturn(req *http.Request) {
 	d.closing.Store(true)
+	d.mu.Lock()
+	d.drained = true
 	if !d.sawEOF.Load() {
 		_ = d.rc.SetReadDeadline(time.Now())
 	}
+	d.mu.Unlock()
 	d.wg.Wait()
 	req.Body = d.body
 	if d.sawEOF.Load() {
@@ -326,7 +348,11 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	defer h.endRequest()
 
 	routeID := request.Header.Get("X-Lampyr-Route-Id")
+	fromExtHTTP := request.Header.Get("X-Lampyr-External-Http") == "1"
+	fromExternal := fromExtHTTP || request.Header.Get("X-Lampyr-External") == "1"
 	request.Header.Del("X-Lampyr-Route-Id")
+	request.Header.Del("X-Lampyr-External")
+	request.Header.Del("X-Lampyr-External-Http")
 	request.Header.Del("Knative-Serving-Namespace")
 	request.Header.Del("Knative-Serving-Revision")
 
@@ -338,10 +364,31 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		http.Error(w, "invalid Knative Route selection", http.StatusBadRequest)
 		return
 	}
-	rule, ok := h.Table.Lookup(routeID)
-	if !ok {
-		http.Error(w, "Knative Route is not ready", http.StatusServiceUnavailable)
-		return
+	var (
+		rule RouteRule
+		ok   bool
+	)
+	if orderedList, isOrdered := strings.CutPrefix(routeID, "ordered:"); isOrdered {
+		rule, ok = h.lookupOrderedRule(orderedList, request, fromExternal)
+		if !ok {
+			http.NotFound(w, request)
+			return
+		}
+		if fromExtHTTP && rule.External && rule.HTTPRedirect {
+			redirHost := request.Host
+			if hostOnly, _, err := net.SplitHostPort(redirHost); err == nil && hostOnly != "" {
+				redirHost = hostOnly
+			}
+			target := "https://" + redirHost + request.URL.RequestURI()
+			http.Redirect(w, request, target, http.StatusMovedPermanently)
+			return
+		}
+	} else {
+		rule, ok = h.Table.Lookup(routeID)
+		if !ok {
+			http.Error(w, "Knative Route is not ready", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	for _, k := range sortedHeaderKeys(rule.Append) {
 		request.Header.Set(k, rule.Append[k])
@@ -362,14 +409,15 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	request.Header.Del("Knative-Serving-Revision")
 	netheader.RewriteHostOut(request)
 
+	var duplexBody *duplexSafeBody
 	isWSUpgrade := strings.EqualFold(request.Header.Get("Upgrade"), "websocket")
 	if !isWSUpgrade && request.ProtoMajor == 1 {
 		rc := http.NewResponseController(w)
 		_ = rc.EnableFullDuplex()
 		if request.Body != nil && request.Body != http.NoBody {
-			db := &duplexSafeBody{body: request.Body, rc: rc}
-			request.Body = db
-			defer db.drainBeforeReturn(request)
+			duplexBody = &duplexSafeBody{body: request.Body, rc: rc}
+			request.Body = duplexBody
+			defer duplexBody.drainBeforeReturn(request)
 		}
 	}
 	traceCtx := otel.GetTextMapPropagator().Extract(request.Context(), propagation.HeaderCarrier(request.Header))
@@ -424,7 +472,8 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			if !svcDeadline.IsZero() {
 				_ = svcRC.SetWriteDeadline(time.Now().Add(2 * time.Second))
 			}
-			if !svcDeadline.IsZero() && svcClientCtx.Err() == nil && (errors.Is(svcReqCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(svcDeadline)) {
+			timedOut := !svcDeadline.IsZero() && (errors.Is(svcReqCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(svcDeadline))
+			if timedOut && (svcClientCtx.Err() == nil || (duplexBody != nil && duplexBody.interrupted.Load())) {
 				http.Error(w, "upstream service timed out", http.StatusGatewayTimeout)
 				return
 			}
@@ -434,11 +483,19 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 			http.Error(w, "upstream service did not answer", http.StatusBadGateway)
 		}
 		stopClient := context.AfterFunc(svcClientCtx, func() {})
-		if svcReqCtx != svcClientCtx {
+		if svcReqCtx != svcClientCtx || h.BaseCtx != nil {
 			var cancelOnClient context.CancelFunc
 			svcReqCtx, cancelOnClient = context.WithCancel(svcReqCtx)
 			stopClient = context.AfterFunc(svcClientCtx, cancelOnClient)
+			if h.BaseCtx != nil {
+				stopBase := context.AfterFunc(h.BaseCtx, cancelOnClient)
+				defer stopBase()
+			}
 			defer cancelOnClient()
+		}
+		if duplexBody != nil {
+			stopBody := context.AfterFunc(svcReqCtx, duplexBody.interrupt)
+			defer stopBody()
 		}
 		defer stopClient()
 		svcWriter := w
@@ -524,6 +581,14 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	proxyBaseCtx, cancelProxy := context.WithDeadline(lease.Context(), effectiveDeadline)
 	stopClient := context.AfterFunc(clientCtx, cancelProxy)
 	defer stopClient()
+	if h.BaseCtx != nil {
+		stopBase := context.AfterFunc(h.BaseCtx, cancelProxy)
+		defer stopBase()
+	}
+	if duplexBody != nil {
+		stopBody := context.AfterFunc(proxyBaseCtx, duplexBody.interrupt)
+		defer stopBody()
+	}
 	defer cancelProxy()
 
 	var downstreamWriteFailed atomic.Bool
@@ -670,3 +735,65 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 		serveAttempt(revSnap.EndpointHostPort, revSnap.FiberID, revSnap.CloneKind, revSnap.CloneMS, false)
 	}
 }
+
+func (h *WebSocketHandler) lookupOrderedRule(orderedList string, request *http.Request, fromExternal bool) (RouteRule, bool) {
+	reqHost := strings.ToLower(strings.TrimSpace(request.Host))
+	if hostOnly, _, err := net.SplitHostPort(reqHost); err == nil {
+		reqHost = hostOnly
+	}
+	reqPath := request.URL.Path
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	for _, rawID := range strings.Split(orderedList, ",") {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		cand, ok := h.Table.Lookup(id)
+		if !ok {
+			continue
+		}
+		if fromExternal && !cand.External {
+			continue
+		}
+		if !ruleHostMatchesRequest(cand.Hostnames, reqHost) {
+			continue
+		}
+		if !hasSegmentPrefix(normalizeRulePath(cand.PathPrefix), reqPath) {
+			continue
+		}
+		headersMatch := true
+		for hk, wantVal := range cand.Headers {
+			vals := request.Header.Values(hk)
+			if len(vals) == 0 || !slices.Contains(vals, wantVal) {
+				headersMatch = false
+				break
+			}
+		}
+		if headersMatch {
+			return cand, true
+		}
+	}
+	return RouteRule{}, false
+}
+
+func ruleHostMatchesRequest(hostnames []string, reqHost string) bool {
+	if len(hostnames) == 0 {
+		return true
+	}
+	for _, h := range hostnames {
+		nh := strings.ToLower(strings.TrimSpace(h))
+		if nh == "" || nh == "*" || nh == reqHost {
+			return true
+		}
+		if strings.HasPrefix(nh, "*.") {
+			suffix := nh[1:]
+			if strings.HasSuffix(reqHost, suffix) && len(reqHost) > len(suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+

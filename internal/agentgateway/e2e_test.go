@@ -579,6 +579,24 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 			Append:     map[string]string{"X-Chosen": "special-second"},
 			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
 		},
+		{
+			ID:         "catchall-omitted-hosts",
+			Order:      6,
+			External:   true,
+			Hostnames:  []string{"*", "listed.default.example.com"},
+			PathPrefix: "/catchall",
+			Append:     map[string]string{"X-Chosen": "catchall-first"},
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
+		{
+			ID:         "listed-later",
+			Order:      7,
+			External:   true,
+			Hostnames:  []string{"listed.default.example.com"},
+			PathPrefix: "/catchall",
+			Append:     map[string]string{"X-Chosen": "listed-later"},
+			Splits:     []WeightedSplit{{ServiceHost: backendHost, Percent: 100}},
+		},
 	}
 
 	cfgBytes, err := RenderConfig(ConfigOptions{
@@ -698,6 +716,23 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 	_ = fmResp.Body.Close()
 	if fmResp.StatusCode != http.StatusOK || string(fmBody) != "ok:firstmatch.default.example.com:root-first" {
 		t.Fatalf("first-match / before /special picked wrong route: %d %q", fmResp.StatusCode, fmBody)
+	}
+
+	// Omitted-Hosts catch-all ("*") must match BOTH unlisted hosts AND beat later exact-host rules!
+	for _, host := range []string{"unlisted.default.example.com", "listed.default.example.com"} {
+		hc := newTLSClient(host)
+		hReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/catchall", httpsPort), nil)
+		hReq.Host = host
+		hResp, hErr := hc.Do(hReq)
+		if hErr != nil {
+			t.Fatalf("catchall HTTPS GET (%s) failed: %v", host, hErr)
+		}
+		hBody, _ := io.ReadAll(hResp.Body)
+		_ = hResp.Body.Close()
+		want := "ok:" + host + ":catchall-first"
+		if hResp.StatusCode != http.StatusOK || string(hBody) != want {
+			t.Fatalf("catchall (%s) = %d %q, want 200 %q", host, hResp.StatusCode, hBody, want)
+		}
 	}
 
 	// External HTTPS must NOT route private ClusterLocal host OR present private SNI cert.
