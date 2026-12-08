@@ -330,6 +330,7 @@ type revisionSpec struct {
 	containerImage string
 	template       name.Digest
 	protocol       networking.ProtocolType
+	concurrency    int64
 	maxFibers      int64
 	memory         string
 	execution      project.ExecutionPolicy
@@ -416,10 +417,6 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 	if minScale != 0 {
 		return revisionSpec{}, fmt.Errorf("minScale must be 0 until reserved Fiber capacity is supported")
 	}
-	concurrency := revision.Spec.GetContainerConcurrency()
-	if concurrency != 1 {
-		return revisionSpec{}, fmt.Errorf("containerConcurrency must be 1")
-	}
 	execution := project.ExecutionPolicy{
 		Mode:        revision.Annotations["lampyr.dev/execution-mode"],
 		IdleTimeout: revision.Annotations["lampyr.dev/idle-timeout"],
@@ -430,6 +427,16 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 	effective, err := (project.Manifest{Execution: &execution}).EffectiveExecution()
 	if err != nil {
 		return revisionSpec{}, err
+	}
+	concurrency := revision.Spec.GetContainerConcurrency()
+	if concurrency < 0 {
+		return revisionSpec{}, fmt.Errorf("containerConcurrency must be non-negative")
+	}
+	if effective.Mode == project.ExecutionFresh && concurrency != 1 {
+		return revisionSpec{}, fmt.Errorf("containerConcurrency must be 1")
+	}
+	if concurrency > 32 {
+		return revisionSpec{}, fmt.Errorf("containerConcurrency must not exceed 32")
 	}
 	timeoutSeconds := int64(300)
 	if revision.Spec.TimeoutSeconds != nil {
@@ -447,6 +454,7 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 		containerImage: container.Image,
 		template:       template,
 		protocol:       revision.GetProtocol(),
+		concurrency:    concurrency,
 		maxFibers:      maxScale,
 		memory:         memory,
 		execution:      effective,
@@ -899,20 +907,27 @@ func (r *Reconciler) publishRevision(
 	revision *servingv1.Revision,
 	spec revisionSpec,
 ) (string, error) {
+	var concurrency *int64
+	if spec.execution.Mode == project.ExecutionReuse && spec.concurrency != 1 {
+		c := spec.concurrency
+		concurrency = &c
+	}
 	document, err := json.Marshal(struct {
-		Kind      string                  `json:"kind"`
-		Namespace string                  `json:"namespace"`
-		Revision  string                  `json:"revision"`
-		Execution project.ExecutionPolicy `json:"execution"`
-		Timeout   string                  `json:"timeout"`
-		Routed    bool                    `json:"routed"`
+		Kind                 string                  `json:"kind"`
+		Namespace            string                  `json:"namespace"`
+		Revision             string                  `json:"revision"`
+		Execution            project.ExecutionPolicy `json:"execution"`
+		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		Timeout              string                  `json:"timeout"`
+		Routed               bool                    `json:"routed"`
 	}{
-		Kind:      "revision",
-		Namespace: revision.Namespace,
-		Revision:  revision.Name,
-		Execution: spec.execution,
-		Timeout:   spec.timeout.String(),
-		Routed:    revision.GetRoutingState() == servingv1.RoutingStateActive,
+		Kind:                 "revision",
+		Namespace:            revision.Namespace,
+		Revision:             revision.Name,
+		Execution:            spec.execution,
+		ContainerConcurrency: concurrency,
+		Timeout:              spec.timeout.String(),
+		Routed:               revision.GetRoutingState() == servingv1.RoutingStateActive,
 	})
 	if err != nil {
 		return "", err
