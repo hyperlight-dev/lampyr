@@ -170,12 +170,27 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		reqCtx = merged
 	}
 
-	first, err := stream.Recv()
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
+	type firstMsg struct {
+		req *extprocv3.ProcessingRequest
+		err error
+	}
+	firstCh := make(chan firstMsg, 1)
+	go func() {
+		r, rErr := stream.Recv()
+		firstCh <- firstMsg{req: r, err: rErr}
+	}()
+	var first *extprocv3.ProcessingRequest
+	select {
+	case <-reqCtx.Done():
+		return reqCtx.Err()
+	case m := <-firstCh:
+		if m.err != nil {
+			if errors.Is(m.err, io.EOF) {
+				return nil
+			}
+			return m.err
 		}
-		return err
+		first = m.req
 	}
 	reqHeaders := first.GetRequestHeaders()
 	if reqHeaders == nil {
