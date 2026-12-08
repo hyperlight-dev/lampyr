@@ -254,7 +254,6 @@ class Suite:
                 ["docker", "exec", self.node, "sh", "-c",
                  'echo $$ > "$1"; shift; exec "$@"', "fixture", pidfile,
                  self.remote + "/probe", "-mode", case,
-                 "-cache=" + str(mode == "on").lower(),
                  "-root", f"/proc/{self.pid(home, 'fiberd')}/root",
                  "-router", f"http://{router['status']['podIP']}:8090",
                  "-namespace", self.args.namespace, "-revision", revision,

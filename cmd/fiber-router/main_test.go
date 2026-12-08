@@ -368,3 +368,60 @@ func TestServeEndsRequestsWhenTheListenerFails(t *testing.T) {
 		t.Fatalf("shutdown order %v, want the request ended and the loop stopped before the router closed", got)
 	}
 }
+
+func TestServeEndsHijackedOnlyWebSocketAtDrainDeadline(t *testing.T) {
+	drain := drainTimeout
+	drainTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { drainTimeout = drain })
+
+	events := &order{}
+	var running, releases sync.WaitGroup
+	abort := make(chan struct{})
+	running.Add(1)
+	releases.Add(1)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		running.Done()
+		select {
+		case <-request.Context().Done():
+		case <-abort:
+		}
+		events.add("websocket ended")
+		releases.Done()
+	})}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- serve(ctx, listener, server, releasingRouter{fakeRouter{events}, &releases}) }()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("GET /websocket HTTP/1.1\r\nHost: router\r\n\r\n"))
+
+	running.Wait()
+	cancel()
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(800 * time.Millisecond):
+		close(abort)
+		t.Fatal("serve hung past drainTimeout when only a hijacked WebSocket was active")
+	}
+	got := events.list()
+	if slices.Index(got, "websocket ended") < 0 || slices.Index(got, "router closed") != len(got)-1 {
+		t.Fatalf("shutdown order %v, want websocket ended before router closed", got)
+	}
+}

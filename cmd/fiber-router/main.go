@@ -335,6 +335,16 @@ func serveWithDrain(ctx context.Context, listener net.Listener, server *http.Ser
 		defer close(looped)
 		router.Run(loop)
 	}()
+	var timerMu sync.Mutex
+	var drainTimer *time.Timer
+	defer func() {
+		timerMu.Lock()
+		t := drainTimer
+		timerMu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+	}()
 	drained := make(chan struct{})
 	failed := make(chan struct{})
 	go func() {
@@ -357,8 +367,10 @@ func serveWithDrain(ctx context.Context, listener net.Listener, server *http.Ser
 				extraDrain()
 			}()
 		}
-		timer := time.AfterFunc(drainTimeout, endRequests)
-		defer timer.Stop()
+		t := time.AfterFunc(drainTimeout, endRequests)
+		timerMu.Lock()
+		drainTimer = t
+		timerMu.Unlock()
 		closeCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		defer cancel()
 		if err := server.Shutdown(closeCtx); err != nil {

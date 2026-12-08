@@ -84,9 +84,7 @@ The suite:
   and sequence numbers, a matching deny-list entry and revoke audit, peer
   closure for active relays, no remaining established/listening relay socket,
   before the test client closes its own socket, and ten subsequent exact
-  503 responses (allowing at most one initial 502 `connection refused` in
-  cache-on mode when unlinking the sole grant on disk precedes the 2s Watch
-  cycle and triggers `ext_proc` cache invalidation).
+  503 responses.
 * Kills the source's real KVM helper, binds its former relay address with a
   logging proxy to a different **real** revision, and proves reachability from
   the router's network namespace before and after the routed requests. Control
