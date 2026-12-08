@@ -987,7 +987,7 @@ func (c *Controller) extractIngressRules(
 			for k, match := range httpPath.Headers {
 				headers[k] = match.Exact
 			}
-			isACME := strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge")
+			isACME := httpPath.Path == "/.well-known/acme-challenge" || strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge/")
 			candidate := RouteRule{
 				Group:        ing.Namespace + "/" + ing.Name,
 				External:     external,
@@ -1268,7 +1268,11 @@ func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 			if len(rh) == 0 || slices.Contains(rh, "*") {
 				hasExternalCatchAll = true
 			}
-			externalHosts = append(externalHosts, rh...)
+			for _, eh := range rh {
+				if eh != "*" {
+					externalHosts = append(externalHosts, eh)
+				}
+			}
 		} else {
 			internalHosts = append(internalHosts, rh...)
 		}
