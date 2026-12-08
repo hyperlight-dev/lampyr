@@ -887,16 +887,142 @@ struct KubeCutoverOps<'a, 'b> {
     installation_id: &'a str,
 }
 
+fn collect_ingress_list_inventory(
+    ingresses: Option<&Value>,
+    domain_mappings: Option<&Value>,
+    routes: Option<&Value>,
+) -> PublicIngressInventory {
+    let mut route_hosts = BTreeSet::new();
+    let mut custom_hosts = BTreeSet::new();
+    let mut foreign_routes = BTreeSet::new();
+    let mut foreign_owners = BTreeSet::new();
+    let mut has_external = false;
+    let mut needs_direct_ip_confirmation = false;
+    if let Some(list) = ingresses {
+        for item in list["items"].as_array().into_iter().flatten() {
+            let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+            if !accepts_lampyr_or_kourier_ingress_class(item) {
+                if let Some(rname) = item["metadata"]["labels"]["serving.knative.dev/route"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    foreign_routes.insert((ns.to_owned(), rname.to_owned()));
+                }
+                for owner in item["metadata"]["ownerReferences"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    if let (Some(kind), Some(oname)) =
+                        (owner["kind"].as_str(), owner["name"].as_str())
+                    {
+                        foreign_owners.insert((ns.to_owned(), kind.to_owned(), oname.to_owned()));
+                    }
+                }
+                continue;
+            }
+            let is_route_owned = item["metadata"]["labels"]["serving.knative.dev/route"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
+            for rule in item["spec"]["rules"].as_array().into_iter().flatten() {
+                if rule["visibility"].as_str() != Some("ClusterLocal") {
+                    has_external = true;
+                    let rule_hosts = rule["hosts"].as_array();
+                    if rule_hosts.is_none_or(|arr| arr.is_empty()) {
+                        needs_direct_ip_confirmation = true;
+                    }
+                    for raw_host in rule_hosts.into_iter().flatten() {
+                        let Some(s) = raw_host.as_str() else {
+                            continue;
+                        };
+                        let lowered = s.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if lowered == "*"
+                            || lowered == "localhost"
+                            || lowered.ends_with(".localhost")
+                        {
+                            needs_direct_ip_confirmation = true;
+                        }
+                        if let Some(h) = normalize_public_host(s) {
+                            if is_route_owned {
+                                route_hosts.insert(h);
+                            } else {
+                                custom_hosts.insert(h);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(list) = domain_mappings
+        && let Some(items) = list["items"].as_array()
+    {
+        for item in items {
+            let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+            let raw_name = item["metadata"]["name"].as_str().unwrap_or("");
+            if !accepts_lampyr_or_kourier_ingress_class(item)
+                || foreign_owners.contains(&(
+                    ns.to_owned(),
+                    "DomainMapping".to_owned(),
+                    raw_name.to_owned(),
+                ))
+            {
+                continue;
+            }
+            if let Some(name) = normalize_public_host(raw_name) {
+                has_external = true;
+                custom_hosts.insert(name);
+            }
+        }
+    }
+    if let Some(list) = routes
+        && let Some(items) = list["items"].as_array()
+    {
+        for item in items {
+            let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+            let rname = item["metadata"]["name"].as_str().unwrap_or("");
+            if !accepts_lampyr_or_kourier_ingress_class(item)
+                || foreign_routes.contains(&(ns.to_owned(), rname.to_owned()))
+                || foreign_owners.contains(&(ns.to_owned(), "Route".to_owned(), rname.to_owned()))
+            {
+                continue;
+            }
+            if let Some(url_str) = item["status"]["url"].as_str()
+                && let Some(host) = public_host_from_url(url_str)
+            {
+                has_external = true;
+                route_hosts.insert(host);
+            }
+            if let Some(traffic) = item["status"]["traffic"].as_array() {
+                for entry in traffic {
+                    if let Some(url_str) = entry["url"].as_str()
+                        && let Some(host) = public_host_from_url(url_str)
+                    {
+                        has_external = true;
+                        route_hosts.insert(host);
+                    }
+                }
+            }
+        }
+    }
+    for ch in &custom_hosts {
+        route_hosts.remove(ch);
+    }
+    PublicIngressInventory {
+        has_external_ingresses: has_external,
+        needs_direct_ip_confirmation,
+        route_hosts: route_hosts.into_iter().collect(),
+        custom_hosts: custom_hosts.into_iter().collect(),
+    }
+}
+
 impl CutoverOps for KubeCutoverOps<'_, '_> {
     fn kourier_service(&mut self) -> Result<Option<Value>> {
         self.kube.optional("kourier-system", "service", "kourier")
     }
 
     fn public_ingress_inventory(&mut self) -> Result<PublicIngressInventory> {
-        let mut route_hosts = BTreeSet::new();
-        let mut custom_hosts = BTreeSet::new();
-        let mut has_external = false;
-        let mut needs_direct_ip_confirmation = false;
+        let mut ing_list = None;
         if self
             .kube
             .optional(
@@ -915,42 +1041,10 @@ impl CutoverOps for KubeCutoverOps<'_, '_> {
                 "json",
             ]))?;
             if !raw.is_empty() {
-                let list: Value = serde_json::from_str(&raw).context("decode Knative Ingresses")?;
-                for item in list["items"].as_array().into_iter().flatten() {
-                    let is_route_owned = item["metadata"]["labels"]["serving.knative.dev/route"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty());
-                    for rule in item["spec"]["rules"].as_array().into_iter().flatten() {
-                        if rule["visibility"].as_str() != Some("ClusterLocal") {
-                            has_external = true;
-                            let rule_hosts = rule["hosts"].as_array();
-                            if rule_hosts.is_none_or(|arr| arr.is_empty()) {
-                                needs_direct_ip_confirmation = true;
-                            }
-                            for raw_host in rule_hosts.into_iter().flatten() {
-                                let Some(s) = raw_host.as_str() else {
-                                    continue;
-                                };
-                                let lowered = s.trim().trim_end_matches('.').to_ascii_lowercase();
-                                if lowered == "*"
-                                    || lowered == "localhost"
-                                    || lowered.ends_with(".localhost")
-                                {
-                                    needs_direct_ip_confirmation = true;
-                                }
-                                if let Some(h) = normalize_public_host(s) {
-                                    if is_route_owned {
-                                        route_hosts.insert(h);
-                                    } else {
-                                        custom_hosts.insert(h);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                ing_list = Some(serde_json::from_str(&raw).context("decode Knative Ingresses")?);
             }
         }
+        let mut dm_list = None;
         if self
             .kube
             .optional("default", "crd", "domainmappings.serving.knative.dev")?
@@ -965,21 +1059,11 @@ impl CutoverOps for KubeCutoverOps<'_, '_> {
                 "json",
             ]))?;
             if !raw.is_empty() {
-                let list: Value =
-                    serde_json::from_str(&raw).context("decode Knative DomainMappings")?;
-                if let Some(items) = list["items"].as_array() {
-                    for item in items {
-                        if let Some(name) = item["metadata"]["name"]
-                            .as_str()
-                            .and_then(normalize_public_host)
-                        {
-                            has_external = true;
-                            custom_hosts.insert(name);
-                        }
-                    }
-                }
+                dm_list =
+                    Some(serde_json::from_str(&raw).context("decode Knative DomainMappings")?);
             }
         }
+        let mut route_list = None;
         if self
             .kube
             .optional("default", "crd", "routes.serving.knative.dev")?
@@ -994,38 +1078,14 @@ impl CutoverOps for KubeCutoverOps<'_, '_> {
                 "json",
             ]))?;
             if !raw.is_empty() {
-                let list: Value = serde_json::from_str(&raw).context("decode Knative Routes")?;
-                if let Some(items) = list["items"].as_array() {
-                    for item in items {
-                        if let Some(url_str) = item["status"]["url"].as_str()
-                            && let Some(host) = public_host_from_url(url_str)
-                        {
-                            has_external = true;
-                            route_hosts.insert(host);
-                        }
-                        if let Some(traffic) = item["status"]["traffic"].as_array() {
-                            for entry in traffic {
-                                if let Some(url_str) = entry["url"].as_str()
-                                    && let Some(host) = public_host_from_url(url_str)
-                                {
-                                    has_external = true;
-                                    route_hosts.insert(host);
-                                }
-                            }
-                        }
-                    }
-                }
+                route_list = Some(serde_json::from_str(&raw).context("decode Knative Routes")?);
             }
         }
-        for ch in &custom_hosts {
-            route_hosts.remove(ch);
-        }
-        Ok(PublicIngressInventory {
-            has_external_ingresses: has_external,
-            needs_direct_ip_confirmation,
-            route_hosts: route_hosts.into_iter().collect(),
-            custom_hosts: custom_hosts.into_iter().collect(),
-        })
+        Ok(collect_ingress_list_inventory(
+            ing_list.as_ref(),
+            dm_list.as_ref(),
+            route_list.as_ref(),
+        ))
     }
 
     fn resolve_ips(&mut self, host: &str) -> BTreeSet<std::net::IpAddr> {
@@ -1233,6 +1293,17 @@ fn required_drain_targets(
     targets
 }
 
+fn target_set_sentinel_key(targets: &BTreeSet<String>) -> String {
+    use sha2::Digest as _;
+    let mut joined = String::new();
+    for t in targets {
+        joined.push_str(t);
+        joined.push('\0');
+    }
+    let hex = crate::image::hex(sha2::Sha256::digest(joined.as_bytes()).as_slice());
+    format!("*:{}", &hex[..16])
+}
+
 fn encode_verified_targets(map: &BTreeMap<String, u64>) -> Result<String> {
     use std::io::Write as _;
     let raw = serde_json::to_vec(map)?;
@@ -1244,10 +1315,11 @@ fn encode_verified_targets(map: &BTreeMap<String, u64>) -> Result<String> {
         return Ok(format!("gz:{b64}"));
     }
     // At extreme scale (>tens of thousands of routes), preserve the latest start
-    // conservatively under a sentinel key so the annotation stays well within 256 KiB.
+    // bound to the exact target-set hash so adding any target restarts the drain.
     let conservative = map.values().copied().max().unwrap_or(0);
+    let keys: BTreeSet<String> = map.keys().cloned().collect();
     Ok(serde_json::to_string(&BTreeMap::from([(
-        "*".to_owned(),
+        target_set_sentinel_key(&keys),
         conservative,
     )]))?)
 }
@@ -1401,8 +1473,10 @@ fn complete_load_balancer_cutover(
     }
 
     let now = ops.now_epoch();
-    let fallback_epoch = verified_map.get("*").copied();
     let targets = required_drain_targets(domain, &domain_hosts, &custom_hosts, &initial_snap);
+    let fallback_epoch = verified_map
+        .get(&target_set_sentinel_key(&targets))
+        .copied();
     let mut map_changed = !key_matches;
     verified_map.retain(|k, _| {
         let keep = targets.contains(k);
@@ -3481,5 +3555,131 @@ metadata: {name: activator, namespace: knative-serving}
             .unwrap();
         assert_eq!(direct_ops.activated, 1);
         assert_eq!(direct_ops.retired, 1);
+
+        // 8. Foreign ingress classes (on KIngresses, Routes, and DomainMappings, including via ownerReferences) are ignored.
+        let foreign_inv = collect_ingress_list_inventory(
+            Some(&json!({
+                "items": [
+                    {
+                        "metadata": {
+                            "name": "istio-route-ing",
+                            "namespace": "default",
+                            "labels": { "serving.knative.dev/route": "istio-route" },
+                            "annotations": {
+                                "networking.knative.dev/ingress.class": "istio.ingress.networking.knative.dev"
+                            }
+                        },
+                        "spec": {
+                            "rules": [{
+                                "visibility": "ExternalIP",
+                                "hosts": ["istio-route.default.apps.example.com"]
+                            }]
+                        }
+                    },
+                    {
+                        "metadata": {
+                            "name": "istio-dm-ing",
+                            "namespace": "default",
+                            "ownerReferences": [{ "kind": "DomainMapping", "name": "istio-dm.mycompany.com" }],
+                            "annotations": {
+                                "networking.knative.dev/ingress.class": "istio.ingress.networking.knative.dev"
+                            }
+                        },
+                        "spec": {
+                            "rules": [{
+                                "visibility": "ExternalIP",
+                                "hosts": ["istio-dm.mycompany.com"]
+                            }]
+                        }
+                    }
+                ]
+            })),
+            Some(&json!({
+                "items": [{
+                    "metadata": { "name": "istio-dm.mycompany.com", "namespace": "default" }
+                }]
+            })),
+            Some(&json!({
+                "items": [{
+                    "metadata": { "name": "istio-route", "namespace": "default" },
+                    "status": { "url": "https://istio-route.default.apps.example.com" }
+                }]
+            })),
+        );
+        assert!(
+            !foreign_inv.has_external_ingresses
+                && foreign_inv.custom_hosts.is_empty()
+                && foreign_inv.route_hosts.is_empty(),
+            "foreign ingress class leaked into Kourier cutover inventory: {foreign_inv:?}"
+        );
+
+        // 9. Compact sentinel checkpoint reuses expired epoch only for identical target set, and restarts on new target.
+        let initial_targets =
+            BTreeSet::from([target_checkpoint_id("wildcard:*.default.apps.example.com")]);
+        let sentinel_json = serde_json::to_string(&BTreeMap::from([(
+            target_set_sentinel_key(&initial_targets),
+            100u64,
+        )]))
+        .unwrap();
+        let addr_key = cutover_target_key("apps.example.com", &new_addrs, &[]);
+        let mut sentinel_ops = FakeCutoverOps {
+            kourier_svc: Some(json!({
+                "metadata": {
+                    "name": "kourier",
+                    "namespace": "kourier-system",
+                    "annotations": {
+                        KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+                        KOURIER_VERIFIED_TARGETS_ANNOTATION: sentinel_json,
+                        KOURIER_DNS_VERIFIED_ANNOTATION: "100"
+                    }
+                },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "20.1.2.3" }] } }
+            })),
+            pub_inv: PublicIngressInventory {
+                has_external_ingresses: true,
+                needs_direct_ip_confirmation: false,
+                route_hosts: vec!["new-svc.default.apps.example.com".to_owned()],
+                custom_hosts: Vec::new(),
+            },
+            dns: BTreeMap::from([
+                (
+                    "lampyr-cutover.default.apps.example.com".to_owned(),
+                    vec!["20.4.5.6".parse().unwrap()],
+                ),
+                (
+                    "new-svc.default.apps.example.com".to_owned(),
+                    vec!["20.4.5.6".parse().unwrap()],
+                ),
+            ]),
+            now: 5000,
+            flap_at: None,
+            activated: 0,
+            retired: 0,
+        };
+        let mut sentinel_inv = vec![json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "kourier", "namespace": "kourier-system" }
+        })];
+        complete_load_balancer_cutover(
+            &mut sentinel_ops,
+            "apps.example.com",
+            &new_addrs,
+            &mut sentinel_inv,
+        )
+        .unwrap();
+        assert_eq!(
+            sentinel_ops.retired, 0,
+            "sentinel checkpoint must restart drain when target set gains a new host"
+        );
+        sentinel_ops.now = 5000 + 3600;
+        complete_load_balancer_cutover(
+            &mut sentinel_ops,
+            "apps.example.com",
+            &new_addrs,
+            &mut sentinel_inv,
+        )
+        .unwrap();
+        assert_eq!(sentinel_ops.retired, 1);
     }
 }
