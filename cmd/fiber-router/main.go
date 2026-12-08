@@ -206,8 +206,13 @@ func main() {
 				log.Printf("ext_proc server: %v", err)
 			}
 		}()
+		wsHandler := &agentgateway.WebSocketHandler{
+			Router:  router,
+			Table:   table,
+			BaseCtx: agwReqCtx,
+		}
 		wsServer := &http.Server{
-			Handler:           &agentgateway.WebSocketHandler{Router: router, Table: table},
+			Handler:           wsHandler,
 			ReadHeaderTimeout: 5 * time.Second,
 			Protocols:         protocols,
 			BaseContext:       func(net.Listener) context.Context { return agwReqCtx },
@@ -239,17 +244,7 @@ func main() {
 			GenerationProbeURL: cfg.gatewayProbeURL,
 		}
 		go agwController.Run(ctx)
-		agwDrain = func() {
-			router.StopRequests()
-			drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
-			defer cancelDrain()
-			go func() { _ = wsServer.Shutdown(drainCtx) }()
-			go grpcServer.GracefulStop()
-			router.WaitRequests(drainCtx)
-			cancelAgwRequests()
-			grpcServer.Stop()
-			_ = wsServer.Close()
-		}
+		agwDrain = newAgwDrain(router, wsHandler, wsServer, grpcServer, cancelAgwRequests)
 	}
 	if cfg.metrics != "" {
 		metricsServer := &http.Server{Addr: cfg.metrics, Handler: fiberdintegration.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
@@ -308,6 +303,37 @@ func traceRouterRequest(request *http.Request) bool {
 // finish, within the Pod's terminationGracePeriodSeconds of 30 so their
 // fibers are still released before the kubelet kills the router.
 var drainTimeout = 20 * time.Second
+
+func newAgwDrain(
+	router *fiberdintegration.Router,
+	wsHandler *agentgateway.WebSocketHandler,
+	wsServer *http.Server,
+	grpcServer *grpc.Server,
+	cancelAgwRequests context.CancelFunc,
+) func() {
+	return func() {
+		router.StopRequests()
+		if wsHandler != nil {
+			wsHandler.StopAccepting()
+		}
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+		defer cancelDrain()
+		wsShutdownDone := make(chan struct{})
+		go func() {
+			defer close(wsShutdownDone)
+			_ = wsServer.Shutdown(drainCtx)
+		}()
+		go grpcServer.GracefulStop()
+		router.WaitRequests(drainCtx)
+		if wsHandler != nil {
+			_ = wsHandler.Wait(drainCtx)
+		}
+		<-wsShutdownDone
+		cancelAgwRequests()
+		grpcServer.Stop()
+		_ = wsServer.Close()
+	}
+}
 
 type routerLoop interface {
 	Run(context.Context)

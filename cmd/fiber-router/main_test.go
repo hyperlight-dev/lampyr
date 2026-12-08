@@ -21,7 +21,11 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
 	"gopkg.in/yaml.v3"
+
+	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
+	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 )
 
 func TestWriteProbeResponse(t *testing.T) {
@@ -464,3 +468,98 @@ func TestManifestRouterContainerArgsParseWithAcquireTimeoutOverride(t *testing.T
 		t.Fatalf("unexpected parsed flags: %+v", cfg)
 	}
 }
+
+type noopResolver struct{}
+
+func (noopResolver) Resolve(context.Context, string, string) (fiberdintegration.HomeGrant, error) {
+	return fiberdintegration.HomeGrant{}, fmt.Errorf("unused")
+}
+func (noopResolver) Forget(string, string, string) {}
+func (noopResolver) Retain(map[string]bool)        {}
+func (noopResolver) Close() error                  { return nil }
+
+func TestAgwDrainWaitsForServiceHTTPRequests(t *testing.T) {
+	prev := drainTimeout
+	drainTimeout = time.Second
+	t.Cleanup(func() { drainTimeout = prev })
+
+	svcEntered := make(chan struct{})
+	svcRelease := make(chan struct{})
+	svcUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(svcEntered)
+		select {
+		case <-svcRelease:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("service-drained-ok"))
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(svcUpstream.Close)
+
+	router, err := fiberdintegration.NewRouter(noopResolver{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	table := agentgateway.NewTable()
+	table.Replace([]agentgateway.RouteRule{{
+		ID:         "svc-only",
+		External:   true,
+		PathPrefix: "/",
+		Splits:     []agentgateway.WeightedSplit{{ServiceHost: strings.TrimPrefix(svcUpstream.URL, "http://"), Percent: 100}},
+	}})
+
+	agwReqCtx, cancelAgwRequests := context.WithCancel(context.Background())
+	defer cancelAgwRequests()
+	wsHandler := &agentgateway.WebSocketHandler{Router: router, Table: table, BaseCtx: agwReqCtx}
+	wsLis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsServer := &http.Server{
+		Handler:     wsHandler,
+		BaseContext: func(net.Listener) context.Context { return agwReqCtx },
+	}
+	go func() { _ = wsServer.Serve(wsLis) }()
+	t.Cleanup(func() { _ = wsServer.Close() })
+
+	grpcSrv := grpc.NewServer()
+	t.Cleanup(grpcSrv.Stop)
+
+	respCh := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+wsLis.Addr().String()+"/slow-svc", nil)
+		req.Header.Set("X-Lampyr-Route-Id", "svc-only")
+		resp, doErr := http.DefaultClient.Do(req)
+		if doErr != nil {
+			respCh <- doErr
+			return
+		}
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || buf.String() != "service-drained-ok" {
+			respCh <- fmt.Errorf("status=%d body=%q", resp.StatusCode, buf.String())
+			return
+		}
+		respCh <- nil
+	}()
+
+	<-svcEntered
+	drainDone := make(chan struct{})
+	drainFn := newAgwDrain(router, wsHandler, wsServer, grpcSrv, cancelAgwRequests)
+	go func() {
+		drainFn()
+		close(drainDone)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(svcRelease)
+	<-drainDone
+
+	if err := <-respCh; err != nil {
+		t.Fatalf("active Service-backed request was truncated during agwDrain: %v", err)
+	}
+}
+

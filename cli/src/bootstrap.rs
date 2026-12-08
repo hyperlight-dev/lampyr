@@ -562,28 +562,48 @@ fn take_retired(inventory: &mut Vec<Value>) -> Vec<Value> {
 
 const KOURIER_INGRESS_FINALIZER: &str = "ingresses.networking.internal.knative.dev";
 
+fn accepts_lampyr_or_kourier_ingress_class(ingress: &Value) -> bool {
+    let class = ingress["metadata"]["annotations"]["networking.knative.dev/ingress.class"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("");
+    matches!(
+        class,
+        "" | "kourier.ingress.networking.knative.dev" | "lampyr.ingress.networking.knative.dev"
+    )
+}
+
 fn strip_kourier_finalizer_json_patch(ingress: &Value) -> Option<(&str, &str, Value)> {
+    if !accepts_lampyr_or_kourier_ingress_class(ingress) {
+        return None;
+    }
     let namespace = ingress["metadata"]["namespace"].as_str()?;
     let name = ingress["metadata"]["name"].as_str()?;
     let finalizers = ingress["metadata"]["finalizers"].as_array()?;
     let index = finalizers
         .iter()
         .position(|f| f.as_str() == Some(KOURIER_INGRESS_FINALIZER))?;
-    Some((
-        namespace,
-        name,
-        json!([
-            {
-                "op": "test",
-                "path": format!("/metadata/finalizers/{index}"),
-                "value": KOURIER_INGRESS_FINALIZER,
-            },
-            {
-                "op": "remove",
-                "path": format!("/metadata/finalizers/{index}"),
-            },
-        ]),
-    ))
+    let mut ops = Vec::with_capacity(3);
+    if let Some(rv) = ingress["metadata"]["resourceVersion"]
+        .as_str()
+        .filter(|rv| !rv.is_empty())
+    {
+        ops.push(json!({
+            "op": "test",
+            "path": "/metadata/resourceVersion",
+            "value": rv,
+        }));
+    }
+    ops.push(json!({
+        "op": "test",
+        "path": format!("/metadata/finalizers/{index}"),
+        "value": KOURIER_INGRESS_FINALIZER,
+    }));
+    ops.push(json!({
+        "op": "remove",
+        "path": format!("/metadata/finalizers/{index}"),
+    }));
+    Some((namespace, name, Value::Array(ops)))
 }
 
 fn clear_legacy_kourier_finalizers(kube: &Kube<'_>) -> Result<()> {
@@ -2582,6 +2602,33 @@ metadata: {name: lampyr-grant-homes, namespace: default}
                 &json!({"metadata":{"name":"clean","namespace":"default"}})
             )
             .is_none()
+        );
+        let (_, _, rv_patch) = strip_kourier_finalizer_json_patch(&json!({
+            "metadata": {
+                "name": "demo",
+                "namespace": "default",
+                "resourceVersion": "42",
+                "finalizers": ["ingresses.networking.internal.knative.dev"]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            rv_patch[0],
+            json!({"op": "test", "path": "/metadata/resourceVersion", "value": "42"})
+        );
+        assert!(
+            strip_kourier_finalizer_json_patch(&json!({
+                "metadata": {
+                    "name": "istio-owned",
+                    "namespace": "other-ns",
+                    "annotations": {
+                        "networking.knative.dev/ingress.class": "istio.ingress.networking.knative.dev"
+                    },
+                    "finalizers": ["ingresses.networking.internal.knative.dev"]
+                }
+            }))
+            .is_none(),
+            "must not strip finalizers from Ingresses owned by foreign ingress classes"
         );
         assert_eq!(
             retired[0],
