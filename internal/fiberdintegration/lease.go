@@ -72,6 +72,7 @@ type Lease struct {
 	clientCtx        context.Context
 	revCtx           context.Context
 	spanCtx          context.Context
+	acqTraceCtx      context.Context
 	serverSpan       trace.Span
 }
 
@@ -196,7 +197,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 
 	lease.recordReuseCache("reverify")
 	lease.transitionStage("acquire")
-	mergedCtx, cancelMerged := context.WithCancel(lease.revCtx)
+	mergedCtx, cancelMerged := context.WithCancel(lease.acqTraceCtx)
 	stop := context.AfterFunc(ctx, cancelMerged)
 	reverified, keepRunning, err := fn(mergedCtx, lease.onRetry)
 	stop()
@@ -458,6 +459,18 @@ func NewVerifyBodyGuard(body io.ReadCloser) (io.ReadCloser, func() bool) {
 	return g, g.wasRead.Load
 }
 
+type routeTimeoutKey struct{}
+
+// WithRouteTimeout bounds Fiber acquisition and Lease.Deadline by timeout when
+// timeout is positive and shorter than the Revision's own timeout, reporting
+// expiry as 504 Gateway Timeout while preserving client-cancellation accounting.
+func WithRouteTimeout(ctx context.Context, timeout time.Duration) context.Context {
+	if timeout <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, routeTimeoutKey{}, timeout)
+}
+
 // IsCachedPoolMiss reports whether err came from an idle-only Fiber transport
 // refusing to open a new TCP connection on a cached reuse endpoint.
 func IsCachedPoolMiss(err error) bool {
@@ -561,6 +574,9 @@ func (router *Router) beginAcquisition(
 	})
 
 	timeout, _ := time.ParseDuration(revision.Timeout)
+	if rt, ok := clientCtx.Value(routeTimeoutKey{}).(time.Duration); ok && rt > 0 && (timeout <= 0 || rt < timeout) {
+		timeout = rt
+	}
 	deadline := time.Now().Add(timeout)
 	revCtx, cancel := context.WithTimeout(clientCtx, timeout)
 	defer func() {
@@ -761,6 +777,7 @@ func (router *Router) beginAcquisition(
 		clientCtx:        clientCtx,
 		revCtx:           revCtx,
 		spanCtx:          spanCtx,
+		acqTraceCtx:      acquireTraceCtx,
 		serverSpan:       serverSpan,
 	}
 	if reverify == nil {
