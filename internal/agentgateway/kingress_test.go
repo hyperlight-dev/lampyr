@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1498,6 +1499,178 @@ func TestWave3KingressProbeHostAliasH2CEmptyHeaderOrderAndExpandedHosts(t *testi
 		t.Fatalf("swapping Ingress path order produced identical config:\n%s", cfgFirst)
 	}
 }
+
+func TestWave5RedirectTLSGuardOmittedHostsAndProjectedNonLampyrRevision(t *testing.T) {
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	// 1. Redirected external Ingress with no TLS cert available.
+	redirIng := &netv1alpha1.Ingress{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "redir-no-tls",
+			Namespace:  "default",
+			Generation: 1,
+			Annotations: map[string]string{
+				networking.IngressClassAnnotationKey: IngressClass,
+			},
+		},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"secure.default.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{
+								ServiceNamespace: "default",
+								ServiceName:      "hello-00001",
+								ServicePort:      intstr.FromInt(80),
+							},
+							Percent: 100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+
+	// 2 & 3. Omitted Hosts on Rule 0 before exact Host on Rule 1, AND ordinary non-Lampyr Knative Revision in SyncRevisions=false mode!
+	vanillaRev := &servingv1.Revision{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{Name: "vanilla-00001", Namespace: "default"},
+	}
+	vanillaSvc := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "vanilla-00001", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Type:  corev1.ServiceTypeClusterIP,
+			Ports: []corev1.ServicePort{{Name: "http", Port: 80, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	catchAllIng := &netv1alpha1.Ingress{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "catchall-first",
+			Namespace:  "default",
+			Generation: 1,
+			Annotations: map[string]string{
+				networking.IngressClassAnnotationKey: IngressClass,
+			},
+		},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{
+				{
+					// Omitted Hosts: catch-all rule declared BEFORE api.example.com!
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{
+									ServiceNamespace: "default",
+									ServiceName:      "vanilla-00001",
+									ServicePort:      intstr.FromInt(80),
+								},
+								AppendHeaders: map[string]string{
+									"Knative-Serving-Namespace": "default",
+									"Knative-Serving-Revision":  "vanilla-00001",
+								},
+								Percent: 100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"api.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{
+									ServiceNamespace: "default",
+									ServiceName:      "hello-00001",
+									ServicePort:      intstr.FromInt(80),
+								},
+								Percent: 100,
+							}},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(redirIng), toU(vanillaRev), toU(vanillaSvc), toU(catchAllIng),
+	)
+
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      false,
+		ConfigPath:         filepath.Join(t.TempDir(), "config.yaml"),
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. redir-no-tls must stay NotReady (TLSNotReady) until TLS exists!
+	gotRedir, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-no-tls", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curRedir netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotRedir.Object, &curRedir)
+	if curRedir.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redirected Ingress marked Ready without any external TLS certificate: %+v", curRedir.Status)
+	}
+
+	// 2 & 3. catchall-first must resolve vanilla-00001 as ServiceHost, be Ready=True, and expand Rule 0 Hostnames to ["*", "api.example.com"]!
+	gotCatchAll, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "catchall-first", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curCatchAll netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotCatchAll.Object, &curCatchAll)
+	if !curCatchAll.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("catchall-first targeting ordinary non-Lampyr Revision stayed pending: %+v", curCatchAll.Status)
+	}
+	var sawCatchAllExpanded bool
+	for _, r := range ctrl.liveRules {
+		if len(r.Splits) == 1 && r.Splits[0].ServiceHost == "vanilla-00001.default.svc.cluster.local:80" {
+			if slices.Contains(r.Hostnames, "*") && slices.Contains(r.Hostnames, "api.example.com") {
+				sawCatchAllExpanded = true
+			}
+		}
+	}
+	if !sawCatchAllExpanded {
+		t.Fatalf("expected omitted-Hosts Rule 0 to normalize to [*, api.example.com] and resolve vanilla ServiceHost: %+v", ctrl.liveRules)
+	}
+}
+
 
 
 

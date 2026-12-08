@@ -417,7 +417,13 @@ func (c *Controller) Sync(ctx context.Context) error {
 			addRule(r)
 		}
 		sniTLS = append(sniTLS, tlsEntries...)
-		if targetsReady {
+		if !redirectRulesCoveredByTLS(ingRules, hasDefaultTLS, tlsEntries) {
+			toMarkPending = append(toMarkPending, pendingIngress{
+				ing:     &ing,
+				reason:  "TLSNotReady",
+				message: "HTTPS redirect requires an external TLS certificate covering every redirected hostname",
+			})
+		} else if targetsReady {
 			toMarkReady = append(toMarkReady, &ing)
 		} else {
 			toMarkPending = append(toMarkPending, pendingIngress{
@@ -662,6 +668,94 @@ func (c *Controller) kourierControllerActive(ctx context.Context) bool {
 	return true
 }
 
+func redirectRulesCoveredByTLS(rules []RouteRule, hasDefaultTLS bool, tlsEntries []SNITLS) bool {
+	if hasDefaultTLS {
+		return true
+	}
+	var extTLS []SNITLS
+	for _, te := range tlsEntries {
+		if !te.InternalOnly {
+			extTLS = append(extTLS, te)
+		}
+	}
+	for _, r := range rules {
+		if !r.External || !r.HTTPRedirect {
+			continue
+		}
+		if len(extTLS) == 0 {
+			return false
+		}
+		if len(r.Hostnames) == 0 {
+			hasCatchAllCert := false
+			for _, te := range extTLS {
+				if te.Hostname == "" {
+					hasCatchAllCert = true
+					break
+				}
+			}
+			if !hasCatchAllCert {
+				return false
+			}
+			continue
+		}
+		for _, rh := range r.Hostnames {
+			rn := strings.ToLower(strings.TrimSpace(rh))
+			covered := false
+			for _, te := range extTLS {
+				tn := strings.ToLower(strings.TrimSpace(te.Hostname))
+				if tn == "" {
+					covered = true
+					break
+				}
+				if rn == "*" || strings.HasPrefix(rn, "*.") {
+					if tn == rn {
+						covered = true
+						break
+					}
+					continue
+				}
+				if x509WildcardMatches(tn, rn) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c *Controller) isProjectedLampyrBackend(ctx context.Context, namespace, name string) (bool, error) {
+	if c.API == nil || namespace == "" || name == "" {
+		return true, nil
+	}
+	if revRaw, err := c.API.Resource(revisionGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{}); err == nil {
+		return strings.TrimSpace(revRaw.GetAnnotations()["lampyr.dev/fiberd-template"]) != "", nil
+	} else if !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("get Revision %s/%s: %w", namespace, name, err)
+	}
+	svcRaw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("get Service %s/%s: %w", namespace, name, err)
+	}
+	var svc corev1.Service
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(svcRaw.Object, &svc); err != nil {
+		return false, nil
+	}
+	extName := strings.ToLower(strings.TrimSpace(svc.Spec.ExternalName))
+	if svc.Labels["app.kubernetes.io/managed-by"] == "lampyr" ||
+		strings.HasPrefix(extName, "fiber-router.") ||
+		strings.HasPrefix(extName, "fiber-router-h2c.") {
+		return true, nil
+	}
+	return false, nil
+}
+
 func (c *Controller) isRevisionBackendH2C(ctx context.Context, namespace, revision string) (bool, error) {
 	if c.API == nil || namespace == "" || revision == "" {
 		return false, nil
@@ -767,6 +861,9 @@ func (c *Controller) extractIngressRules(
 			targetsReady = false
 			continue
 		}
+		if !hasSpecifiedHosts {
+			hostnames = []string{"*"}
+		}
 		// Ensure earlier wildcard rules also enter the exact-host lookup bucket
 		// for any matching exact host declared on a later rule of this Ingress.
 		if len(hostnames) > 0 {
@@ -824,7 +921,16 @@ func (c *Controller) extractIngressRules(
 				if !hasKnativeRevHeader {
 					_, hasKnativeRevHeader = httpPath.AppendHeaders["Knative-Serving-Revision"]
 				}
-				isPendingLampyr := knownLampyr[key] || (!c.SyncRevisions && hasKnativeRevHeader) || (c.SyncRevisions && hasKnativeRevHeader && !knownNonLampyr[key])
+				isPendingLampyr := knownLampyr[key] || (c.SyncRevisions && hasKnativeRevHeader && !knownNonLampyr[key])
+				if !isPendingLampyr && !c.SyncRevisions && hasKnativeRevHeader {
+					if _, knownRoute := revisions[key]; !knownRoute {
+						var projErr error
+						isPendingLampyr, projErr = c.isProjectedLampyrBackend(ctx, ns, revName)
+						if projErr != nil {
+							return nil, projErr, false
+						}
+					}
+				}
 				var serviceHost string
 				if rev, ok := revisions[key]; ok {
 					splitH2C = knativePortH2C
@@ -883,6 +989,7 @@ func (c *Controller) extractIngressRules(
 			}
 			isACME := strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge")
 			candidate := RouteRule{
+				Group:        ing.Namespace + "/" + ing.Name,
 				External:     external,
 				HTTPRedirect: external && !isACME && ing.Spec.HTTPOption == netv1alpha1.HTTPOptionRedirected,
 				Hostnames:    hostnames,
