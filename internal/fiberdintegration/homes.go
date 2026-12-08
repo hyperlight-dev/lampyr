@@ -186,6 +186,12 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 		case <-ctx.Done():
 			return HomeGrant{}, ctx.Err()
 		}
+		grants.mu.Lock()
+		evicted := grants.homes[key] != cache || cache.epoch < grants.resetEpochs[key]
+		grants.mu.Unlock()
+		if evicted {
+			return HomeGrant{}, fmt.Errorf("CapacityGrant %s/%s was invalidated during refresh", namespace, name)
+		}
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -225,11 +231,13 @@ func (grants *CallerGrants) refresh(cache *homeCache, namespace, name string) {
 	}
 	if cache.epoch < grants.resetEpochs[key] {
 		cache.mu.Lock()
+		cache.homes = nil
 		cache.lastErr = fmt.Errorf("CapacityGrant %s/%s was reset during refresh", namespace, name)
 		cache.nextAsk = now.Add(askBackoff)
 		close(cache.asking)
 		cache.asking = nil
 		cache.mu.Unlock()
+		grants.prune()
 		if grants.homes[key] == nil && grants.inFlightRefreshes[key] == 0 {
 			delete(grants.resetEpochs, key)
 		}
@@ -644,6 +652,12 @@ func (grants *CallerGrants) Reset(namespace, name string) {
 		grants.resetEpochs = make(map[string]uint64)
 	}
 	key := namespace + "/" + name
+	if old := grants.homes[key]; old != nil {
+		old.mu.Lock()
+		old.homes = nil
+		old.lastErr = fmt.Errorf("CapacityGrant %s/%s was reset", namespace, name)
+		old.mu.Unlock()
+	}
 	grants.resetEpochs[key]++
 	grants.homes[key] = &homeCache{epoch: grants.resetEpochs[key]}
 	grants.prune()

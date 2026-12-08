@@ -1553,3 +1553,77 @@ func TestCallerGrantsResetThenRetainRejectsStaleInFlightRefresh(t *testing.T) {
 	}
 }
 
+func TestCallerGrantsResetClearsWarmHomesFromInvalidatedCache(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apiVersion": "fiberd.io/v1alpha1",
+			"kind":       "CapacityGrant",
+			"metadata":   map[string]any{"namespace": "default", "name": "demo"},
+			"spec":       map[string]any{"fibers": map[string]any{"max": 4}},
+		})
+	}))
+	t.Cleanup(apiSrv.Close)
+
+	var blockNext atomic.Bool
+	askEntered := make(chan struct{})
+	allowAsk := make(chan struct{})
+	var seq atomic.Int32
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if blockNext.CompareAndSwap(true, false) {
+			close(askEntered)
+			<-allowAsk
+		}
+		n := seq.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"serverName":"home","grants":[{"uid":"uid-%d","address":"127.0.0.1:19999","token":"tok-%d","expiresAt":%q}]}`,
+			n, n, time.Now().Add(time.Hour).UTC().Format(time.RFC3339Nano))
+	}))
+	t.Cleanup(issuer.Close)
+
+	grants := &CallerGrants{
+		API:    apiAt(t, apiSrv.URL),
+		Issuer: issuer.URL,
+		HTTP:   issuer.Client(),
+		Dial: func(context.Context, string, string) (FiberClient, error) {
+			return &testFiberClient{}, nil
+		},
+	}
+	t.Cleanup(func() { _ = grants.Close() })
+
+	// 1. Populate cache.homes with uid-1 and hold its connection open.
+	initial, err := grants.Resolve(context.Background(), "default", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hold(initial.Client); err != nil {
+		t.Fatal(err)
+	}
+	defer drop(initial.Client)
+
+	// 2. Mark uid-1 failed so the next Resolve enters refresh while cache.homes still holds uid-1.
+	grants.Forget("default", "demo", initial.UID)
+	blockNext.Store(true)
+
+	type resOut struct {
+		grant HomeGrant
+		err   error
+	}
+	waiterDone := make(chan resOut, 1)
+	go func() {
+		g, rErr := grants.Resolve(context.Background(), "default", "demo")
+		waiterDone <- resOut{grant: g, err: rErr}
+	}()
+	<-askEntered
+
+	// 3. Reset("default", "demo") invalidates the old cache while waiter is blocked on asking.
+	grants.Reset("default", "demo")
+	close(allowAsk)
+
+	got := <-waiterDone
+	if got.err == nil {
+		t.Fatalf("Resolve after Reset returned stale pre-Reset home %q instead of failing", got.grant.UID)
+	}
+}
+
+

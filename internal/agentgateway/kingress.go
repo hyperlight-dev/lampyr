@@ -4,6 +4,7 @@
 package agentgateway
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -29,9 +30,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/dynamic"
 	"knative.dev/networking/pkg/apis/networking"
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
+	knativeingress "knative.dev/networking/pkg/ingress"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
 )
 
@@ -287,6 +290,12 @@ func (c *Controller) Sync(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list Knative Ingresses: %w", err)
 	}
+	slices.SortFunc(list.Items, func(a, b unstructured.Unstructured) int {
+		if c := cmp.Compare(a.GetNamespace(), b.GetNamespace()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.GetName(), b.GetName())
+	})
 	desiredReferenced := collectReferencedServices(list.Items)
 	stagedReferenced := make(map[string]bool, len(desiredReferenced)+len(c.liveReferenced))
 	for k := range desiredReferenced {
@@ -335,9 +344,12 @@ func (c *Controller) Sync(ctx context.Context) error {
 
 	var rules []RouteRule
 	seenRuleIDs := map[string]bool{}
+	nextOrder := 1
 	addRule := func(rule RouteRule) {
 		if !seenRuleIDs[rule.ID] {
 			seenRuleIDs[rule.ID] = true
+			rule.Order = nextOrder
+			nextOrder++
 			rules = append(rules, rule)
 		}
 	}
@@ -428,6 +440,14 @@ func (c *Controller) Sync(ctx context.Context) error {
 		if !rev.Routed && !(c.SyncRevisions && (revSnap.active[key] || desiredReferenced[key])) {
 			continue
 		}
+		revH2C := rev.H2C
+		if !c.SyncRevisions && !revH2C {
+			detectedH2C, transientErr := c.isRevisionBackendH2C(ctx, rev.Namespace, rev.Revision)
+			if transientErr != nil {
+				return transientErr
+			}
+			revH2C = detectedH2C
+		}
 		timeout, _ := time.ParseDuration(rev.Timeout)
 		revRule := RouteRule{
 			External: false,
@@ -440,12 +460,12 @@ func (c *Controller) Sync(ctx context.Context) error {
 			Splits: []WeightedSplit{{
 				Namespace: rev.Namespace,
 				Revision:  rev.Revision,
-				H2C:       rev.H2C,
+				H2C:       revH2C,
 				Reuse:     rev.Execution.Mode == project.ExecutionReuse,
 				Percent:   100,
 			}},
 			Timeout: timeout,
-			H2C:     rev.H2C,
+			H2C:     revH2C,
 		}
 		revRule.ID = StableRouteID("rev", rev.Namespace, rev.Revision, revRule)
 		addRule(revRule)
@@ -642,6 +662,35 @@ func (c *Controller) kourierControllerActive(ctx context.Context) bool {
 	return true
 }
 
+func (c *Controller) isRevisionBackendH2C(ctx context.Context, namespace, revision string) (bool, error) {
+	if c.API == nil || namespace == "" || revision == "" {
+		return false, nil
+	}
+	raw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, revision, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get Revision Service %s/%s: %w", namespace, revision, err)
+	}
+	var svc corev1.Service
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &svc); err != nil {
+		return false, nil
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(svc.Spec.ExternalName)), "fiber-router-h2c.") {
+		return true, nil
+	}
+	for _, p := range svc.Spec.Ports {
+		if p.Protocol != "" && p.Protocol != corev1.ProtocolTCP {
+			continue
+		}
+		if p.Port == 81 || isServicePortH2C(p) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func isServicePortH2C(p corev1.ServicePort) bool {
 	return isH2CPortName(p.Name) || (p.AppProtocol != nil && (strings.EqualFold(*p.AppProtocol, "kubernetes.io/h2c") || strings.EqualFold(*p.AppProtocol, "h2c")))
 }
@@ -701,12 +750,53 @@ func (c *Controller) extractIngressRules(
 	var out []RouteRule
 	targetsReady := true
 	seenIDs := map[string]bool{}
-	for _, rule := range ing.Spec.Rules {
+	for ruleIdx, rule := range ing.Spec.Rules {
 		if rule.HTTP == nil {
 			continue
 		}
 		external := rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal
+		hasSpecifiedHosts := false
+		for _, rh := range rule.Hosts {
+			if strings.TrimSpace(rh) != "" {
+				hasSpecifiedHosts = true
+				break
+			}
+		}
 		hostnames := expandHosts(rule.Hosts)
+		if hasSpecifiedHosts && len(hostnames) == 0 {
+			targetsReady = false
+			continue
+		}
+		// Ensure earlier wildcard rules also enter the exact-host lookup bucket
+		// for any matching exact host declared on a later rule of this Ingress.
+		if len(hostnames) > 0 {
+			seenHost := make(map[string]bool, len(hostnames))
+			var wildcards []string
+			for _, h := range hostnames {
+				norm := strings.ToLower(h)
+				seenHost[norm] = true
+				if h == "*" || strings.HasPrefix(norm, "*.") {
+					wildcards = append(wildcards, norm)
+				}
+			}
+			if len(wildcards) > 0 {
+				for _, laterRule := range ing.Spec.Rules[ruleIdx+1:] {
+					for _, lh := range expandHosts(laterRule.Hosts) {
+						lnorm := strings.ToLower(lh)
+						if lh == "*" || strings.HasPrefix(lnorm, "*.") || seenHost[lnorm] {
+							continue
+						}
+						for _, wc := range wildcards {
+							if dnsPatternMatches(wc, lnorm) {
+								seenHost[lnorm] = true
+								hostnames = append(hostnames, lh)
+								break
+							}
+						}
+					}
+				}
+			}
+		}
 		for _, httpPath := range rule.HTTP.Paths {
 			var splits []WeightedSplit
 			var maxTimeout time.Duration
@@ -787,11 +877,9 @@ func (c *Controller) extractIngressRules(
 				continue
 			}
 			h2c := anyH2C && allH2C
-			headers := map[string]string{}
+			headers := make(map[string]string, len(httpPath.Headers))
 			for k, match := range httpPath.Headers {
-				if match.Exact != "" {
-					headers[k] = match.Exact
-				}
+				headers[k] = match.Exact
 			}
 			isACME := strings.HasPrefix(httpPath.Path, "/.well-known/acme-challenge")
 			candidate := RouteRule{
@@ -817,16 +905,42 @@ func (c *Controller) extractIngressRules(
 	return out, nil, targetsReady
 }
 
-func expandHosts(hosts []string) []string {
+func isReservedProbeHost(host string) bool {
+	return strings.EqualFold(strings.TrimSpace(host), ConfigProbeHost)
+}
+
+func dedupeTLSNames(hosts []string) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, h := range hosts {
 		h = strings.TrimSpace(h)
-		if h == "" || seen[h] {
+		if h == "" || isReservedProbeHost(h) || seen[h] {
 			continue
 		}
 		seen[h] = true
 		out = append(out, h)
+	}
+	return out
+}
+
+func expandHosts(hosts []string) []string {
+	var cleaned []string
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" || isReservedProbeHost(h) {
+			continue
+		}
+		cleaned = append(cleaned, h)
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	expanded := knativeingress.ExpandedHosts(sets.New(cleaned...))
+	var out []string
+	for _, h := range sets.List(expanded) {
+		if !isReservedProbeHost(h) {
+			out = append(out, h)
+		}
 	}
 	return out
 }
@@ -873,26 +987,38 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 			return nil, nil, nil, fmt.Errorf("TLS secret %s/%s is missing or invalid", ns, tlsSpec.SecretName)
 		}
 		dirs = append(dirs, dirName)
-		hosts := expandHosts(tlsSpec.Hosts)
+		hasExplicitTLSHosts := hasNonEmptyString(tlsSpec.Hosts)
+		hosts := dedupeTLSNames(tlsSpec.Hosts)
+		if hasExplicitTLSHosts && len(hosts) == 0 {
+			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s specifies only reserved hostnames", idx, ing.Namespace, ing.Name)
+		}
 		if len(hosts) == 0 {
 			hasCatchAllRule := false
 			hasExternalRule := false
 			hasInternalRule := false
 			var ruleHosts []string
 			for _, rule := range ing.Spec.Rules {
+				hadSpecified := hasNonEmptyString(rule.Hosts)
+				rh := dedupeTLSNames(rule.Hosts)
+				if hadSpecified && len(rh) == 0 {
+					continue
+				}
 				if rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal {
 					hasExternalRule = true
 				} else {
 					hasInternalRule = true
 				}
-				rh := expandHosts(rule.Hosts)
 				if len(rh) == 0 || slices.Contains(rh, "*") {
 					hasCatchAllRule = true
 				}
 				ruleHosts = append(ruleHosts, rh...)
 			}
-			ruleHosts = expandHosts(ruleHosts)
-			certHosts = expandHosts(certHosts)
+			ruleHosts = dedupeTLSNames(ruleHosts)
+			hadCertSANs := hasNonEmptyString(certHosts)
+			certHosts = dedupeTLSNames(certHosts)
+			if hadCertSANs && len(certHosts) == 0 {
+				return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s certificate covers only reserved hostnames", idx, ing.Namespace, ing.Name)
+			}
 			if len(certHosts) > 0 {
 				var covered []string
 				for _, rh := range ruleHosts {
@@ -959,12 +1085,25 @@ func sniPatternOverlapsRuleHosts(sniHost string, ruleHosts []string) bool {
 	return false
 }
 
+func hasNonEmptyString(list []string) bool {
+	for _, s := range list {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 	var externalHosts, internalHosts []string
 	hasExternalRule := false
 	hasExternalCatchAll := false
 	for _, rule := range ing.Spec.Rules {
+		hadSpecified := hasNonEmptyString(rule.Hosts)
 		rh := expandHosts(rule.Hosts)
+		if hadSpecified && len(rh) == 0 {
+			continue
+		}
 		if rule.Visibility != netv1alpha1.IngressVisibilityClusterLocal {
 			hasExternalRule = true
 			if len(rh) == 0 || slices.Contains(rh, "*") {
