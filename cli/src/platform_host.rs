@@ -187,6 +187,7 @@ pub(crate) enum IngressTls {
     SelfSigned,
     Acme {
         email: String,
+        #[serde(default = "default_acme_issuer")]
         issuer: String,
         #[serde(default = "default_acme_solver")]
         solver: Value,

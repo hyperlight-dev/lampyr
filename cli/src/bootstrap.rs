@@ -1538,6 +1538,44 @@ fn configure_ingress_tls(
                 &issuer_manifest,
                 inventory,
             )?;
+            let account_location = match kube.wait(
+                "ACME account Secret creation",
+                Duration::from_secs(120),
+                || {
+                    claim_acme_account_secret(
+                        kube,
+                        &account_secrets_before,
+                        existing_account.as_ref(),
+                        &account_secret,
+                        options.installation_id,
+                    )
+                },
+            ) {
+                Ok(location) => location,
+                Err(error) => {
+                    let recovery = recover_acme_account_secret(
+                        kube,
+                        &account_secrets_before,
+                        existing_account.as_ref(),
+                        &account_secret,
+                        options.installation_id,
+                        inventory,
+                    );
+                    return match recovery {
+                        Ok(()) => Err(error),
+                        Err(recovery) => Err(error).context(format!(
+                            "ACME account Secret ownership recovery failed: {recovery:#}"
+                        )),
+                    };
+                }
+            };
+            record_owned_secret_inventory(
+                inventory,
+                &account_location.0,
+                &account_location.1,
+                None,
+            )?;
+            persist_core_inventory(kube, options.installation_id, inventory.clone())?;
             wait_ready_resource(
                 kube,
                 "default",
@@ -1546,36 +1584,6 @@ fn configure_ingress_tls(
                 "ACME issuer",
                 Duration::from_secs(300),
             )?;
-            let account_secrets_after = named_secrets(kube, &account_secret)?;
-            let created = new_secret_location(
-                &account_secrets_before,
-                &account_secrets_after,
-                &account_secret,
-            )?;
-            let account_location = created
-                .clone()
-                .or(existing_account)
-                .filter(|(namespace, name)| {
-                    secret_list_contains(&account_secrets_after, namespace, name)
-                })
-                .context("cert-manager did not create its ACME account Secret")?;
-            if created.is_some() {
-                kube.patch(
-                    &account_location.0,
-                    "secret",
-                    &account_location.1,
-                    &json!({"metadata":{"labels":{
-                        "lampyr.dev/installation-id":options.installation_id
-                    }}}),
-                )?;
-            }
-            record_owned_secret_inventory(
-                inventory,
-                &account_location.0,
-                &account_location.1,
-                None,
-            )?;
-            persist_core_inventory(kube, options.installation_id, inventory.clone())?;
             Ok(json!({"name":issuer,"kind":"ClusterIssuer","group":"cert-manager.io"}))
         }
     }
@@ -1613,6 +1621,57 @@ fn secret_list_contains(secrets: &Value, namespace: &str, name: &str) -> bool {
     })
 }
 
+fn claim_acme_account_secret(
+    kube: &Kube<'_>,
+    before: &Value,
+    existing: Option<&(String, String)>,
+    name: &str,
+    installation_id: &str,
+) -> Result<Option<(String, String)>> {
+    let after = named_secrets(kube, name)?;
+    let created = new_secret_location(before, &after, name)?;
+    let location = created
+        .clone()
+        .or_else(|| existing.cloned())
+        .filter(|(namespace, name)| secret_list_contains(&after, namespace, name));
+    if let Some((namespace, name)) = &location
+        && created.is_some()
+    {
+        kube.patch(
+            namespace,
+            "secret",
+            name,
+            &json!({"metadata":{"labels":{
+                "lampyr.dev/installation-id":installation_id
+            }}}),
+        )?;
+    }
+    Ok(location)
+}
+
+fn recover_acme_account_secret(
+    kube: &Kube<'_>,
+    before: &Value,
+    existing: Option<&(String, String)>,
+    name: &str,
+    installation_id: &str,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let host = crate::host::Host {
+        verbose: kube.host.verbose,
+        cancellation: crate::runtime::Cancellation::default(),
+    };
+    let recovery = Kube::new(kube.directory, Some(&kube.context), &host)?;
+    let (namespace, name) = recovery.wait(
+        "ACME account Secret ownership recovery",
+        Duration::from_secs(120),
+        || claim_acme_account_secret(&recovery, before, existing, name, installation_id),
+    )?;
+    record_owned_secret_inventory(inventory, &namespace, &name, None)?;
+    persist_core_inventory(&recovery, installation_id, inventory.clone())?;
+    Ok(())
+}
+
 fn owned_secret_location(
     secrets: &Value,
     name: &str,
@@ -1642,6 +1701,20 @@ fn owned_secret_location(
             .to_owned(),
         name.to_owned(),
     )))
+}
+
+fn recover_owned_account_secret_inventory(
+    kube: &Kube<'_>,
+    installation_id: &str,
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    let name = acme_account_secret_name(installation_id)?;
+    if let Some((namespace, name)) =
+        owned_secret_location(&named_secrets(kube, &name)?, &name, installation_id)?
+    {
+        record_owned_secret_inventory(inventory, &namespace, &name, None)?;
+    }
+    Ok(())
 }
 
 fn new_secret_location(
@@ -1827,6 +1900,12 @@ fn acme_account_secret_referenced(kube: &Kube<'_>, name: &str) -> Result<bool> {
 }
 
 fn cluster_issuers(kube: &Kube<'_>) -> Result<Value> {
+    if kube
+        .optional("default", "crd", "clusterissuers.cert-manager.io")?
+        .is_none()
+    {
+        return Ok(json!({"items":[]}));
+    }
     serde_json::from_str(&kube.capture(kube.command(None)?.args([
         "get",
         "clusterissuers.cert-manager.io",
@@ -2040,6 +2119,7 @@ fn inventoried_service_tls_secrets(inventory: &[Value], service: &str) -> Vec<Tl
         .filter_map(|item| {
             if item["apiVersion"] == "v1"
                 && item["kind"] == "Secret"
+                && item["metadata"]["namespace"] == "default"
                 && item["metadata"]["annotations"]["lampyr.dev/ingress-tls"] == "true"
                 && item["metadata"]["annotations"]["lampyr.dev/ingress-tls-service"] == service
             {
@@ -2514,6 +2594,7 @@ pub(crate) fn uninstall_retaining_identity(
         "cluster is not owned by this installation"
     );
     let mut inventory = read_core_inventory(kube, installation_id)?;
+    recover_owned_account_secret_inventory(kube, installation_id, &mut inventory)?;
     let account_name = acme_account_secret_name(installation_id)?;
     let account_secrets = owned_acme_account_secrets(installation_id, &inventory)?;
     validate_owned_acme_account_secrets(kube, installation_id, &account_secrets)?;
@@ -3215,9 +3296,10 @@ metadata: {name: lampyr-grant-homes, namespace: default}
             .split("fn acme_account_secret_name")
             .next()
             .unwrap();
+        let acme = configure.rsplit("IngressTls::Acme {").next().unwrap();
         assert!(
-            configure.find("record_owned_secret_inventory").unwrap()
-                < configure.find("wait_ready_resource").unwrap()
+            acme.find("record_owned_secret_inventory").unwrap()
+                < acme.find("wait_ready_resource").unwrap()
         );
         assert!(configure.contains("recover_acme_account_secret"));
         let cluster_issuers = bootstrap
