@@ -1669,6 +1669,18 @@ func TestWave5RedirectTLSGuardOmittedHostsAndProjectedNonLampyrRevision(t *testi
 	if !sawCatchAllExpanded {
 		t.Fatalf("expected omitted-Hosts Rule 0 to normalize to [*, api.example.com] and resolve vanilla ServiceHost: %+v", ctrl.liveRules)
 	}
+
+	// 4. Table.Stage rollback (e.g. WriteAtomic failure) must preserve retired entries during grace window.
+	tbl := NewTable()
+	ruleA := RouteRule{ID: "route-a", PathPrefix: "/a"}
+	ruleB := RouteRule{ID: "route-b", PathPrefix: "/b"}
+	tbl.Replace([]RouteRule{ruleA})
+	tbl.Replace([]RouteRule{ruleB}) // retires route-a
+	tbl.Stage([]RouteRule{ruleB}, []RouteRule{ruleA})
+	tbl.Stage([]RouteRule{ruleB}, nil) // simulated WriteAtomic rollback
+	if _, ok := tbl.Lookup("route-a"); !ok {
+		t.Fatal("Table.Stage rollback erased route-a from retired grace cache")
+	}
 }
 
 

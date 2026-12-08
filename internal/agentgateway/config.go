@@ -162,9 +162,6 @@ func (t *Table) Stage(live, candidate []RouteRule) {
 		next[rule.ID] = cloneRouteRule(rule)
 	}
 	t.mu.Lock()
-	for id := range next {
-		delete(t.retired, id)
-	}
 	t.rules = next
 	t.mu.Unlock()
 }
