@@ -1763,6 +1763,86 @@ func TestWave5PrecedenceOverflowStreamingUploadAndFiberWSBaseCtx(t *testing.T) {
 	t.Fatal("Fiber-backed WebSocket lease was not released after BaseCtx cancellation")
 }
 
+func TestWave7CrossVisibilityCatchAllDisjointGroupsTrailingSlashAndEscapedPath(t *testing.T) {
+	// 1 & 2. External Order=1 "/" vs private Order=2 "/special" in same Group, AND Order=1 ["*"] vs Order=2 ["api.example.com"].
+	rendered, err := RenderConfig(ConfigOptions{}, []RouteRule{
+		{
+			ID:         "ext-root",
+			Group:      "default/mixed",
+			Order:      1,
+			External:   true,
+			Hostnames:  []string{"*"},
+			PathPrefix: "/",
+			Splits:     []WeightedSplit{{ServiceHost: "svc-a:80", Percent: 100}},
+		},
+		{
+			ID:         "priv-special",
+			Group:      "default/mixed",
+			Order:      2,
+			External:   false,
+			Hostnames:  []string{"api.example.com"},
+			PathPrefix: "/special",
+			Splits:     []WeightedSplit{{ServiceHost: "svc-b:80", Percent: 100}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStr := string(rendered)
+	if !strings.Contains(cfgStr, `^(?s:/special.*)`) || !strings.Contains(cfgStr, "-int-exact") {
+		t.Fatalf("expected cross-visibility literal-prefix synthesis (/special) and internal exact-host companion (-int-exact) on Order=1 rule:\n%s", cfgStr)
+	}
+
+	// 4. Knative literal-prefix semantics: /api matches /apiv2, while /api/ does NOT match /api.
+	if !hasLiteralPrefix("/api", "/apiv2") || hasLiteralPrefix("/api/", "/api") {
+		t.Fatal("unexpected hasLiteralPrefix behavior")
+	}
+
+	// 5. Ordered dispatch uses EscapedPath and literal prefix (/api/ must NOT match /api, /api matches /apiv2).
+	echoSvc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.Header.Get("X-Hit"))
+	}))
+	t.Cleanup(echoSvc.Close)
+	echoHost := strings.TrimPrefix(echoSvc.URL, "http://")
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tbl := NewTable()
+	tbl.Replace([]RouteRule{
+		{
+			ID:         "api-slash",
+			Order:      1,
+			External:   true,
+			PathPrefix: "/api/",
+			Append:     map[string]string{"X-Hit": "api-slash"},
+			Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+		},
+		{
+			ID:         "fallback-root",
+			Order:      2,
+			External:   true,
+			PathPrefix: "/",
+			Append:     map[string]string{"X-Hit": "root"},
+			Splits:     []WeightedSplit{{ServiceHost: echoHost, Percent: 100}},
+		},
+	})
+	srv := httptest.NewServer(&WebSocketHandler{Router: router, Table: tbl})
+	t.Cleanup(srv.Close)
+
+	escReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api%2Fadmin", nil)
+	escReq.Header.Set("X-Lampyr-Route-Id", "ordered:api-slash,fallback-root")
+	escResp, err := http.DefaultClient.Do(escReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	escBody, _ := io.ReadAll(escResp.Body)
+	_ = escResp.Body.Close()
+	if string(escBody) != "root" {
+		t.Fatalf("escaped path /api%%2Fadmin matched %q, want root", escBody)
+	}
+}
+
+
 
 
 
