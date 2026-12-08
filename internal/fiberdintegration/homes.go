@@ -588,6 +588,18 @@ func (grants *CallerGrants) Forget(namespace, name, failedUID string) {
 	cache.mu.Unlock()
 }
 
+// Reset replaces a Revision's cached grant slot with a fresh empty cache so an
+// in-flight refresh for an older Revision UID cannot repopulate grants.homes.
+func (grants *CallerGrants) Reset(namespace, name string) {
+	grants.mu.Lock()
+	defer grants.mu.Unlock()
+	if grants.homes == nil {
+		grants.homes = make(map[string]*homeCache)
+	}
+	grants.homes[namespace+"/"+name] = &homeCache{}
+	grants.prune()
+}
+
 func (grants *CallerGrants) cache(key string) *homeCache {
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
