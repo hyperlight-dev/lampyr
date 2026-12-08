@@ -154,10 +154,12 @@ const (
 )
 
 type cloneFlight struct {
-	done  chan struct{}
-	fiber consumer.Fiber
-	err   error
-	keep  bool
+	done     chan struct{}
+	waiting  int
+	promoted bool
+	fiber    consumer.Fiber
+	err      error
+	keep     bool
 }
 
 type routerSlot struct {
@@ -172,7 +174,6 @@ type routerSlot struct {
 	departures       uint64
 	departuresKnown  bool
 	endpointVerified bool
-	verifyGen        uint64
 	active           int
 	proxying         int
 	flight           *cloneFlight
@@ -1263,10 +1264,89 @@ func (router *Router) cloneReuseSlot(
 	selected.departures = preDepartures
 	selected.departuresKnown = preOK && preEpoch == fiber.Fence.Epoch
 	selected.endpointVerified = true
-	selected.verifyGen++
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
 	return fiber, true, nil
+}
+
+func (router *Router) completeFlight(
+	pool *routerPool,
+	selected *routerSlot,
+	fl *cloneFlight,
+	slotCap int,
+	fallbackPrefix string,
+	fiber consumer.Fiber,
+	keep bool,
+	err error,
+) {
+	var shouldRelease bool
+	var destroyRel slotRelease
+	var replacement *routerSlot
+	pool.mu.Lock()
+	fl.fiber = fiber
+	fl.err = err
+	fl.keep = keep
+	selected.flight = nil
+	selected.lastUse = time.Now()
+	if err == nil && !selected.dead && !pool.closed && fiber.Endpoint != "" {
+		selected.proxying += fl.waiting
+		fl.promoted = true
+		for selected.active < slotCap {
+			wasIdle := selected.active == 0
+			w := pool.popWaiterLocked(selected, !wasIdle)
+			if w == nil {
+				break
+			}
+			selected.active++
+			w.ch <- selected
+			if wasIdle && w.client != selected.client {
+				break
+			}
+		}
+	} else {
+		if err != nil && !keep {
+			selected.dead = true
+		}
+		if !selected.dead && !pool.closed && selected.active == 0 {
+			if w := pool.popWaiterLocked(selected, false); w != nil {
+				selected.active++
+				w.ch <- selected
+			}
+		}
+	}
+	if (pool.closed || selected.dead) && selected.active == 0 {
+		shouldRelease = true
+		destroyRel = pool.releaseForLocked(selected)
+		prefix := selected.grantUID
+		if prefix == "" {
+			prefix = fallbackPrefix
+		}
+		if prefix == "" {
+			prefix = pool.revision
+		}
+		for idx, slot := range pool.slots {
+			if slot == selected {
+				if !pool.closed && len(pool.waiters) > 0 && len(pool.slots) <= pool.limit {
+					replacement = &routerSlot{
+						session: fmt.Sprintf("%s-%d", prefix, router.sequence.Add(1)),
+						active:  1,
+					}
+					pool.slots[idx] = replacement
+				} else {
+					pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+				}
+				break
+			}
+		}
+		pruneWatchWatermarksLocked(pool)
+	}
+	close(fl.done)
+	pool.syncBusyLocked()
+	pool.mu.Unlock()
+	router.observeReusePool(pool)
+	if shouldRelease {
+		router.releaseAndWakeReplacement(pool, destroyRel, replacement, false)
+	}
 }
 
 func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
@@ -1565,8 +1645,74 @@ selectSlot:
 		}
 	}
 
+	waitCloneFlight := func(fl *cloneFlight, initiator bool) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+		select {
+		case <-fl.done:
+		default:
+			waitCtx, cancelWait := context.WithDeadline(request, deadline)
+			select {
+			case <-fl.done:
+				cancelWait()
+			case <-waitCtx.Done():
+				cancelWait()
+				pool.mu.Lock()
+				if selected.flight == fl {
+					fl.waiting--
+				} else if fl.promoted {
+					seatProxying = true
+				}
+				pool.mu.Unlock()
+				finish(slotOK)
+				if request.Err() != nil {
+					return consumer.Fiber{}, nil, nil, request.Err()
+				}
+				return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
+			}
+		}
+		if fl.promoted {
+			seatProxying = true
+		}
+		pool.mu.Lock()
+		dead := selected.dead || pool.closed
+		pool.mu.Unlock()
+		if fl.err != nil || dead || fl.fiber.Endpoint == "" {
+			outcome := slotOK
+			if initiator && fl.err != nil && !fl.keep {
+				outcome = slotDestroy
+			}
+			finish(outcome)
+			if fl.err != nil {
+				return consumer.Fiber{}, nil, nil, fl.err
+			}
+			return consumer.Fiber{}, nil, nil, fmt.Errorf("reuse slot closed during clone")
+		}
+		router.observeReusePool(pool)
+		f := fl.fiber
+		if !initiator {
+			cachedAttempt.Store(true)
+			f.Kind = consumer.Attach
+			if router.CacheReuseEndpoints && onCache != nil {
+				onCache("hit")
+			}
+		}
+		return f, finish, nil, nil
+	}
+
 	if selected.flight != nil {
+		if request.Err() != nil || !time.Now().Before(deadline) {
+			pool.mu.Unlock()
+			if held {
+				drop(grant.Client)
+			}
+			router.endSlotLater(staleRel)
+			finish(slotOK)
+			if request.Err() != nil {
+				return consumer.Fiber{}, nil, nil, request.Err()
+			}
+			return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
+		}
 		fl := selected.flight
+		fl.waiting++
 		pool.syncBusyLocked()
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
@@ -1574,40 +1720,7 @@ selectSlot:
 			drop(grant.Client)
 		}
 		router.endSlotLater(staleRel)
-		waitCtx, cancelWait := context.WithDeadline(request, deadline)
-		select {
-		case <-fl.done:
-			cancelWait()
-		case <-waitCtx.Done():
-			cancelWait()
-			finish(slotOK)
-			if request.Err() != nil {
-				return consumer.Fiber{}, nil, nil, request.Err()
-			}
-			return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
-		}
-		pool.mu.Lock()
-		dead := selected.dead || pool.closed
-		if fl.err == nil && !dead && fl.fiber.Endpoint != "" {
-			selected.proxying++
-			seatProxying = true
-		}
-		pool.mu.Unlock()
-		if fl.err != nil || dead || fl.fiber.Endpoint == "" {
-			finish(slotOK)
-			if fl.err != nil {
-				return consumer.Fiber{}, nil, nil, fl.err
-			}
-			return consumer.Fiber{}, nil, nil, fmt.Errorf("reuse slot closed during clone")
-		}
-		router.observeReusePool(pool)
-		cachedAttempt.Store(true)
-		f := fl.fiber
-		f.Kind = consumer.Attach
-		if router.CacheReuseEndpoints && onCache != nil {
-			onCache("hit")
-		}
-		return f, finish, nil, nil
+		return waitCloneFlight(fl, false)
 	}
 
 	now := time.Now()
@@ -1645,7 +1758,6 @@ selectSlot:
 		watchAllows
 	if cached {
 		cachedAttempt.Store(true)
-		cachedGen := selected.verifyGen
 		cachedFiber := selected.fiber
 		cachedFiber.Kind = consumer.Attach
 		selected.proxying++
@@ -1660,48 +1772,38 @@ selectSlot:
 		acquiredAt := time.Now()
 		reverify := func(reqCtx context.Context, retried func(string)) (consumer.Fiber, bool, error) {
 			cachedAttempt.Store(false)
-			pool.mu.Lock()
-			if selected.dead || pool.closed {
-				if seatProxying && selected.proxying > 0 {
-					selected.proxying--
-					seatProxying = false
-				}
-				pool.mu.Unlock()
-				router.observeReusePool(pool)
-				return consumer.Fiber{}, false, fmt.Errorf("revision is draining")
-			}
-			if selected.flight == nil && selected.endpointVerified && selected.verifyGen > cachedGen && selected.fiber.Endpoint != "" {
-				// Another concurrent seat already verified this endpoint wave.
-				f := selected.fiber
-				f.Kind = consumer.Attach
-				pool.mu.Unlock()
-				return f, true, nil
-			}
-			if seatProxying && selected.proxying > 0 {
-				selected.proxying--
-				seatProxying = false
-			}
-			if selected.flight != nil {
-				fl := selected.flight
-				hasLiveFiber := selected.fiber.ID != ""
-				pool.mu.Unlock()
-				router.observeReusePool(pool)
-				waitCtx, cancelWait := context.WithDeadline(reqCtx, deadline)
+			waitReverifyFlight := func(fl *cloneFlight, hasLiveFiber bool, initiator bool) (consumer.Fiber, bool, error) {
 				select {
 				case <-fl.done:
-					cancelWait()
-				case <-waitCtx.Done():
-					cancelWait()
-					if reqCtx.Err() != nil {
-						return consumer.Fiber{}, true, reqCtx.Err()
+				default:
+					waitCtx, cancelWait := context.WithDeadline(reqCtx, deadline)
+					select {
+					case <-fl.done:
+						cancelWait()
+					case <-waitCtx.Done():
+						cancelWait()
+						pool.mu.Lock()
+						if selected.flight == fl {
+							fl.waiting--
+						} else if fl.promoted && selected.proxying > 0 {
+							selected.proxying--
+						}
+						pool.mu.Unlock()
+						router.observeReusePool(pool)
+						if reqCtx.Err() != nil {
+							return consumer.Fiber{}, true, reqCtx.Err()
+						}
+						return consumer.Fiber{}, hasLiveFiber || slotCap > 1, context.DeadlineExceeded
 					}
-					return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+				}
+				if fl.promoted {
+					seatProxying = true
 				}
 				pool.mu.Lock()
 				dead := selected.dead || pool.closed
-				if fl.err == nil && !dead && fl.fiber.Endpoint != "" {
-					selected.proxying++
-					seatProxying = true
+				if (fl.err != nil || dead || fl.fiber.Endpoint == "") && seatProxying && selected.proxying > 0 {
+					selected.proxying--
+					seatProxying = false
 				}
 				pool.mu.Unlock()
 				router.observeReusePool(pool)
@@ -1712,8 +1814,41 @@ selectSlot:
 					return consumer.Fiber{}, false, fmt.Errorf("reuse slot closed during reverify")
 				}
 				f := fl.fiber
-				f.Kind = consumer.Attach
+				if !initiator {
+					f.Kind = consumer.Attach
+				}
 				return f, true, nil
+			}
+
+			pool.mu.Lock()
+			if selected.dead || pool.closed {
+				if seatProxying && selected.proxying > 0 {
+					selected.proxying--
+					seatProxying = false
+				}
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				return consumer.Fiber{}, false, fmt.Errorf("revision is draining")
+			}
+			if seatProxying && selected.proxying > 0 {
+				selected.proxying--
+				seatProxying = false
+			}
+			if selected.flight != nil {
+				hasLiveFiber := selected.fiber.ID != ""
+				if reqCtx.Err() != nil || !time.Now().Before(deadline) {
+					pool.mu.Unlock()
+					router.observeReusePool(pool)
+					if reqCtx.Err() != nil {
+						return consumer.Fiber{}, true, reqCtx.Err()
+					}
+					return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+				}
+				fl := selected.flight
+				fl.waiting++
+				pool.mu.Unlock()
+				router.observeReusePool(pool)
+				return waitReverifyFlight(fl, hasLiveFiber, false)
 			}
 			selected.endpointVerified = false
 			hasLiveFiber := selected.fiber.ID != ""
@@ -1727,7 +1862,17 @@ selectSlot:
 				router.observeReusePool(pool)
 				return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
 			}
-			fl := &cloneFlight{done: make(chan struct{})}
+			startGrant := grant
+			if selected.client != nil && selected.client != grant.Client {
+				startGrant = HomeGrant{
+					UID:       selected.grantUID,
+					Token:     selected.token,
+					ExpiresAt: selected.expiresAt,
+					MaxFibers: pool.limit,
+					Client:    selected.client,
+				}
+			}
+			fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 			selected.flight = fl
 			pool.syncBusyLocked()
 			pool.mu.Unlock()
@@ -1735,84 +1880,79 @@ selectSlot:
 
 			probeSpent := router.AcquireTimeout > 0 && time.Since(acquiredAt) >= router.AcquireTimeout/10
 			budgetSpent := waited || probeSpent
-			curGrant := grant
-			curHeld := false
-			defer func() {
-				if curHeld {
-					drop(curGrant.Client)
-				}
-			}()
-			finishReverify := func(revFiber consumer.Fiber, keep bool, revErr error) {
-				pool.mu.Lock()
-				fl.fiber = revFiber
-				fl.err = revErr
-				fl.keep = keep
-				selected.flight = nil
-				if revErr == nil && !selected.dead && !pool.closed {
-					selected.proxying++
-					seatProxying = true
-					for selected.active < slotCap {
-						w := pool.popWaiterLocked(selected, true)
-						if w == nil {
-							break
-						}
-						selected.active++
-						w.ch <- selected
+			runReverifyFlight := func(flightCtx context.Context, curGrant HomeGrant, curHeld bool) {
+				defer func() {
+					if curHeld {
+						drop(curGrant.Client)
 					}
-				} else if revErr != nil && !keep {
-					selected.dead = true
-				}
-				close(fl.done)
-				pool.syncBusyLocked()
-				pool.mu.Unlock()
-				router.observeReusePool(pool)
-			}
-			for attempt := 0; ; attempt++ {
-				reverified, keepRunning, revErr := router.cloneReuseSlot(
-					reqCtx, deadline, whole && !budgetSpent && attempt == 0, budgetSpent, slotCap, namespace, revision, curGrant, pool, selected,
-				)
-				if revErr == nil {
-					finishReverify(reverified, true, nil)
-					return reverified, true, nil
-				}
-				nextGrant, finalErr, ok := router.nextRetryGrant(reqCtx, deadline, namespace, revision, curGrant, revErr, retried)
-				if !ok {
-					finishReverify(consumer.Fiber{}, keepRunning, finalErr)
-					return consumer.Fiber{}, keepRunning, finalErr
-				}
-				if curHeld {
-					drop(curGrant.Client)
-				}
-				curGrant = nextGrant
-				curHeld = true
-				var switched slotRelease
-				var cannotSwitchShared bool
-				pool.mu.Lock()
-				if selected.client != nil && selected.client != curGrant.Client {
-					if selected.active > 1 {
-						cannotSwitchShared = true
-					} else {
-						switched = pool.releaseForLocked(selected)
-						selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
-						selected.grantUID = ""
-						selected.fiber = consumer.Fiber{}
+				}()
+				for attempt := 0; ; attempt++ {
+					reverified, keepRunning, revErr := router.cloneReuseSlot(
+						flightCtx, deadline, whole && !budgetSpent && attempt == 0, budgetSpent, slotCap, namespace, revision, curGrant, pool, selected,
+					)
+					if revErr == nil {
+						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, reverified, true, nil)
+						return
+					}
+					nextGrant, finalErr, ok := router.nextRetryGrant(flightCtx, deadline, namespace, revision, curGrant, revErr, retried)
+					if !ok {
+						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, consumer.Fiber{}, keepRunning, finalErr)
+						return
+					}
+					if curHeld {
+						drop(curGrant.Client)
+					}
+					curGrant = nextGrant
+					curHeld = true
+					var switched slotRelease
+					var cannotSwitchShared bool
+					pool.mu.Lock()
+					if selected.client != nil && selected.client != curGrant.Client {
+						if selected.proxying > 0 {
+							cannotSwitchShared = true
+						} else {
+							switched = pool.releaseForLocked(selected)
+							selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
+							selected.grantUID = ""
+							selected.fiber = consumer.Fiber{}
+							selected.client = curGrant.Client
+							selected.token, selected.expiresAt = "", time.Time{}
+							selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
+							selected.departuresKnown, selected.endpointVerified = false, false
+							curHeld = false
+						}
+					} else if selected.client == nil {
 						selected.client = curGrant.Client
-						selected.token, selected.expiresAt = "", time.Time{}
-						selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
-						selected.departuresKnown, selected.endpointVerified = false, false
 						curHeld = false
 					}
-				} else if selected.client == nil {
-					selected.client = curGrant.Client
-					curHeld = false
+					pool.mu.Unlock()
+					if cannotSwitchShared {
+						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, consumer.Fiber{}, false, revErr)
+						return
+					}
+					router.endSlotLater(switched)
 				}
-				pool.mu.Unlock()
-				if cannotSwitchShared {
-					finishReverify(consumer.Fiber{}, false, revErr)
-					return consumer.Fiber{}, false, revErr
-				}
-				router.endSlotLater(switched)
 			}
+
+			if slotCap == 1 {
+				runReverifyFlight(reqCtx, startGrant, false)
+			} else {
+				if !router.enter() {
+					shutErr := fmt.Errorf("fiber-router is shutting down")
+					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, consumer.Fiber{}, false, shutErr)
+					return consumer.Fiber{}, false, shutErr
+				}
+				if err := hold(startGrant.Client); err != nil {
+					router.releases.Done()
+					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, consumer.Fiber{}, false, err)
+					return consumer.Fiber{}, false, err
+				}
+				go func() {
+					defer router.releases.Done()
+					runReverifyFlight(context.Background(), startGrant, true)
+				}()
+			}
+			return waitReverifyFlight(fl, hasLiveFiber, true)
 		}
 		return cachedFiber, finish, reverify, nil
 	}
@@ -1830,7 +1970,7 @@ selectSlot:
 		return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 	}
 
-	fl := &cloneFlight{done: make(chan struct{})}
+	fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 	selected.flight = fl
 	pool.syncBusyLocked()
 	pool.mu.Unlock()
@@ -1845,46 +1985,34 @@ selectSlot:
 	if onCache != nil {
 		onCache("miss")
 	}
-	fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-		request, deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
-	)
-	if cloneErr != nil {
-		pool.mu.Lock()
-		fl.err = cloneErr
-		fl.keep = keepRunning
-		selected.flight = nil
-		if !keepRunning {
-			selected.dead = true
+	if slotCap == 1 {
+		fiber, keepRunning, cloneErr := router.cloneReuseSlot(
+			request, deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+		)
+		router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
+	} else {
+		if !router.enter() {
+			shutErr := fmt.Errorf("fiber-router is shutting down")
+			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, shutErr)
+			finish(slotDestroy)
+			return consumer.Fiber{}, nil, nil, shutErr
 		}
-		close(fl.done)
-		pool.syncBusyLocked()
-		pool.mu.Unlock()
-		cloneOutcome := slotOK
-		if !keepRunning {
-			cloneOutcome = slotDestroy
+		if err := hold(grant.Client); err != nil {
+			router.releases.Done()
+			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, err)
+			finish(slotDestroy)
+			return consumer.Fiber{}, nil, nil, err
 		}
-		finish(cloneOutcome)
-		return consumer.Fiber{}, nil, nil, cloneErr
+		go func() {
+			defer router.releases.Done()
+			defer drop(grant.Client)
+			fiber, keepRunning, cloneErr := router.cloneReuseSlot(
+				context.Background(), deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+			)
+			router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
+		}()
 	}
-	pool.mu.Lock()
-	fl.fiber = fiber
-	fl.keep = true
-	selected.flight = nil
-	selected.proxying++
-	seatProxying = true
-	for !selected.dead && !pool.closed && selected.active < slotCap {
-		w := pool.popWaiterLocked(selected, true)
-		if w == nil {
-			break
-		}
-		selected.active++
-		w.ch <- selected
-	}
-	close(fl.done)
-	pool.syncBusyLocked()
-	pool.mu.Unlock()
-	router.observeReusePool(pool)
-	return fiber, finish, nil, nil
+	return waitCloneFlight(fl, true)
 }
 
 func (router *Router) observeReusePool(pool *routerPool) {
