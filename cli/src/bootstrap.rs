@@ -658,11 +658,113 @@ fn has_post_cutover_retired(inventory: &[Value]) -> bool {
         })
 }
 
+const POST_CUTOVER_CONTROLLER_RETIRED: &[(&str, &str, Option<&str>, &str)] = &[
+    (
+        "apps/v1",
+        "Deployment",
+        Some("knative-serving"),
+        "net-kourier-controller",
+    ),
+    (
+        "v1",
+        "Service",
+        Some("knative-serving"),
+        "net-kourier-controller",
+    ),
+];
+
+const KOURIER_ALIAS_CONVERGED_ANNOTATION: &str = "lampyr.dev/alias-converged-epoch";
+const COREDNS_ALIAS_GRACE_SECONDS: u64 = 30;
+
+fn wait_for_route_aliases_off_kourier(kube: &Kube<'_>) -> Result<()> {
+    let mut has_routes = false;
+    kube.wait(
+        "in-cluster Route alias cutover",
+        Duration::from_secs(120),
+        || {
+            let raw = kube.capture(kube.command(None)?.args([
+                "get",
+                "services",
+                "--all-namespaces",
+                "--selector",
+                "serving.knative.dev/route",
+                "--output",
+                "json",
+            ]))?;
+            if raw.is_empty() {
+                return Ok(Some(()));
+            }
+            let list: Value =
+                serde_json::from_str(&raw).context("decode Knative Route Services")?;
+            let items = list["items"].as_array();
+            has_routes = items.is_some_and(|arr| !arr.is_empty());
+            let still_on_kourier = items.into_iter().flatten().any(|svc| {
+                svc["spec"]["type"].as_str() == Some("ExternalName")
+                    && matches!(
+                        svc["spec"]["externalName"].as_str(),
+                        Some(
+                            "kourier-internal.kourier-system.svc.cluster.local"
+                                | "kourier.kourier-system.svc.cluster.local"
+                        )
+                    )
+            });
+            Ok((!still_on_kourier).then_some(()))
+        },
+    )?;
+    if !has_routes {
+        return Ok(());
+    }
+    if let Some(internal_svc) = kube.optional("kourier-system", "service", "kourier-internal")? {
+        let now = Utc::now().timestamp().max(0) as u64;
+        let converged_at =
+            kourier_annotation_u64(&internal_svc, KOURIER_ALIAS_CONVERGED_ANNOTATION)
+                .filter(|epoch| *epoch <= now);
+        let start = match converged_at {
+            Some(epoch) => epoch,
+            None => {
+                let _ = kube.patch(
+                    "kourier-system",
+                    "service",
+                    "kourier-internal",
+                    &json!({
+                        "metadata": {
+                            "annotations": {
+                                KOURIER_ALIAS_CONVERGED_ANNOTATION: now.to_string()
+                            }
+                        }
+                    }),
+                );
+                now
+            }
+        };
+        let remaining = start
+            .saturating_add(COREDNS_ALIAS_GRACE_SECONDS)
+            .saturating_sub(now);
+        if remaining > 0 {
+            std::thread::sleep(Duration::from_secs(remaining));
+        }
+    }
+    Ok(())
+}
+
 fn delete_post_cutover_retired(
     kube: &Kube<'_>,
     installation_id: &str,
     inventory: &mut Vec<Value>,
 ) -> Result<()> {
+    if !has_post_cutover_retired(inventory) {
+        return Ok(());
+    }
+    // Stop net-kourier-controller first while keeping 3scale-kourier-gateway and
+    // kourier-internal alive so fiber-router claims KIngress status and Knative
+    // updates Route ExternalName aliases before the legacy gateway Pods exit.
+    let mut probe_copy = inventory.clone();
+    let controller_only = take_retired_from(&mut probe_copy, POST_CUTOVER_CONTROLLER_RETIRED);
+    if !controller_only.is_empty() {
+        delete_retired_objects(kube, installation_id, &[], controller_only)?;
+    }
+    wait_for_route_aliases_off_kourier(kube)?;
+
     let retired = take_retired_from(inventory, POST_CUTOVER_RETIRED);
     if !retired.is_empty() {
         // Defer persisting the trimmed inventory until finalizers are cleared
@@ -674,6 +776,665 @@ fn delete_post_cutover_retired(
         }
     }
     Ok(())
+}
+
+const KOURIER_CUTOVER_KEY_ANNOTATION: &str = "lampyr.dev/cutover-target-key";
+const KOURIER_DNS_VERIFIED_ANNOTATION: &str = "lampyr.dev/cutover-dns-verified-epoch";
+const KOURIER_VERIFIED_TARGETS_ANNOTATION: &str = "lampyr.dev/cutover-verified-targets";
+const KOURIER_CONFIRM_ANNOTATION: &str = "lampyr.dev/confirm-cutover";
+const KOURIER_DRAIN_OVERRIDE_ANNOTATION: &str = "lampyr.dev/retire-kourier-after-seconds";
+const KOURIER_DEFAULT_DRAIN_SECONDS: u64 = 3600;
+const KOURIER_INLINE_WAIT_SECONDS: u64 = 60;
+
+fn load_balancer_addresses(service: &Value) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    if let Some(addresses) = service
+        .pointer("/status/loadBalancer/ingress")
+        .and_then(Value::as_array)
+    {
+        for entry in addresses {
+            if let Some(ip) = entry["ip"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(ip.to_owned());
+            } else if let Some(host) = entry["hostname"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(host.to_ascii_lowercase());
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn normalize_public_host(raw_host: &str) -> Option<String> {
+    let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "*"
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".svc.cluster.local")
+        || host.ends_with(".svc")
+    {
+        return None;
+    }
+    if let Some(suffix) = host.strip_prefix("*.") {
+        if suffix.is_empty() {
+            return None;
+        }
+        return Some(format!("lampyr-cutover.{suffix}"));
+    }
+    Some(host)
+}
+
+fn public_host_from_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    normalize_public_host(parsed.host_str()?)
+}
+
+fn is_covered_by_cluster_domain(host: &str, domain: &str) -> bool {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    !domain.is_empty() && domain != "localhost" && host.ends_with(&format!(".{domain}"))
+}
+
+#[derive(Clone, Debug, Default)]
+struct PublicIngressInventory {
+    has_external_ingresses: bool,
+    needs_direct_ip_confirmation: bool,
+    route_hosts: Vec<String>,
+    custom_hosts: Vec<String>,
+}
+
+trait CutoverOps {
+    fn kourier_service(&mut self) -> Result<Option<Value>>;
+    fn public_ingress_inventory(&mut self) -> Result<PublicIngressInventory>;
+    fn resolve_ips(&mut self, host: &str) -> BTreeSet<std::net::IpAddr>;
+    fn now_epoch(&mut self) -> u64;
+    fn wait_until<F>(&mut self, description: &str, timeout: Duration, check: F) -> Result<bool>
+    where
+        F: FnMut(&mut Self) -> Result<Option<bool>>;
+    fn patch_kourier_annotations(&mut self, annotations: &Value) -> Result<()>;
+    fn activate_lampyr_ingress_class(&mut self) -> Result<()>;
+    fn retire_kourier(&mut self, inventory: &mut Vec<Value>) -> Result<()>;
+}
+
+struct KubeCutoverOps<'a, 'b> {
+    kube: &'a Kube<'b>,
+    installation_id: &'a str,
+}
+
+impl CutoverOps for KubeCutoverOps<'_, '_> {
+    fn kourier_service(&mut self) -> Result<Option<Value>> {
+        self.kube.optional("kourier-system", "service", "kourier")
+    }
+
+    fn public_ingress_inventory(&mut self) -> Result<PublicIngressInventory> {
+        let mut route_hosts = BTreeSet::new();
+        let mut custom_hosts = BTreeSet::new();
+        let mut has_external = false;
+        let mut needs_direct_ip_confirmation = false;
+        if self
+            .kube
+            .optional(
+                "default",
+                "crd",
+                "ingresses.networking.internal.knative.dev",
+            )?
+            .is_some()
+        {
+            let raw = self.kube.capture(self.kube.command(None)?.args([
+                "get",
+                "ingresses.networking.internal.knative.dev",
+                "--all-namespaces",
+                "--ignore-not-found",
+                "--output",
+                "json",
+            ]))?;
+            if !raw.is_empty() {
+                let list: Value = serde_json::from_str(&raw).context("decode Knative Ingresses")?;
+                for item in list["items"].as_array().into_iter().flatten() {
+                    let is_route_owned = item["metadata"]["labels"]["serving.knative.dev/route"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty());
+                    for rule in item["spec"]["rules"].as_array().into_iter().flatten() {
+                        if rule["visibility"].as_str() != Some("ClusterLocal") {
+                            has_external = true;
+                            let rule_hosts = rule["hosts"].as_array();
+                            if rule_hosts.is_none_or(|arr| arr.is_empty()) {
+                                needs_direct_ip_confirmation = true;
+                            }
+                            for raw_host in rule_hosts.into_iter().flatten() {
+                                let Some(s) = raw_host.as_str() else {
+                                    continue;
+                                };
+                                let lowered = s.trim().trim_end_matches('.').to_ascii_lowercase();
+                                if lowered == "*"
+                                    || lowered == "localhost"
+                                    || lowered.ends_with(".localhost")
+                                {
+                                    needs_direct_ip_confirmation = true;
+                                }
+                                if let Some(h) = normalize_public_host(s) {
+                                    if is_route_owned {
+                                        route_hosts.insert(h);
+                                    } else {
+                                        custom_hosts.insert(h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .kube
+            .optional("default", "crd", "domainmappings.serving.knative.dev")?
+            .is_some()
+        {
+            let raw = self.kube.capture(self.kube.command(None)?.args([
+                "get",
+                "domainmappings.serving.knative.dev",
+                "--all-namespaces",
+                "--ignore-not-found",
+                "--output",
+                "json",
+            ]))?;
+            if !raw.is_empty() {
+                let list: Value =
+                    serde_json::from_str(&raw).context("decode Knative DomainMappings")?;
+                if let Some(items) = list["items"].as_array() {
+                    for item in items {
+                        if let Some(name) = item["metadata"]["name"]
+                            .as_str()
+                            .and_then(normalize_public_host)
+                        {
+                            has_external = true;
+                            custom_hosts.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        if self
+            .kube
+            .optional("default", "crd", "routes.serving.knative.dev")?
+            .is_some()
+        {
+            let raw = self.kube.capture(self.kube.command(None)?.args([
+                "get",
+                "routes.serving.knative.dev",
+                "--all-namespaces",
+                "--ignore-not-found",
+                "--output",
+                "json",
+            ]))?;
+            if !raw.is_empty() {
+                let list: Value = serde_json::from_str(&raw).context("decode Knative Routes")?;
+                if let Some(items) = list["items"].as_array() {
+                    for item in items {
+                        if let Some(url_str) = item["status"]["url"].as_str()
+                            && let Some(host) = public_host_from_url(url_str)
+                        {
+                            has_external = true;
+                            route_hosts.insert(host);
+                        }
+                        if let Some(traffic) = item["status"]["traffic"].as_array() {
+                            for entry in traffic {
+                                if let Some(url_str) = entry["url"].as_str()
+                                    && let Some(host) = public_host_from_url(url_str)
+                                {
+                                    has_external = true;
+                                    route_hosts.insert(host);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for ch in &custom_hosts {
+            route_hosts.remove(ch);
+        }
+        Ok(PublicIngressInventory {
+            has_external_ingresses: has_external,
+            needs_direct_ip_confirmation,
+            route_hosts: route_hosts.into_iter().collect(),
+            custom_hosts: custom_hosts.into_iter().collect(),
+        })
+    }
+
+    fn resolve_ips(&mut self, host: &str) -> BTreeSet<std::net::IpAddr> {
+        use std::net::ToSocketAddrs;
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return BTreeSet::from([ip]);
+        }
+        (host, 443)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|sa| sa.ip()).collect())
+            .unwrap_or_default()
+    }
+
+    fn now_epoch(&mut self) -> u64 {
+        Utc::now().timestamp().max(0) as u64
+    }
+
+    fn wait_until<F>(&mut self, description: &str, timeout: Duration, mut check: F) -> Result<bool>
+    where
+        F: FnMut(&mut Self) -> Result<Option<bool>>,
+    {
+        self.kube.wait(description, timeout, || check(self))
+    }
+
+    fn patch_kourier_annotations(&mut self, annotations: &Value) -> Result<()> {
+        self.kube.patch(
+            "kourier-system",
+            "service",
+            "kourier",
+            &json!({ "metadata": { "annotations": annotations } }),
+        )
+    }
+
+    fn activate_lampyr_ingress_class(&mut self) -> Result<()> {
+        self.kube.patch(
+            "knative-serving",
+            "configmap",
+            "config-network",
+            &json!({ "data": { "ingress-class": "lampyr.ingress.networking.knative.dev" } }),
+        )
+    }
+
+    fn retire_kourier(&mut self, inventory: &mut Vec<Value>) -> Result<()> {
+        delete_post_cutover_retired(self.kube, self.installation_id, inventory)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DnsCutoverState {
+    StillOnOldIngress,
+    Unverified,
+    Verified,
+}
+
+fn evaluate_dns_cutover(
+    domain: &str,
+    domain_hosts: &[String],
+    custom_hosts: &[String],
+    old_addrs: &[String],
+    new_addrs: &[String],
+    confirmed: bool,
+    mut resolve_ips: impl FnMut(&str) -> BTreeSet<std::net::IpAddr>,
+) -> DnsCutoverState {
+    let mut expected = BTreeSet::new();
+    for addr in new_addrs {
+        expected.extend(resolve_ips(addr));
+    }
+    if expected.is_empty() && !confirmed {
+        return DnsCutoverState::Unverified;
+    }
+    let mut old_ips = BTreeSet::new();
+    for addr in old_addrs {
+        for ip in resolve_ips(addr) {
+            if !expected.contains(&ip) {
+                old_ips.insert(ip);
+            }
+        }
+    }
+
+    // Every custom/standalone hostname outside the cluster domain must either
+    // resolve directly to the new gateway or carry explicit operator confirmation
+    // (for example when fronted by an external CDN), and must never resolve to Kourier.
+    for host in custom_hosts {
+        let actual = resolve_ips(host);
+        if !actual.is_disjoint(&old_ips) {
+            return DnsCutoverState::StillOnOldIngress;
+        }
+        let matches_new = !expected.is_empty() && !actual.is_empty() && actual.is_subset(&expected);
+        if !matches_new && !confirmed {
+            return DnsCutoverState::Unverified;
+        }
+    }
+
+    let mut all_domain_hosts_match_new = !domain_hosts.is_empty();
+    for host in domain_hosts {
+        let actual = resolve_ips(host);
+        if !actual.is_disjoint(&old_ips) {
+            return DnsCutoverState::StillOnOldIngress;
+        }
+        let matches_new = !expected.is_empty() && !actual.is_empty() && actual.is_subset(&expected);
+        if !matches_new {
+            all_domain_hosts_match_new = false;
+            if !confirmed {
+                return DnsCutoverState::Unverified;
+            }
+        }
+    }
+
+    if !domain.is_empty() && domain != "localhost" {
+        let wildcard_probe = format!("lampyr-cutover.default.{domain}");
+        let wildcard_ips = resolve_ips(&wildcard_probe);
+        if !wildcard_ips.is_disjoint(&old_ips) {
+            return DnsCutoverState::StillOnOldIngress;
+        }
+        let wildcard_matches_new =
+            !expected.is_empty() && !wildcard_ips.is_empty() && wildcard_ips.is_subset(&expected);
+        if !wildcard_matches_new && !all_domain_hosts_match_new && !confirmed {
+            return DnsCutoverState::Unverified;
+        }
+        return DnsCutoverState::Verified;
+    }
+
+    if !custom_hosts.is_empty() || confirmed {
+        DnsCutoverState::Verified
+    } else {
+        DnsCutoverState::Unverified
+    }
+}
+
+fn cutover_target_key(domain: &str, new_addrs: &[String], custom_hosts: &[String]) -> String {
+    use sha2::Digest as _;
+    let payload = json!({
+        "domain": domain,
+        "newAddrs": new_addrs,
+        "customHosts": custom_hosts,
+    })
+    .to_string();
+    crate::image::hex(sha2::Sha256::digest(payload.as_bytes()).as_slice())
+}
+
+fn kourier_annotation_str<'a>(service: &'a Value, key: &str) -> Option<&'a str> {
+    service["metadata"]["annotations"][key]
+        .as_str()
+        .filter(|value| !value.is_empty())
+}
+
+fn kourier_annotation_u64(service: &Value, key: &str) -> Option<u64> {
+    kourier_annotation_str(service, key)?.parse::<u64>().ok()
+}
+
+fn required_drain_targets(
+    domain: &str,
+    domain_hosts: &[String],
+    custom_hosts: &[String],
+    mut resolve_ips: impl FnMut(&str) -> BTreeSet<std::net::IpAddr>,
+) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    for host in custom_hosts {
+        targets.insert(format!("host:{host}"));
+    }
+    let wildcard_ips = if !domain.is_empty() && domain != "localhost" {
+        let probe = format!("lampyr-cutover.default.{domain}");
+        let ips = resolve_ips(&probe);
+        if !ips.is_empty() {
+            targets.insert(format!("wildcard:*.default.{domain}"));
+        }
+        ips
+    } else {
+        BTreeSet::new()
+    };
+    for host in domain_hosts {
+        let ips = resolve_ips(host);
+        if wildcard_ips.is_empty() || ips != wildcard_ips {
+            targets.insert(format!("host:{host}"));
+        }
+    }
+    if targets.is_empty() && !domain.is_empty() && domain != "localhost" {
+        targets.insert(format!("wildcard:*.default.{domain}"));
+    }
+    targets
+}
+
+fn decode_verified_targets(service: &Value) -> BTreeMap<String, u64> {
+    kourier_annotation_str(service, KOURIER_VERIFIED_TARGETS_ANNOTATION)
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, u64>>(raw).ok())
+        .unwrap_or_default()
+}
+
+fn split_inventory_hosts(
+    pub_inv: &PublicIngressInventory,
+    domain: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut domain_hosts = Vec::new();
+    let mut custom_hosts = BTreeSet::from_iter(pub_inv.custom_hosts.iter().cloned());
+    for host in &pub_inv.route_hosts {
+        if is_covered_by_cluster_domain(host, domain) {
+            domain_hosts.push(host.clone());
+        } else {
+            custom_hosts.insert(host.clone());
+        }
+    }
+    (domain_hosts, custom_hosts.into_iter().collect())
+}
+
+fn complete_load_balancer_cutover(
+    ops: &mut impl CutoverOps,
+    domain: &str,
+    new_addrs: &[String],
+    inventory: &mut Vec<Value>,
+) -> Result<()> {
+    if !has_post_cutover_retired(inventory) {
+        return ops.activate_lampyr_ingress_class();
+    }
+    let Some(old_svc) = ops.kourier_service()? else {
+        ops.activate_lampyr_ingress_class()?;
+        return ops.retire_kourier(inventory);
+    };
+    let old_addrs = load_balancer_addresses(&old_svc);
+    if !new_addrs.is_empty() && !old_addrs.is_empty() && old_addrs == new_addrs {
+        ops.activate_lampyr_ingress_class()?;
+        return ops.retire_kourier(inventory);
+    }
+
+    let pub_inv = ops.public_ingress_inventory()?;
+    if !pub_inv.has_external_ingresses
+        && pub_inv.route_hosts.is_empty()
+        && pub_inv.custom_hosts.is_empty()
+    {
+        // No public services exist on the cluster, so retiring Kourier strands no client.
+        ops.activate_lampyr_ingress_class()?;
+        return ops.retire_kourier(inventory);
+    }
+
+    let (domain_hosts, custom_hosts) = split_inventory_hosts(&pub_inv, domain);
+
+    let old_summary = if old_addrs.is_empty() {
+        "existing Kourier Service".to_owned()
+    } else {
+        old_addrs.join(", ")
+    };
+    let new_summary = new_addrs.join(", ");
+    let confirmed = kourier_annotation_str(&old_svc, KOURIER_CONFIRM_ANNOTATION) == Some("true");
+    if pub_inv.needs_direct_ip_confirmation && !confirmed {
+        eprintln!(
+            "Note: public ingress moved from Kourier ({old_summary}) to lampyr-gateway ({new_summary}); cluster has direct-IP/localhost routes that cannot be verified through DNS. Update clients to {new_summary}, annotate Kourier (`kubectl -n kourier-system annotate service kourier {KOURIER_CONFIRM_ANNOTATION}=true --overwrite`), and rerun your install command to retire Kourier."
+        );
+        return Ok(());
+    }
+    let has_dns_targets = !domain_hosts.is_empty()
+        || !custom_hosts.is_empty()
+        || (!domain.is_empty() && domain != "localhost");
+
+    if !has_dns_targets || old_addrs.is_empty() || new_addrs.is_empty() {
+        if !confirmed {
+            eprintln!(
+                "Note: public ingress moved from Kourier ({old_summary}) to lampyr-gateway ({new_summary}); keeping Kourier active until callers migrate. Update clients to {new_summary}, annotate Kourier (`kubectl -n kourier-system annotate service kourier {KOURIER_CONFIRM_ANNOTATION}=true --overwrite`), and rerun your install command to retire Kourier."
+            );
+            return Ok(());
+        }
+        ops.activate_lampyr_ingress_class()?;
+        return ops.retire_kourier(inventory);
+    }
+
+    let addr_key = cutover_target_key(domain, new_addrs, &[]);
+    let key_matches =
+        kourier_annotation_str(&old_svc, KOURIER_CUTOVER_KEY_ANNOTATION) == Some(addr_key.as_str());
+    let mut verified_map = if key_matches {
+        decode_verified_targets(&old_svc)
+    } else {
+        BTreeMap::new()
+    };
+    let drain_secs = kourier_annotation_u64(&old_svc, KOURIER_DRAIN_OVERRIDE_ANNOTATION)
+        .unwrap_or(KOURIER_DEFAULT_DRAIN_SECONDS);
+
+    let dns_state = evaluate_dns_cutover(
+        domain,
+        &domain_hosts,
+        &custom_hosts,
+        &old_addrs,
+        new_addrs,
+        confirmed,
+        |h| ops.resolve_ips(h),
+    );
+    if dns_state != DnsCutoverState::Verified {
+        if !verified_map.is_empty()
+            || kourier_annotation_u64(&old_svc, KOURIER_DNS_VERIFIED_ANNOTATION).is_some()
+            || !key_matches
+        {
+            ops.patch_kourier_annotations(&json!({
+                KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+                KOURIER_DNS_VERIFIED_ANNOTATION: Value::Null,
+                KOURIER_VERIFIED_TARGETS_ANNOTATION: Value::Null,
+            }))?;
+        }
+        let target_desc = if !domain.is_empty() && domain != "localhost" {
+            if custom_hosts.is_empty() {
+                format!("*.default.{domain}")
+            } else {
+                format!("*.default.{domain}, {}", custom_hosts.join(", "))
+            }
+        } else {
+            custom_hosts.join(", ")
+        };
+        eprintln!(
+            "Note: public ingress moved from Kourier ({old_summary}) to lampyr-gateway ({new_summary}); keeping Kourier active until DNS ({target_desc}) moves off {old_summary} to {new_summary} (or confirm external proxy migration via `{KOURIER_CONFIRM_ANNOTATION}=true` on kourier-system/service/kourier) and drains for {drain_secs}s. Rerun your install command after updating DNS."
+        );
+        return Ok(());
+    }
+
+    let now = ops.now_epoch();
+    let targets =
+        required_drain_targets(domain, &domain_hosts, &custom_hosts, |h| ops.resolve_ips(h));
+    let mut map_changed = !key_matches;
+    verified_map.retain(|k, _| {
+        let keep = targets.contains(k);
+        if !keep {
+            map_changed = true;
+        }
+        keep
+    });
+    for target in &targets {
+        match verified_map.get(target).copied() {
+            Some(ep) if now >= ep => {}
+            _ => {
+                verified_map.insert(target.clone(), now);
+                map_changed = true;
+            }
+        }
+    }
+    let latest_start = verified_map.values().copied().max().unwrap_or(now);
+    if map_changed
+        || kourier_annotation_u64(&old_svc, KOURIER_DNS_VERIFIED_ANNOTATION) != Some(latest_start)
+    {
+        ops.patch_kourier_annotations(&json!({
+            KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+            KOURIER_DNS_VERIFIED_ANNOTATION: latest_start.to_string(),
+            KOURIER_VERIFIED_TARGETS_ANNOTATION: serde_json::to_string(&verified_map)?,
+        }))?;
+    }
+
+    let deadline_epoch = latest_start.saturating_add(drain_secs);
+    let remaining = deadline_epoch.saturating_sub(now);
+    if remaining > KOURIER_INLINE_WAIT_SECONDS {
+        eprintln!(
+            "Note: DNS resolves to lampyr-gateway ({new_summary}); keeping Kourier ({old_summary}) active for {remaining}s remaining DNS TTL drain (override via annotation `{KOURIER_DRAIN_OVERRIDE_ANNOTATION}=<seconds>` on kourier-system/service/kourier if your previous DNS TTL differed). Rerun your install command after the drain window to retire Kourier."
+        );
+        return Ok(());
+    }
+
+    if remaining > 0 {
+        let drained = ops.wait_until(
+            "legacy Kourier DNS TTL drain",
+            Duration::from_secs(KOURIER_INLINE_WAIT_SECONDS + 30),
+            |ops| {
+                if evaluate_dns_cutover(
+                    domain,
+                    &domain_hosts,
+                    &custom_hosts,
+                    &old_addrs,
+                    new_addrs,
+                    confirmed,
+                    |h| ops.resolve_ips(h),
+                ) == DnsCutoverState::StillOnOldIngress
+                {
+                    return Ok(Some(false));
+                }
+                if ops.now_epoch() >= deadline_epoch {
+                    return Ok(Some(true));
+                }
+                Ok(None)
+            },
+        )?;
+        if !drained {
+            ops.patch_kourier_annotations(&json!({
+                KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+                KOURIER_DNS_VERIFIED_ANNOTATION: Value::Null,
+                KOURIER_VERIFIED_TARGETS_ANNOTATION: Value::Null,
+            }))?;
+            eprintln!(
+                "Note: DNS resolved back to legacy Kourier ({old_summary}) during TTL drain; keeping Kourier active. Verify DNS propagation and rerun your install command to retire Kourier."
+            );
+            return Ok(());
+        }
+    }
+
+    // Re-query current public ingress inventory and re-verify full target coverage
+    // and drain completion right before retiring Kourier.
+    let fresh_inv = ops.public_ingress_inventory()?;
+    if fresh_inv.needs_direct_ip_confirmation && !confirmed {
+        return Ok(());
+    }
+    let (fresh_domain_hosts, fresh_custom_hosts) = split_inventory_hosts(&fresh_inv, domain);
+    let fresh_targets =
+        required_drain_targets(domain, &fresh_domain_hosts, &fresh_custom_hosts, |h| {
+            ops.resolve_ips(h)
+        });
+    let post_now = ops.now_epoch();
+    let any_undrained = fresh_targets.iter().any(|t| {
+        verified_map
+            .get(t)
+            .is_none_or(|ep| post_now < ep.saturating_add(drain_secs))
+    });
+    if any_undrained
+        || evaluate_dns_cutover(
+            domain,
+            &fresh_domain_hosts,
+            &fresh_custom_hosts,
+            &old_addrs,
+            new_addrs,
+            confirmed,
+            |h| ops.resolve_ips(h),
+        ) != DnsCutoverState::Verified
+    {
+        for target in &fresh_targets {
+            verified_map.entry(target.clone()).or_insert(post_now);
+        }
+        ops.patch_kourier_annotations(&json!({
+            KOURIER_CUTOVER_KEY_ANNOTATION: addr_key,
+            KOURIER_DNS_VERIFIED_ANNOTATION: post_now.to_string(),
+            KOURIER_VERIFIED_TARGETS_ANNOTATION: serde_json::to_string(&verified_map)?,
+        }))?;
+        eprintln!(
+            "Note: public ingress inventory changed or DNS verification failed before retiring Kourier ({old_summary}); keeping Kourier active until all targets complete their {drain_secs}s drain."
+        );
+        return Ok(());
+    }
+
+    ops.activate_lampyr_ingress_class()?;
+    ops.retire_kourier(inventory)
 }
 
 fn delete_retired(
@@ -893,14 +1654,14 @@ fn install_platform(
             "180s",
         )?;
         rollout(kube, SYSTEM, "deployment", "fiber-router", "180s")?;
-        kube.patch(
-            "knative-serving",
-            "configmap",
-            "config-network",
-            &json!({ "data": { "ingress-class": "lampyr.ingress.networking.knative.dev" } }),
-        )?;
         if let Some(ports) = &options.ingress_ports {
             ensure!(ports.is_array(), "ingress ports must be an array");
+            kube.patch(
+                "knative-serving",
+                "configmap",
+                "config-network",
+                &json!({ "data": { "ingress-class": "lampyr.ingress.networking.knative.dev" } }),
+            )?;
             // Free fixed NodePorts (30080/30443) held by legacy Kourier only
             // once the new controller and router are healthy.
             delete_post_cutover_retired(kube, options.installation_id, inventory)?;
@@ -911,46 +1672,37 @@ fn install_platform(
                 &json!({ "spec": { "ports": ports } }),
             )?;
         } else {
-            let mut new_ingress_ip = String::new();
+            let mut new_ingress_addrs = Vec::new();
             kube.wait("public ingress address", Duration::from_secs(600), || {
                 let service: Value = kube.get(SYSTEM, "service", "lampyr-gateway")?;
-                if let Some(addresses) = service
-                    .pointer("/status/loadBalancer/ingress")
-                    .and_then(Value::as_array)
-                    .filter(|addresses| !addresses.is_empty())
-                {
-                    if let Some(addr) = addresses[0]["ip"]
-                        .as_str()
-                        .or_else(|| addresses[0]["hostname"].as_str())
-                    {
-                        new_ingress_ip = addr.to_owned();
-                    }
+                let addrs = load_balancer_addresses(&service);
+                if !addrs.is_empty() {
+                    new_ingress_addrs = addrs;
                     return Ok(Some(()));
                 }
                 Ok(None)
             })?;
-            if has_post_cutover_retired(inventory) && !new_ingress_ip.is_empty() {
-                let old_svc = kube.optional("kourier-system", "service", "kourier")?;
-                let old_ip = old_svc.as_ref().and_then(|svc| {
-                    svc.pointer("/status/loadBalancer/ingress/0/ip")
-                        .and_then(Value::as_str)
-                        .or_else(|| {
-                            svc.pointer("/status/loadBalancer/ingress/0/hostname")
-                                .and_then(Value::as_str)
-                        })
-                });
-                if old_ip != Some(new_ingress_ip.as_str()) {
-                    eprintln!(
-                        "Note: public ingress moved to lampyr-gateway ({new_ingress_ip}); update wildcard DNS records from Kourier to this address."
-                    );
-                }
-            }
-            delete_post_cutover_retired(kube, options.installation_id, inventory)?;
+            let mut ops = KubeCutoverOps {
+                kube,
+                installation_id: options.installation_id,
+            };
+            complete_load_balancer_cutover(
+                &mut ops,
+                options.domain,
+                &new_ingress_addrs,
+                inventory,
+            )?;
         }
         Ok(())
     })?;
+    let ingress_mode = if options.ingress_ports.is_some() {
+        "nodePort"
+    } else {
+        "loadBalancer"
+    };
     kube.patch("kube-system", "configmap", "lampyr-install", &json!({ "data": {
         "version": env!("CARGO_PKG_VERSION"), "domain": options.domain, "httpsPort": options.https_port.to_string(),
+        "ingressMode": ingress_mode,
         "fiberdImage": options.fiberd_image, "routerImage": options.router_image,
         "grantImage": options.grant_image, "helperImage": options.helper_image,
         "templateRepository": options.template_repository
@@ -2207,5 +2959,391 @@ metadata: {name: activator, namespace: knative-serving}
             SERVING_RESOURCES_FOR_CLEANUP.first().copied(),
             Some("domainmappings.serving.knative.dev")
         );
+    }
+
+    #[test]
+    fn fiber_router_manifest_isolates_internal_https_port() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../k8s/fiber-router.yaml");
+        let items = manifest_items(&std::fs::read_to_string(path).unwrap()).unwrap();
+
+        let service_target_port = |svc_name: &str, port: i64| -> Option<i64> {
+            let svc = items
+                .iter()
+                .find(|item| item["kind"] == "Service" && item["metadata"]["name"] == svc_name)?;
+            svc["spec"]["ports"]
+                .as_array()?
+                .iter()
+                .find(|entry| entry["port"].as_i64() == Some(port))?["targetPort"]
+                .as_i64()
+        };
+        assert_eq!(service_target_port("lampyr-gateway", 443), Some(8443));
+        assert_eq!(
+            service_target_port("lampyr-gateway-internal", 443),
+            Some(8444),
+            "internal HTTPS Service must target isolated internal-https listener (8444), not external 8443"
+        );
+
+        let deploy = items
+            .iter()
+            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "fiber-router")
+            .expect("Deployment/fiber-router");
+        let agw = deploy["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "agentgateway")
+            .expect("agentgateway container");
+        let agw_ports: Vec<i64> = agw["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["containerPort"].as_i64())
+            .collect();
+        assert!(
+            agw_ports.contains(&8444),
+            "agentgateway container must expose port 8444, got {agw_ports:?}"
+        );
+
+        let netpol = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "NetworkPolicy" && item["metadata"]["name"] == "fiber-router"
+            })
+            .expect("NetworkPolicy/fiber-router");
+        let rules = netpol["spec"]["ingress"].as_array().unwrap();
+        let public_ports: Vec<i64> = rules[0]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["port"].as_i64())
+            .collect();
+        assert!(
+            !public_ports.contains(&8444),
+            "unauthenticated NetworkPolicy rule must not expose internal HTTPS port 8444"
+        );
+        let pod_ports: Vec<i64> = rules[1]["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["port"].as_i64())
+            .collect();
+        assert!(
+            pod_ports.contains(&8444),
+            "cluster-local NetworkPolicy rule must allow internal HTTPS port 8444"
+        );
+    }
+
+    struct FakeCutoverOps {
+        kourier_svc: Option<Value>,
+        pub_inv: PublicIngressInventory,
+        dns: BTreeMap<String, Vec<std::net::IpAddr>>,
+        now: u64,
+        flap_at: Option<u64>,
+        activated: usize,
+        retired: usize,
+    }
+
+    impl CutoverOps for FakeCutoverOps {
+        fn kourier_service(&mut self) -> Result<Option<Value>> {
+            Ok(self.kourier_svc.clone())
+        }
+
+        fn public_ingress_inventory(&mut self) -> Result<PublicIngressInventory> {
+            Ok(self.pub_inv.clone())
+        }
+
+        fn resolve_ips(&mut self, host: &str) -> BTreeSet<std::net::IpAddr> {
+            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                return BTreeSet::from([ip]);
+            }
+            self.dns
+                .get(host)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        }
+
+        fn now_epoch(&mut self) -> u64 {
+            self.now
+        }
+
+        fn wait_until<F>(&mut self, _desc: &str, timeout: Duration, mut check: F) -> Result<bool>
+        where
+            F: FnMut(&mut Self) -> Result<Option<bool>>,
+        {
+            let deadline = self.now + timeout.as_secs();
+            loop {
+                if let Some(done) = check(self)? {
+                    return Ok(done);
+                }
+                self.now += 15;
+                if let Some(flap) = self.flap_at
+                    && self.now >= flap
+                {
+                    self.dns.insert(
+                        "lampyr-cutover.default.apps.example.com".to_owned(),
+                        vec!["20.1.2.3".parse().unwrap()],
+                    );
+                }
+                ensure!(self.now <= deadline, "timed out waiting for cutover drain");
+            }
+        }
+
+        fn patch_kourier_annotations(&mut self, annotations: &Value) -> Result<()> {
+            if let Some(svc) = &mut self.kourier_svc {
+                let map = svc["metadata"]
+                    .as_object_mut()
+                    .unwrap()
+                    .entry("annotations")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .unwrap();
+                for (k, v) in annotations.as_object().unwrap() {
+                    if v.is_null() {
+                        map.remove(k);
+                    } else {
+                        map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn activate_lampyr_ingress_class(&mut self) -> Result<()> {
+            self.activated += 1;
+            Ok(())
+        }
+
+        fn retire_kourier(&mut self, inventory: &mut Vec<Value>) -> Result<()> {
+            let _ = take_retired_from(inventory, POST_CUTOVER_RETIRED);
+            self.retired += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn kourier_cutover_defers_retirement_until_dns_and_ttl_drain_complete() {
+        let kourier_entry = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "kourier", "namespace": "kourier-system" }
+        });
+        let new_addrs = vec!["20.4.5.6".to_owned()];
+        let mut ops = FakeCutoverOps {
+            kourier_svc: Some(json!({
+                "metadata": { "name": "kourier", "namespace": "kourier-system" },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "20.1.2.3" }] } }
+            })),
+            pub_inv: PublicIngressInventory {
+                has_external_ingresses: true,
+                needs_direct_ip_confirmation: false,
+                route_hosts: Vec::new(),
+                custom_hosts: Vec::new(),
+            },
+            dns: BTreeMap::from([(
+                "lampyr-cutover.default.apps.example.com".to_owned(),
+                vec!["20.1.2.3".parse().unwrap()],
+            )]),
+            now: 1000,
+            flap_at: None,
+            activated: 0,
+            retired: 0,
+        };
+        let mut inventory = vec![kourier_entry.clone()];
+
+        // 1. DNS still points to old Kourier IP: must keep Kourier & config-network intact!
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.retired, 0,
+            "Kourier was retired while DNS pointed to old IP"
+        );
+        assert_eq!(ops.activated, 0);
+        assert!(has_post_cutover_retired(&inventory));
+
+        // 2. DNS switches to new IP: records verified epoch for default 3600s TTL drain without hanging inline!
+        ops.dns.insert(
+            "lampyr-cutover.default.apps.example.com".to_owned(),
+            vec!["20.4.5.6".parse().unwrap()],
+        );
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.retired, 0,
+            "must defer non-blockingly while 3600s TTL remains"
+        );
+        assert_eq!(ops.now, 1000, "must not block inline for a 3600s drain");
+
+        // 3. Backward clock skew across machines resets start_epoch safely without underflow or timeout.
+        ops.now = 900;
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(ops.retired, 0);
+        assert_eq!(
+            ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
+                [KOURIER_DNS_VERIFIED_ANNOTATION]
+                .as_str(),
+            Some("900")
+        );
+
+        // 4. Final <=60s of drain completes inline, unless DNS flaps back to old IP (which aborts and clears epoch).
+        ops.now = 900 + 3570; // 30s remaining
+        ops.flap_at = Some(900 + 3585);
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.retired, 0,
+            "Kourier retired despite DNS flapping back to old IP"
+        );
+        assert!(
+            ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
+                .get(KOURIER_DNS_VERIFIED_ANNOTATION)
+                .is_none()
+        );
+
+        // 5. Unconfirmed CDN-proxied custom host (even under apps.example.com!) blocks verification until confirmed;
+        // once confirmed, ordinary domain Service churn does NOT reset the 3600s drain, whereas adding a custom DomainMapping DOES!
+        ops.flap_at = None;
+        ops.pub_inv.custom_hosts = vec!["api.apps.example.com".to_owned()];
+        ops.dns.insert(
+            "api.apps.example.com".to_owned(),
+            vec!["104.16.1.1".parse().unwrap()],
+        );
+        ops.dns.insert(
+            "lampyr-cutover.default.apps.example.com".to_owned(),
+            vec!["20.4.5.6".parse().unwrap()],
+        );
+        ops.now = 5000;
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert!(
+            ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
+                .get(KOURIER_DNS_VERIFIED_ANNOTATION)
+                .is_none(),
+            "unconfirmed CDN DomainMapping under cluster domain must not pass verification via wildcard probe alone"
+        );
+        ops.patch_kourier_annotations(&json!({ KOURIER_CONFIRM_ANNOTATION: "true" }))
+            .unwrap();
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
+                [KOURIER_DNS_VERIFIED_ANNOTATION]
+                .as_str(),
+            Some("5000")
+        );
+
+        // Deploying an ordinary Route under *.default.apps.example.com preserves the 5000 drain epoch!
+        ops.pub_inv
+            .route_hosts
+            .push("svc2.default.apps.example.com".to_owned());
+        ops.dns.insert(
+            "svc2.default.apps.example.com".to_owned(),
+            vec!["20.4.5.6".parse().unwrap()],
+        );
+        ops.now = 6000;
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.kourier_svc.as_ref().unwrap()["metadata"]["annotations"]
+                [KOURIER_DNS_VERIFIED_ANNOTATION]
+                .as_str(),
+            Some("5000"),
+            "ordinary domain Service churn must not reset the 3600s drain timer"
+        );
+
+        // Adding another custom DomainMapping invalidates the checkpoint key and restarts the drain timer!
+        ops.pub_inv
+            .custom_hosts
+            .push("api2.mycompany.com".to_owned());
+        ops.dns.insert(
+            "api2.mycompany.com".to_owned(),
+            vec!["20.4.5.6".parse().unwrap()],
+        );
+        ops.now = 8600; // would have expired if key hadn't changed
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(
+            ops.retired, 0,
+            "adding a new DomainMapping must restart the TTL drain checkpoint"
+        );
+
+        // After full 3600s for the updated host set, Kourier is retired!
+        ops.now = 8600 + 3585; // 15s remaining -> finishes inline
+        complete_load_balancer_cutover(&mut ops, "apps.example.com", &new_addrs, &mut inventory)
+            .unwrap();
+        assert_eq!(ops.now, 8600 + 3600);
+        assert_eq!(ops.activated, 1);
+        assert_eq!(ops.retired, 1);
+        assert!(!has_post_cutover_retired(&inventory));
+
+        // 6. Cluster with zero public services retires Kourier immediately even if address changed.
+        let mut empty_cluster_ops = FakeCutoverOps {
+            kourier_svc: Some(json!({
+                "metadata": { "name": "kourier", "namespace": "kourier-system" },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "20.1.2.3" }] } }
+            })),
+            pub_inv: PublicIngressInventory {
+                has_external_ingresses: false,
+                needs_direct_ip_confirmation: false,
+                route_hosts: Vec::new(),
+                custom_hosts: Vec::new(),
+            },
+            dns: BTreeMap::new(),
+            now: 2000,
+            flap_at: None,
+            activated: 0,
+            retired: 0,
+        };
+        let mut empty_inv = vec![kourier_entry.clone()];
+        complete_load_balancer_cutover(
+            &mut empty_cluster_ops,
+            "apps.example.com",
+            &new_addrs,
+            &mut empty_inv,
+        )
+        .unwrap();
+        assert_eq!(empty_cluster_ops.activated, 1);
+        assert_eq!(empty_cluster_ops.retired, 1);
+
+        // 7. Mixed localhost direct-IP + verified DomainMapping still requires explicit confirm-cutover=true.
+        let mut direct_ops = FakeCutoverOps {
+            kourier_svc: Some(json!({
+                "metadata": { "name": "kourier", "namespace": "kourier-system" },
+                "status": { "loadBalancer": { "ingress": [{ "ip": "20.1.2.3" }] } }
+            })),
+            pub_inv: PublicIngressInventory {
+                has_external_ingresses: true,
+                needs_direct_ip_confirmation: true,
+                route_hosts: Vec::new(),
+                custom_hosts: vec!["mapped.mycompany.com".to_owned()],
+            },
+            dns: BTreeMap::from([(
+                "mapped.mycompany.com".to_owned(),
+                vec!["20.4.5.6".parse().unwrap()],
+            )]),
+            now: 3000,
+            flap_at: None,
+            activated: 0,
+            retired: 0,
+        };
+        let mut direct_inv = vec![kourier_entry];
+        complete_load_balancer_cutover(&mut direct_ops, "localhost", &new_addrs, &mut direct_inv)
+            .unwrap();
+        assert_eq!(
+            direct_ops.retired, 0,
+            "mixed localhost + DomainMapping must still require direct-IP confirmation"
+        );
+        direct_ops
+            .patch_kourier_annotations(&json!({
+                KOURIER_CONFIRM_ANNOTATION: "true",
+                KOURIER_DRAIN_OVERRIDE_ANNOTATION: "0"
+            }))
+            .unwrap();
+        complete_load_balancer_cutover(&mut direct_ops, "localhost", &new_addrs, &mut direct_inv)
+            .unwrap();
+        assert_eq!(direct_ops.activated, 1);
+        assert_eq!(direct_ops.retired, 1);
     }
 }
