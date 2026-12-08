@@ -1233,7 +1233,7 @@ func TestControllerClusterLocalTLSAndKourierCutoverCoexistence(t *testing.T) {
 		toU(privSecret), toU(privIng), toU(kourierIng), toU(kourierCtrlSvc),
 	)
 
-	fakeNow := time.Unix(1000, 0)
+	fakeNow := time.Now()
 	cfgPath := filepath.Join(dir, "config.yaml")
 	ctrl := &Controller{
 		API:                fakeAPI,
@@ -2478,5 +2478,615 @@ func TestWave12DefaultCertRotationAndBareACMEPrefixRedirect(t *testing.T) {
 	}
 	if _, err := os.Stat(userManagedKey); err != nil {
 		t.Fatalf("user-managed certs/tls-prod/tls.key was deleted when CertsDir was unset: %v", err)
+	}
+}
+
+func generateTimedTestCert(t *testing.T, sans []string, notBefore, notAfter time.Time) ([]byte, []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     sans,
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func TestWave13CatchAllMultiSANTLSAndExpiredOrFutureCerts(t *testing.T) {
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	now := time.Now()
+	dir := t.TempDir()
+	certsDir := filepath.Join(dir, "certs")
+
+	// 1. Omitted TLS Hosts + cert covering [a.example.com, b.example.com] + catch-all rule + exact a.example.com rule
+	// must emit SNI listeners for BOTH a.example.com and b.example.com!
+	abCert, abKey := generateTimedTestCert(t, []string{"a.example.com", "b.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	abSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ab-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: abCert, corev1.TLSPrivateKeyKey: abKey},
+	}
+	catchAllPlusExactIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "catchall-ab", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			TLS: []netv1alpha1.IngressTLS{{SecretName: "ab-tls"}},
+			Rules: []netv1alpha1.IngressRule{
+				{
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"a.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	// 2. Expired and not-yet-valid TLS Secrets must be rejected BEFORE materializing,
+	// and an expired DefaultCert must NOT count as TLS coverage for redirected Ingresses!
+	expiredCert, expiredKey := generateTimedTestCert(t, []string{"expired.example.com"}, now.Add(-2*time.Hour), now.Add(-time.Minute))
+	expiredSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "expired-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: expiredCert, corev1.TLSPrivateKeyKey: expiredKey},
+	}
+	futureCert, futureKey := generateTimedTestCert(t, []string{"future.example.com"}, now.Add(time.Hour), now.Add(2*time.Hour))
+	futureSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "future-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: futureCert, corev1.TLSPrivateKeyKey: futureKey},
+	}
+	expiredIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "expired-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			TLS:        []netv1alpha1.IngressTLS{{SecretName: "expired-tls"}},
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"expired.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	futureIng := expiredIng.DeepCopy()
+	futureIng.Name = "future-ing"
+	futureIng.Spec.TLS = []netv1alpha1.IngressTLS{{SecretName: "future-tls"}}
+	futureIng.Spec.Rules[0].Hosts = []string{"future.example.com"}
+
+	expDefCert, expDefKey := generateTimedTestCert(t, []string{"*.def.example.com"}, now.Add(-2*time.Hour), now.Add(-time.Minute))
+	expDefCertPath := filepath.Join(dir, "exp-def.crt")
+	expDefKeyPath := filepath.Join(dir, "exp-def.key")
+	if err := os.WriteFile(expDefCertPath, expDefCert, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expDefKeyPath, expDefKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	redirDefExpiredIng := expiredIng.DeepCopy()
+	redirDefExpiredIng.Name = "redir-def-expired"
+	redirDefExpiredIng.Spec.TLS = nil
+	redirDefExpiredIng.Spec.Rules[0].Hosts = []string{"app.def.example.com"}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(abSecret), toU(catchAllPlusExactIng),
+		toU(expiredSecret), toU(futureSecret),
+		toU(expiredIng), toU(futureIng), toU(redirDefExpiredIng),
+	)
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         cfgPath,
+		CertsDir:           certsDir,
+		DefaultCert:        expDefCertPath,
+		DefaultKey:         expDefKeyPath,
+		GenerationProbeURL: probeSrv.URL,
+		Now:                func() time.Time { return now },
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(cfgBytes, &doc); err != nil {
+		t.Fatal(err)
+	}
+	sawA, sawB := false, false
+	for _, raw := range doc["gateways"].(map[string]any)["external-https"].(map[string]any)["listeners"].([]any) {
+		switch raw.(map[string]any)["hostname"] {
+		case "a.example.com":
+			sawA = true
+		case "b.example.com":
+			sawB = true
+		}
+	}
+	if !sawA || !sawB {
+		t.Fatalf("expected external-https SNI listeners for both a.example.com (%v) and b.example.com (%v):\n%s", sawA, sawB, cfgBytes)
+	}
+
+	for _, ingName := range []string{"expired-ing", "future-ing", "redir-def-expired"} {
+		got, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), ingName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cur netv1alpha1.Ingress
+		_ = runtime.DefaultUnstructuredConverter.FromUnstructured(got.Object, &cur)
+		if cur.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+			t.Fatalf("Ingress %s unexpectedly marked Ready with expired/not-yet-valid cert: %+v", ingName, cur.Status)
+		}
+	}
+
+	expKeyPath := filepath.Join(certsDir, certDirKey("default", "expired-tls", expiredCert, expiredKey), "tls.key")
+	if _, err := os.Stat(expKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("expired TLS secret was materialized at %s (stat err=%v)", expKeyPath, err)
+	}
+	futKeyPath := filepath.Join(certsDir, certDirKey("default", "future-tls", futureCert, futureKey), "tls.key")
+	if _, err := os.Stat(futKeyPath); !os.IsNotExist(err) {
+		t.Fatalf("not-yet-valid TLS secret was materialized at %s (stat err=%v)", futKeyPath, err)
+	}
+
+	// 3. Valid DefaultCert marks redir-def-expired Ready, and once time passes NotAfter without replacement,
+	// Sync clears defaultCertHosts so redir-def-expired transitions back to NotReady!
+	validDefCert, validDefKey := generateTimedTestCert(t, []string{"*.def.example.com"}, now.Add(-time.Minute), now.Add(10*time.Minute))
+	if err := os.WriteFile(expDefCertPath, validDefCert, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expDefKeyPath, validDefKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotValidDef, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-def-expired", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curValidDef netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotValidDef.Object, &curValidDef)
+	if !curValidDef.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-def-expired should be Ready while DefaultCert is within validity window: %+v", curValidDef.Status)
+	}
+
+	now = now.Add(20 * time.Minute)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotAfterExp, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-def-expired", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curAfterExp netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotAfterExp.Object, &curAfterExp)
+	if curAfterExp.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-def-expired remained Ready after DefaultCert expired: %+v", curAfterExp.Status)
+	}
+
+	// 4. Incomplete source rotation (missing key) + expired confirmed default cert must NOT wedge Sync,
+	// and must keep redir-def-expired NotReady!
+	validDefCert2, validDefKey2 := generateTimedTestCert(t, []string{"*.def.example.com"}, now.Add(-time.Minute), now.Add(5*time.Minute))
+	if err := os.WriteFile(expDefCertPath, validDefCert2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(expDefKeyPath, validDefKey2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(expDefKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Minute)
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync failed when confirmed default cert expired during missing-key rotation: %v", err)
+	}
+	gotMissingExp, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "redir-def-expired", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curMissingExp netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotMissingExp.Object, &curMissingExp)
+	if curMissingExp.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("redir-def-expired stayed Ready when confirmed default cert expired during incomplete rotation: %+v", curMissingExp.Status)
+	}
+
+	// 5. Mixed-visibility wildcard SAN (*.mix.example.com) with public *, public a.mix.example.com,
+	// and ClusterLocal b.mix.example.com must expose a.mix.example.com on external-https while keeping
+	// *.mix.example.com and b.mix.example.com InternalOnly!
+	mixCert, mixKey := generateTimedTestCert(t, []string{"*.mix.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	mixSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "mix-wc-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: mixCert, corev1.TLSPrivateKeyKey: mixKey},
+	}
+	mixIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "mix-wc-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			TLS: []netv1alpha1.IngressTLS{{SecretName: "mix-wc-tls"}},
+			Rules: []netv1alpha1.IngressRule{
+				{
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"a.mix.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"b.mix.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+			},
+		},
+	}
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(mixSecret), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(mixIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mixCfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mixDoc map[string]any
+	if err := yaml.Unmarshal(mixCfgBytes, &mixDoc); err != nil {
+		t.Fatal(err)
+	}
+	sawExtMixA := false
+	for _, raw := range mixDoc["gateways"].(map[string]any)["external-https"].(map[string]any)["listeners"].([]any) {
+		h := raw.(map[string]any)["hostname"]
+		if h == "*.mix.example.com" || h == "b.mix.example.com" {
+			t.Fatalf("ClusterLocal-overlapping wildcard/host leaked onto external-https (%v):\n%s", h, mixCfgBytes)
+		}
+		if h == "a.mix.example.com" {
+			sawExtMixA = true
+		}
+	}
+	if !sawExtMixA {
+		t.Fatalf("expected external-https listener for public exact host a.mix.example.com:\n%s", mixCfgBytes)
+	}
+
+	// 6. Hostless ClusterLocal catch-all + public exact a.privcatch.example.com + wildcard cert *.privcatch.example.com
+	// must publish a.privcatch.example.com on external-https while keeping *.privcatch.example.com on internal-https only!
+	privCatchCert, privCatchKey := generateTimedTestCert(t, []string{"*.privcatch.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	privCatchSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "privcatch-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: privCatchCert, corev1.TLSPrivateKeyKey: privCatchKey},
+	}
+	privCatchIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "privcatch-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			TLS: []netv1alpha1.IngressTLS{{SecretName: "privcatch-tls"}},
+			Rules: []netv1alpha1.IngressRule{
+				{
+					Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"a.privcatch.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+			},
+		},
+	}
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(privCatchSecret), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(privCatchIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pcCfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pcDoc map[string]any
+	if err := yaml.Unmarshal(pcCfgBytes, &pcDoc); err != nil {
+		t.Fatal(err)
+	}
+	sawExtPCA, sawIntPCWild := false, false
+	for _, raw := range pcDoc["gateways"].(map[string]any)["external-https"].(map[string]any)["listeners"].([]any) {
+		h := raw.(map[string]any)["hostname"]
+		if h == "*.privcatch.example.com" {
+			t.Fatalf("ClusterLocal catch-all wildcard *.privcatch.example.com leaked onto external-https:\n%s", pcCfgBytes)
+		}
+		if h == "a.privcatch.example.com" {
+			sawExtPCA = true
+		}
+	}
+	for _, raw := range pcDoc["gateways"].(map[string]any)["internal-https"].(map[string]any)["listeners"].([]any) {
+		if raw.(map[string]any)["hostname"] == "*.privcatch.example.com" {
+			sawIntPCWild = true
+		}
+	}
+	if !sawExtPCA || !sawIntPCWild {
+		t.Fatalf("expected a.privcatch.example.com on external-https (%v) and *.privcatch.example.com on internal-https (%v):\n%s", sawExtPCA, sawIntPCWild, pcCfgBytes)
+	}
+
+	// 7. Nested wildcard: public *.app.nested.example.com + ClusterLocal *.nested.example.com + SAN *.app.nested.example.com
+	// must render *.app.nested.example.com on external-https!
+	nestedCert, nestedKey := generateTimedTestCert(t, []string{"*.app.nested.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	nestedSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "nested-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: nestedCert, corev1.TLSPrivateKeyKey: nestedKey},
+	}
+	nestedIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "nested-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			TLS: []netv1alpha1.IngressTLS{{SecretName: "nested-tls"}},
+			Rules: []netv1alpha1.IngressRule{
+				{
+					Hosts:      []string{"*.app.nested.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityExternalIP,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+				{
+					Hosts:      []string{"*.nested.example.com"},
+					Visibility: netv1alpha1.IngressVisibilityClusterLocal,
+					HTTP: &netv1alpha1.HTTPIngressRuleValue{
+						Paths: []netv1alpha1.HTTPIngressPath{{
+							Splits: []netv1alpha1.IngressBackendSplit{{
+								IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+								Percent:        100,
+							}},
+						}},
+					},
+				},
+			},
+		},
+	}
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(nestedSecret), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(nestedIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	nestedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nestedDoc map[string]any
+	if err := yaml.Unmarshal(nestedBytes, &nestedDoc); err != nil {
+		t.Fatal(err)
+	}
+	sawExtNested := false
+	for _, raw := range nestedDoc["gateways"].(map[string]any)["external-https"].(map[string]any)["listeners"].([]any) {
+		if raw.(map[string]any)["hostname"] == "*.app.nested.example.com" {
+			sawExtNested = true
+		}
+	}
+	if !sawExtNested {
+		t.Fatalf("expected explicitly covered nested wildcard *.app.nested.example.com on external-https:\n%s", nestedBytes)
+	}
+
+	// 8. Explicit wildcard spec.tls[].hosts: ["*.explicitwc.example.com"] with exact public rule app.explicitwc.example.com
+	// and NO DefaultCert must emit app.explicitwc.example.com on external-https and mark Ready=True!
+	expWCCert, expWCKey := generateTimedTestCert(t, []string{"*.explicitwc.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	expWCSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "expwc-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: expWCCert, corev1.TLSPrivateKeyKey: expWCKey},
+	}
+	expWCIng := &netv1alpha1.Ingress{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{Name: "expwc-ing", Namespace: "default", Generation: 1, Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass}},
+		Spec: netv1alpha1.IngressSpec{
+			HTTPOption: netv1alpha1.HTTPOptionRedirected,
+			TLS:        []netv1alpha1.IngressTLS{{Hosts: []string{"*.explicitwc.example.com"}, SecretName: "expwc-tls"}},
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"app.explicitwc.example.com"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{ServiceNamespace: "default", ServiceName: "hello-00001", ServicePort: intstr.FromInt(80)},
+							Percent:        100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(expWCSecret), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(expWCIng), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	noDefCfgPath := filepath.Join(dir, "config-nodef.yaml")
+	noDefCtrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         noDefCfgPath,
+		CertsDir:           certsDir,
+		GenerationProbeURL: probeSrv.URL,
+		Now:                func() time.Time { return now },
+	}
+	if err := noDefCtrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	gotExpWC, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "expwc-ing", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curExpWC netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(gotExpWC.Object, &curExpWC)
+	if !curExpWC.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("expwc-ing with explicit wildcard TLS host and exact public rule stayed NotReady: %+v", curExpWC.Status)
+	}
+
+	// 9. When TLS[0] has wildcard *.explicitwc.example.com (expwc-tls) and TLS[1] has exact app.explicitwc.example.com (exact-app-tls),
+	// only exact-app-tls may bind the exact app.explicitwc.example.com SNI listener!
+	exactAppCert, exactAppKey := generateTimedTestCert(t, []string{"app.explicitwc.example.com"}, now.Add(-time.Minute), now.Add(time.Hour))
+	exactAppSecret := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "exact-app-tls", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: exactAppCert, corev1.TLSPrivateKeyKey: exactAppKey},
+	}
+	expWCIng.Spec.TLS = []netv1alpha1.IngressTLS{
+		{Hosts: []string{"*.explicitwc.example.com"}, SecretName: "expwc-tls"},
+		{Hosts: []string{"app.explicitwc.example.com"}, SecretName: "exact-app-tls"},
+	}
+	expWCIng.Generation = 2
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(exactAppSecret), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Update(context.Background(), toU(expWCIng), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := noDefCtrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	twoSecBytes, err := os.ReadFile(noDefCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var twoSecDoc map[string]any
+	if err := yaml.Unmarshal(twoSecBytes, &twoSecDoc); err != nil {
+		t.Fatal(err)
+	}
+	wantExactDir := certDirKey("default", "exact-app-tls", exactAppCert, exactAppKey)
+	appListenerCount := 0
+	for _, raw := range twoSecDoc["gateways"].(map[string]any)["external-https"].(map[string]any)["listeners"].([]any) {
+		lm := raw.(map[string]any)
+		if lm["hostname"] == "app.explicitwc.example.com" {
+			appListenerCount++
+			certFile, _ := lm["tls"].(map[string]any)["cert"].(string)
+			if !strings.Contains(certFile, wantExactDir) {
+				t.Fatalf("app.explicitwc.example.com bound to wrong cert %q, want dir %s:\n%s", certFile, wantExactDir, twoSecBytes)
+			}
+		}
+	}
+	if appListenerCount != 1 {
+		t.Fatalf("external-https listener count for app.explicitwc.example.com = %d, want 1:\n%s", appListenerCount, twoSecBytes)
 	}
 }

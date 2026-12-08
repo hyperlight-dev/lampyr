@@ -373,12 +373,13 @@ func (c *Controller) Sync(ctx context.Context) error {
 	var toMarkReady []*netv1alpha1.Ingress
 	var toMarkPending []pendingIngress
 
+	now := c.now()
 	opts := c.Options
 	opts.DefaultCert = ""
 	opts.DefaultKey = ""
 	var defaultCertHosts []string
 	var candidateDefaultTLS defaultTLSState
-	if defCert, defKey, defHosts, defDir, defErr, ok := c.materializeDefaultTLS(); defErr != nil {
+	if defCert, defKey, defHosts, defDir, defErr, ok := c.materializeDefaultTLS(now); defErr != nil {
 		return defErr
 	} else if ok {
 		opts.DefaultCert = defCert
@@ -392,7 +393,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 			dirName:  defDir,
 		}
 	} else {
-		cert, key, fbHosts, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx)
+		cert, key, fbHosts, dirName, transientErr, ok := c.syncFallbackKourierTLS(ctx, now)
 		if transientErr != nil {
 			return transientErr
 		}
@@ -418,7 +419,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 			log.Printf("decode Knative Ingress %s/%s: %v", item.GetNamespace(), item.GetName(), err)
 			continue
 		}
-		tlsEntries, certDirs, transientErr, tlsErr := c.syncIngressTLS(ctx, &ing, hasDefaultTLS)
+		tlsEntries, certDirs, transientErr, tlsErr := c.syncIngressTLS(ctx, &ing, hasDefaultTLS, now)
 		if transientErr != nil {
 			return transientErr
 		}
@@ -610,11 +611,6 @@ func (c *Controller) Sync(ctx context.Context) error {
 	publicLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: pubDomain}}
 	privateLB := []netv1alpha1.LoadBalancerIngressStatus{{DomainInternal: privDomain}}
 
-	nowFn := c.Now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	now := nowFn()
 	if c.kourierGenSeen == nil {
 		c.kourierGenSeen = make(map[string]time.Time)
 	}
@@ -758,6 +754,34 @@ func usableCertDNSNames(dnsNames []string) []string {
 	return dedupeTLSNames(out)
 }
 
+func (c *Controller) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func parseAndCheckCertChain(rawCerts [][]byte, now time.Time) (*x509.Certificate, error, bool) {
+	if len(rawCerts) == 0 {
+		return nil, errors.New("certificate chain is empty"), false
+	}
+	var leaf *x509.Certificate
+	timeValid := true
+	for i, raw := range rawCerts {
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			return nil, err, false
+		}
+		if i == 0 {
+			leaf = cert
+		}
+		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			timeValid = false
+		}
+	}
+	return leaf, nil, timeValid
+}
+
 func (c *Controller) certsBaseDir() string {
 	if c.CertsDir != "" {
 		return c.CertsDir
@@ -768,15 +792,27 @@ func (c *Controller) certsBaseDir() string {
 	return ""
 }
 
-func (c *Controller) retainConfirmedDefaultTLS(cause error) (string, string, []string, string, error, bool) {
+func (c *Controller) retainConfirmedDefaultTLS(now time.Time, cause error) (string, string, []string, string, error, bool) {
 	if c.liveDefaultTLS.dirName != "" && fileExists(c.liveDefaultTLS.certPath) && fileExists(c.liveDefaultTLS.keyPath) {
-		log.Printf("retain confirmed default TLS certificate during source rotation (%v)", cause)
-		return c.liveDefaultTLS.certPath, c.liveDefaultTLS.keyPath, slices.Clone(c.liveDefaultTLS.hosts), c.liveDefaultTLS.dirName, nil, true
+		certBytes, cErr := os.ReadFile(c.liveDefaultTLS.certPath)
+		keyBytes, kErr := os.ReadFile(c.liveDefaultTLS.keyPath)
+		if cErr == nil && kErr == nil {
+			if pair, pErr := tls.X509KeyPair(certBytes, keyBytes); pErr == nil {
+				if _, chErr, timeValid := parseAndCheckCertChain(pair.Certificate, now); chErr == nil {
+					log.Printf("retain confirmed default TLS certificate during source rotation (%v)", cause)
+					var hosts []string
+					if timeValid {
+						hosts = slices.Clone(c.liveDefaultTLS.hosts)
+					}
+					return c.liveDefaultTLS.certPath, c.liveDefaultTLS.keyPath, hosts, c.liveDefaultTLS.dirName, nil, true
+				}
+			}
+		}
 	}
 	return "", "", nil, "", cause, false
 }
 
-func (c *Controller) materializeDefaultTLS() (string, string, []string, string, error, bool) {
+func (c *Controller) materializeDefaultTLS(now time.Time) (string, string, []string, string, error, bool) {
 	srcCert := c.DefaultCert
 	srcKey := c.DefaultKey
 	if srcCert == "" || srcKey == "" {
@@ -792,32 +828,37 @@ func (c *Controller) materializeDefaultTLS() (string, string, []string, string, 
 		if !certExists && !keyExists && c.liveDefaultTLS.dirName == "" {
 			return "", "", nil, "", nil, false
 		}
-		return c.retainConfirmedDefaultTLS(fmt.Errorf("default TLS files incomplete (%s exists=%t, %s exists=%t)", srcCert, certExists, srcKey, keyExists))
+		return c.retainConfirmedDefaultTLS(now, fmt.Errorf("default TLS files incomplete (%s exists=%t, %s exists=%t)", srcCert, certExists, srcKey, keyExists))
 	}
 	certBytes, err := os.ReadFile(srcCert)
 	if err != nil {
 		if os.IsNotExist(err) && c.liveDefaultTLS.dirName == "" {
 			return "", "", nil, "", nil, false
 		}
-		return c.retainConfirmedDefaultTLS(fmt.Errorf("read default TLS cert %s: %w", srcCert, err))
+		return c.retainConfirmedDefaultTLS(now, fmt.Errorf("read default TLS cert %s: %w", srcCert, err))
 	}
 	keyBytes, err := os.ReadFile(srcKey)
 	if err != nil {
 		if os.IsNotExist(err) && c.liveDefaultTLS.dirName == "" {
 			return "", "", nil, "", nil, false
 		}
-		return c.retainConfirmedDefaultTLS(fmt.Errorf("read default TLS key %s: %w", srcKey, err))
+		return c.retainConfirmedDefaultTLS(now, fmt.Errorf("read default TLS key %s: %w", srcKey, err))
 	}
 	pair, err := tls.X509KeyPair(certBytes, keyBytes)
 	if err != nil || len(pair.Certificate) == 0 {
 		if err != nil {
-			return c.retainConfirmedDefaultTLS(fmt.Errorf("load default TLS keypair: %w", err))
+			return c.retainConfirmedDefaultTLS(now, fmt.Errorf("load default TLS keypair: %w", err))
 		}
-		return c.retainConfirmedDefaultTLS(errors.New("default TLS certificate chain is empty"))
+		return c.retainConfirmedDefaultTLS(now, errors.New("default TLS certificate chain is empty"))
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	leaf, err, timeValid := parseAndCheckCertChain(pair.Certificate, now)
 	if err != nil {
-		return c.retainConfirmedDefaultTLS(fmt.Errorf("parse default TLS certificate: %w", err))
+		return c.retainConfirmedDefaultTLS(now, fmt.Errorf("parse default TLS certificate: %w", err))
+	}
+	if !timeValid {
+		if certPath, keyPath, hosts, dirName, _, retained := c.retainConfirmedDefaultTLS(now, errors.New("default TLS certificate is expired or not yet valid")); retained {
+			return certPath, keyPath, hosts, dirName, nil, true
+		}
 	}
 	baseDir := c.certsBaseDir()
 	if baseDir == "" {
@@ -833,7 +874,11 @@ func (c *Controller) materializeDefaultTLS() (string, string, []string, string, 
 	if _, err := writeAtomicMode(keyPath, keyBytes, 0o600, 0o700); err != nil {
 		return "", "", nil, "", fmt.Errorf("write default TLS key: %w", err), false
 	}
-	return certPath, keyPath, usableCertDNSNames(leaf.DNSNames), dirName, nil, true
+	var hosts []string
+	if timeValid {
+		hosts = usableCertDNSNames(leaf.DNSNames)
+	}
+	return certPath, keyPath, hosts, dirName, nil, true
 }
 
 func redirectRulesCoveredByTLS(rules []RouteRule, defaultCertHosts []string, tlsEntries []SNITLS) bool {
@@ -1201,14 +1246,18 @@ func certDirKey(namespace, name string, certBytes, keyBytes []byte) string {
 	return "tls-" + hex.EncodeToString(h.Sum(nil)[:12])
 }
 
-func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingress, hasDefaultTLS bool) ([]SNITLS, []string, error, error) {
+func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingress, _ bool, now time.Time) ([]SNITLS, []string, error, error) {
 	if len(ing.Spec.TLS) == 0 {
 		return nil, nil, nil, nil
 	}
 	if c.CertsDir == "" {
 		return nil, nil, nil, fmt.Errorf("SNI TLS requested on %s/%s without a configured certs directory", ing.Namespace, ing.Name)
 	}
-	var out []SNITLS
+	type candidateSNI struct {
+		sni          SNITLS
+		fromWildcard bool
+	}
+	var candidates []candidateSNI
 	var dirs []string
 	for idx, tlsSpec := range ing.Spec.TLS {
 		ns := tlsSpec.SecretNamespace
@@ -1221,7 +1270,7 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		if tlsSpec.SecretName == "" {
 			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s has an empty secretName", idx, ing.Namespace, ing.Name)
 		}
-		certPath, keyPath, certHosts, dirName, transientErr, ok := c.materializeTLSSecret(ctx, ns, tlsSpec.SecretName)
+		certPath, keyPath, certHosts, dirName, transientErr, ok := c.materializeTLSSecret(ctx, ns, tlsSpec.SecretName, now)
 		if transientErr != nil {
 			return nil, nil, transientErr, nil
 		}
@@ -1231,18 +1280,43 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 		dirs = append(dirs, dirName)
 		hasExplicitTLSHosts := hasNonEmptyString(tlsSpec.Hosts)
 		hosts := dedupeTLSNames(tlsSpec.Hosts)
+		directExact := map[string]bool{}
 		if hasExplicitTLSHosts && len(hosts) == 0 {
 			return nil, nil, nil, fmt.Errorf("TLS entry %d on %s/%s specifies only reserved hostnames", idx, ing.Namespace, ing.Name)
 		}
 		if hasExplicitTLSHosts {
+			for _, h := range hosts {
+				if !strings.HasPrefix(strings.ToLower(h), "*.") {
+					directExact[strings.ToLower(h)] = true
+				}
+			}
 			validCertHosts := dedupeTLSNames(certHosts)
 			for _, h := range hosts {
 				if !certCoversRequestedHost(validCertHosts, h) {
 					return nil, nil, nil, fmt.Errorf("TLS secret %s/%s does not cover requested host %q", ns, tlsSpec.SecretName, h)
 				}
 			}
+			var explicitCovered []string
+			for _, rule := range ing.Spec.Rules {
+				for _, rh := range expandHosts(rule.Hosts) {
+					if rh == "*" {
+						continue
+					}
+					for _, h := range hosts {
+						if narrow, ok := narrowerHostIntersection(rh, h); ok {
+							explicitCovered = append(explicitCovered, narrow)
+						}
+					}
+				}
+			}
+			hosts = dedupeTLSNames(append(hosts, explicitCovered...))
 		}
-		if len(hosts) == 0 {
+		if !hasExplicitTLSHosts {
+			for _, ch := range certHosts {
+				if !strings.HasPrefix(strings.ToLower(ch), "*.") {
+					directExact[strings.ToLower(ch)] = true
+				}
+			}
 			hasCatchAllRule := false
 			var ruleHosts []string
 			for _, rule := range ing.Spec.Rules {
@@ -1269,23 +1343,42 @@ func (c *Controller) syncIngressTLS(ctx context.Context, ing *netv1alpha1.Ingres
 				}
 			}
 			covered = dedupeTLSNames(covered)
-			if len(covered) > 0 {
+			if hasCatchAllRule {
+				hosts = dedupeTLSNames(append(slices.Clone(certHosts), covered...))
+			} else if len(covered) > 0 {
 				hosts = covered
-			} else if hasCatchAllRule {
-				hosts = certHosts
 			} else {
 				return nil, nil, nil, fmt.Errorf("TLS secret %s/%s does not cover any rule host on %s/%s", ns, tlsSpec.SecretName, ing.Namespace, ing.Name)
 			}
 		}
 		for hostIdx, host := range hosts {
-			out = append(out, SNITLS{
-				Name:         stableSNIName(ing.Namespace, ing.Name, idx, hostIdx),
-				Hostname:     host,
-				CertFile:     certPath,
-				KeyFile:      keyPath,
-				InternalOnly: sniHostIsInternalOnly(ing, host),
+			norm := strings.ToLower(host)
+			isSynthesizedExact := !strings.HasPrefix(norm, "*.") && !directExact[norm]
+			candidates = append(candidates, candidateSNI{
+				sni: SNITLS{
+					Name:         stableSNIName(ing.Namespace, ing.Name, idx, hostIdx),
+					Hostname:     host,
+					CertFile:     certPath,
+					KeyFile:      keyPath,
+					InternalOnly: sniHostIsInternalOnly(ing, host),
+				},
+				fromWildcard: isSynthesizedExact,
 			})
 		}
+	}
+	hasDirectExact := map[string]bool{}
+	for _, cand := range candidates {
+		norm := strings.ToLower(cand.sni.Hostname)
+		if !cand.fromWildcard && !strings.HasPrefix(norm, "*.") {
+			hasDirectExact[norm] = true
+		}
+	}
+	out := make([]SNITLS, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand.fromWildcard && hasDirectExact[strings.ToLower(cand.sni.Hostname)] {
+			continue
+		}
+		out = append(out, cand.sni)
 	}
 	return out, dirs, nil, nil
 }
@@ -1424,6 +1517,25 @@ func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 	if strings.TrimSpace(host) == "" {
 		return !hasExternalCatchAll && len(internalHosts) > 0
 	}
+	sniNorm := strings.ToLower(strings.TrimSpace(host))
+	if strings.HasPrefix(sniNorm, "*.") {
+		for _, rawEH := range externalHosts {
+			eh := strings.ToLower(strings.TrimSpace(rawEH))
+			if dnsPatternMatches(eh, sniNorm) {
+				return false
+			}
+		}
+		if !hasExternalCatchAll {
+			return true
+		}
+		for _, rawIH := range internalHosts {
+			ih := strings.ToLower(strings.TrimSpace(rawIH))
+			if dnsPatternMatches(sniNorm, ih) || dnsPatternMatches(ih, sniNorm) {
+				return true
+			}
+		}
+		return false
+	}
 	if sniPatternOverlapsRuleHosts(host, externalHosts) {
 		return false
 	}
@@ -1433,14 +1545,14 @@ func sniHostIsInternalOnly(ing *netv1alpha1.Ingress, host string) bool {
 	return !hasExternalCatchAll
 }
 
-func (c *Controller) syncFallbackKourierTLS(ctx context.Context) (string, string, []string, string, error, bool) {
+func (c *Controller) syncFallbackKourierTLS(ctx context.Context, now time.Time) (string, string, []string, string, error, bool) {
 	if c.CertsDir == "" {
 		return "", "", nil, "", nil, false
 	}
-	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls")
+	return c.materializeTLSSecret(ctx, "kourier-system", "lampyr-kourier-tls", now)
 }
 
-func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string) (string, string, []string, string, error, bool) {
+func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name string, now time.Time) (string, string, []string, string, error, bool) {
 	if namespace == "" || name == "" {
 		return "", "", nil, "", nil, false
 	}
@@ -1464,8 +1576,8 @@ func (c *Controller) materializeTLSSecret(ctx context.Context, namespace, name s
 	if err != nil || len(pair.Certificate) == 0 {
 		return "", "", nil, "", nil, false
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
+	leaf, err, timeValid := parseAndCheckCertChain(pair.Certificate, now)
+	if err != nil || !timeValid {
 		return "", "", nil, "", nil, false
 	}
 	certHosts := usableCertDNSNames(leaf.DNSNames)
