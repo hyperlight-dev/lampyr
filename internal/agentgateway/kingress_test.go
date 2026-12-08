@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -135,7 +136,7 @@ func TestControllerSyncMarksKIngressReadyAndWritesConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read written config: %v", err)
 	}
-	if !strings.Contains(string(cfgData), "hello.default.localhost") || !strings.Contains(string(cfgData), "extproc.fiberTarget") {
+	if !strings.Contains(string(cfgData), "hello.default.localhost") || !strings.Contains(string(cfgData), "127.0.0.1:18081") {
 		t.Fatalf("unexpected generated config:\n%s", cfgData)
 	}
 
@@ -236,14 +237,24 @@ func TestTLSSecretIsolationPermissionsAndPruning(t *testing.T) {
 		toUnstr(validIng),
 	)
 
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/__lampyr_config_gen/") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(probeSrv.Close)
+
 	dir := t.TempDir()
 	certsDir := filepath.Join(dir, "certs")
 	ctrl := &Controller{
-		API:        fakeAPI,
-		Router:     router,
-		Table:      NewTable(),
-		ConfigPath: filepath.Join(dir, "config.yaml"),
-		CertsDir:   certsDir,
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           certsDir,
+		GenerationProbeURL: probeSrv.URL,
 	}
 	if err := ctrl.Sync(context.Background()); err != nil {
 		t.Fatalf("Sync failed: %v", err)
@@ -376,14 +387,24 @@ func TestControllerSyncRevisionsFromKubernetesWithoutRoutesDir(t *testing.T) {
 		&unstructured.Unstructured{Object: ingMap},
 	)
 
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/__lampyr_config_gen/") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(probeSrv.Close)
+
 	dir := t.TempDir()
 	ctrl := &Controller{
-		API:           fakeAPI,
-		Router:        router,
-		Table:         NewTable(),
-		SyncRevisions: true,
-		ConfigPath:    filepath.Join(dir, "config.yaml"),
-		CertsDir:      filepath.Join(dir, "certs"),
+		API:                fakeAPI,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           filepath.Join(dir, "certs"),
+		GenerationProbeURL: probeSrv.URL,
 	}
 
 	probe := router.ProbeHandler()
@@ -451,8 +472,8 @@ func TestControllerSyncRevisionsFromKubernetesWithoutRoutesDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(renderedCfg), "version: HTTP/2.0") {
-		t.Fatalf("expected direct h2c Revision route to set HTTP/2.0:\n%s", renderedCfg)
+	if !strings.Contains(string(renderedCfg), "127.0.0.1:18081") {
+		t.Fatalf("expected reuse Revision route to forward through local proxy:\n%s", renderedCfg)
 	}
 
 	// 2b. Recreated Revision with a new UID while unready does NOT inherit readiness.
@@ -494,3 +515,354 @@ func TestControllerSyncRevisionsFromKubernetesWithoutRoutesDir(t *testing.T) {
 		t.Fatalf("deleted Revision remained in Router: %+v", router.Revisions())
 	}
 }
+
+func TestControllerBootstrapVersionUnackedGenerationsAndPortH2C(t *testing.T) {
+	// 1. RevisionRoute.Version() must ignore runtime-only UID and H2C so
+	// servingrevision's /readyz?...&version=... handshake matches.
+	canonical := fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "app-00001",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionFresh},
+		Timeout:   "300s",
+		Routed:    true,
+	}
+	withRuntimeMeta := canonical
+	withRuntimeMeta.UID = "uid-xyz"
+	withRuntimeMeta.H2C = true
+	if withRuntimeMeta.Version() != canonical.Version() {
+		t.Fatalf("RevisionRoute.Version() changed with UID/H2C: got %s vs canonical %s", withRuntimeMeta.Version(), canonical.Version())
+	}
+
+	// 2. Empty GenerationProbeURL fails closed.
+	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
+	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	emptyProbeCtrl := &Controller{
+		API:           dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()),
+		Router:        router,
+		Table:         NewTable(),
+		SyncRevisions: true,
+		ConfigPath:    filepath.Join(t.TempDir(), "config.yaml"),
+		CertsDir:      filepath.Join(t.TempDir(), "certs"),
+	}
+	if err := emptyProbeCtrl.Sync(context.Background()); err == nil {
+		t.Fatal("Sync succeeded with empty GenerationProbeURL, want fail-closed error")
+	}
+
+	// 3. Revision with ResourcesAvailable=Unknown(RouterMetadataPending) installs
+	// its projection in Router (breaking bootstrap cycle via /readyz?...&version=...)
+	// while keeping KIngress pending until Revision becomes Ready=True.
+	one := int64(1)
+	bootRev := &servingv1.Revision{
+		TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "boot-00001",
+			Namespace: "default",
+			UID:       "boot-uid",
+			Labels:    map[string]string{"serving.knative.dev/routingState": "active"},
+			Annotations: map[string]string{
+				"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("b", 64),
+				"lampyr.dev/execution-mode":  project.ExecutionFresh,
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &one,
+			PodSpec: corev1.PodSpec{
+				Containers: []corev1.Container{{
+					Name:  "user-container",
+					Ports: []corev1.ContainerPort{{Name: "h2c", ContainerPort: 8080}},
+				}},
+			},
+		},
+	}
+	bootRev.Status.InitializeConditions()
+	bootRev.Status.MarkResourcesAvailableUnknown("RouterMetadataPending", "waiting for router")
+
+	svcHTTP2 := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "ext-grpc", Namespace: "default"},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{{Name: networking.ServicePortNameH2C, Port: 9000}},
+		},
+	}
+	bootIng := &netv1alpha1.Ingress{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "boot-ing",
+			Namespace:   "default",
+			Generation:  1,
+			Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass},
+		},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"boot.default.localhost"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{
+							{
+								IngressBackend: netv1alpha1.IngressBackend{
+									ServiceNamespace: "default",
+									ServiceName:      "boot-00001",
+									ServicePort:      intstr.FromInt(80),
+								},
+								Percent: 50,
+							},
+							{
+								IngressBackend: netv1alpha1.IngressBackend{
+									ServiceNamespace: "default",
+									ServiceName:      "ext-grpc",
+									ServicePort:      intstr.FromString(networking.ServicePortNameH2C),
+								},
+								Percent: 50,
+							},
+						},
+					}},
+				},
+			}},
+		},
+	}
+
+	toU := func(obj any) *unstructured.Unstructured {
+		m, uerr := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if uerr != nil {
+			t.Fatal(uerr)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+	fakeAPI := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+			secretGVR:   "SecretList",
+			serviceGVR:  "ServiceList",
+		},
+		toU(bootRev), toU(svcHTTP2), toU(bootIng),
+	)
+
+	var rejectProbe bool
+	probeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rejectProbe {
+			http.Error(w, "probe hold", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probeSrv.Close)
+
+	dir := t.TempDir()
+	certsDir := filepath.Join(dir, "certs")
+	table := NewTable()
+	ctrl := &Controller{
+		API:                fakeAPI,
+		Router:             router,
+		Table:              table,
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(dir, "config.yaml"),
+		CertsDir:           certsDir,
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync with RouterMetadataPending failed: %v", err)
+	}
+	expectedVer := (fiberdintegration.RevisionRoute{
+		Kind:      "revision",
+		Namespace: "default",
+		Revision:  "boot-00001",
+		Execution: project.ExecutionPolicy{Mode: project.ExecutionFresh},
+		Timeout:   "5m0s",
+		Routed:    true,
+	}).Version()
+	verRec := httptest.NewRecorder()
+	router.ProbeHandler().ServeHTTP(verRec, httptest.NewRequest(http.MethodGet, "/readyz?namespace=default&revision=boot-00001&version="+expectedVer, nil))
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("/readyz version check during RouterMetadataPending = %d %s, want 200", verRec.Code, verRec.Body.String())
+	}
+	// While still RouterMetadataPending (never Ready=True yet), traffic admission must fail closed with 503.
+	if _, fail := router.BeginAcquisition(context.Background(), "default", "boot-00001", http.MethodGet, "/"); fail == nil || fail.Status != http.StatusServiceUnavailable {
+		t.Fatalf("BeginAcquisition during RouterMetadataPending = %+v, want 503 failure", fail)
+	}
+	// Run a second Sync while Revision is still only RouterMetadataPending:
+	// KIngress must remain unready rather than treating Router's installed route
+	// as previouslyReady.
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("second Sync with RouterMetadataPending failed: %v", err)
+	}
+	bootIngRaw, err := fakeAPI.Resource(kingressGVR).Namespace("default").Get(context.Background(), "boot-ing", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var curBootIng netv1alpha1.Ingress
+	_ = runtime.DefaultUnstructuredConverter.FromUnstructured(bootIngRaw.Object, &curBootIng)
+	if curBootIng.Status.GetCondition(netv1alpha1.IngressConditionReady).IsTrue() {
+		t.Fatalf("boot-ing marked Ready while Revision remained RouterMetadataPending: %+v", curBootIng.Status)
+	}
+	// Verify ext-grpc ServicePortNameH2C ("http2") was detected as H2C.
+	var foundSvcH2C bool
+	for _, r := range ctrl.liveRules {
+		for _, sp := range r.Splits {
+			if sp.ServiceHost == "ext-grpc.default.svc.cluster.local:9000" && sp.H2C {
+				foundSvcH2C = true
+			}
+		}
+	}
+	if !foundSvcH2C {
+		t.Fatalf("expected ext-grpc split using ServicePortNameH2C (%q) to set H2C=true: %+v", networking.ServicePortNameH2C, ctrl.liveRules)
+	}
+
+	// 4. Written-but-unacknowledged generation B retains its TLS cert and route
+	// across a later Sync C whose write or probe has not yet succeeded.
+	certPEM, keyPEM := generateTestCert(t, "b.default.localhost")
+	tlsSecB := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "tls-b", Namespace: "default"},
+		Data:       map[string][]byte{corev1.TLSCertKey: certPEM, corev1.TLSPrivateKeyKey: keyPEM},
+	}
+	ingB := bootIng.DeepCopy()
+	ingB.Name = "ing-b"
+	ingB.Spec.TLS = []netv1alpha1.IngressTLS{{
+		Hosts:           []string{"b.default.localhost"},
+		SecretName:      "tls-b",
+		SecretNamespace: "default",
+	}}
+	if _, err := fakeAPI.Resource(secretGVR).Namespace("default").Create(context.Background(), toU(tlsSecB), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakeAPI.Resource(kingressGVR).Namespace("default").Create(context.Background(), toU(ingB), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rejectProbe = true
+	bCtx, cancelB := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelB()
+	if err := ctrl.Sync(bCtx); err == nil {
+		t.Fatal("expected Sync B to time out on generation probe")
+	}
+	bCertPath := filepath.Join(certsDir, certDirKey("default", "tls-b", certPEM, keyPEM), "tls.key")
+	if _, err := os.Stat(bCertPath); err != nil {
+		t.Fatalf("unacknowledged generation B cert missing: %v", err)
+	}
+	// Delete ing-b for generation C while probe still fails: B's cert must STILL be retained!
+	if err := fakeAPI.Resource(kingressGVR).Namespace("default").Delete(context.Background(), "ing-b", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cCtx, cancelC := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelC()
+	if err := ctrl.Sync(cCtx); err == nil {
+		t.Fatal("expected Sync C to time out on generation probe")
+	}
+	if _, err := os.Stat(bCertPath); err != nil {
+		t.Fatalf("unacknowledged generation B cert was prematurely pruned during unacknowledged Sync C: %v", err)
+	}
+	// Once C's probe succeeds, B's cert is retired cleanly.
+	rejectProbe = false
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatalf("Sync C after probe recovery failed: %v", err)
+	}
+	if _, err := os.Stat(bCertPath); !os.IsNotExist(err) {
+		t.Fatalf("expected generation B cert to be pruned once C became active, err=%v", err)
+	}
+
+	// Mark boot-00001 Ready=True, sync, then delete boot-00001 directly: it must
+	// remain staged during an unacknowledged sync and be removed once acknowledged.
+	bootRev.Status.MarkResourcesAvailableTrue()
+	bootRev.Status.MarkContainerHealthyTrue()
+	bootRev.Status.MarkActiveTrue()
+	if _, err := fakeAPI.Resource(revisionGVR).Namespace("default").Update(context.Background(), toU(bootRev), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fakeAPI.Resource(revisionGVR).Namespace("default").Delete(context.Background(), "boot-00001", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	rejectProbe = true
+	delHoldCtx, cancelDelHold := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelDelHold()
+	if err := ctrl.Sync(delHoldCtx); err == nil {
+		t.Fatal("expected unacknowledged delete Sync to time out")
+	}
+	// While delete generation is unacknowledged, boot-00001 remains staged for in-flight traffic.
+	if l, fail := router.BeginAcquisition(context.Background(), "default", "boot-00001", http.MethodGet, "/"); fail != nil {
+		t.Fatalf("expected staged Revision during unacknowledged delete Sync, got %+v", fail)
+	} else {
+		l.Finish(http.StatusOK, fiberdintegration.LeaseOK)
+	}
+	rejectProbe = false
+	if err := ctrl.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, fail := router.BeginAcquisition(context.Background(), "default", "boot-00001", http.MethodGet, "/"); fail == nil {
+		t.Fatal("deleted Ready Revision survived acknowledged Sync")
+	}
+
+	// 5. SyncRevisions=false preserves split H2C hint from KIngress ServicePort
+	// when projected lampyr-routes omits RevisionRoute.H2C.
+	projRoutesDir := t.TempDir()
+	rawProj, err := json.Marshal(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projRoutesDir, "revision-default_app-00001.json"), rawProj, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	projRouter, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, projRoutesDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = projRouter.Close() })
+	projIng := &netv1alpha1.Ingress{
+		TypeMeta: metav1.TypeMeta{APIVersion: "networking.internal.knative.dev/v1alpha1", Kind: "Ingress"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "proj-h2c",
+			Namespace:   "default",
+			Annotations: map[string]string{networking.IngressClassAnnotationKey: IngressClass},
+		},
+		Spec: netv1alpha1.IngressSpec{
+			Rules: []netv1alpha1.IngressRule{{
+				Hosts:      []string{"proj.default.localhost"},
+				Visibility: netv1alpha1.IngressVisibilityExternalIP,
+				HTTP: &netv1alpha1.HTTPIngressRuleValue{
+					Paths: []netv1alpha1.HTTPIngressPath{{
+						Splits: []netv1alpha1.IngressBackendSplit{{
+							IngressBackend: netv1alpha1.IngressBackend{
+								ServiceNamespace: "default",
+								ServiceName:      "app-00001",
+								ServicePort:      intstr.FromString(networking.ServicePortNameH2C),
+							},
+							Percent: 100,
+						}},
+					}},
+				},
+			}},
+		},
+	}
+	projCtrl := &Controller{
+		API:                dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), toU(projIng)),
+		Router:             projRouter,
+		Table:              NewTable(),
+		SyncRevisions:      false,
+		ConfigPath:         filepath.Join(t.TempDir(), "config.yaml"),
+		CertsDir:           filepath.Join(t.TempDir(), "certs"),
+		GenerationProbeURL: probeSrv.URL,
+	}
+	if err := projCtrl.Sync(context.Background()); err != nil {
+		t.Fatalf("projCtrl.Sync failed: %v", err)
+	}
+	var foundProjH2C bool
+	for _, r := range projCtrl.liveRules {
+		if len(r.Hostnames) == 1 && r.Hostnames[0] == "proj.default.localhost" && r.H2C && len(r.Splits) == 1 && r.Splits[0].H2C {
+			foundProjH2C = true
+		}
+	}
+	if !foundProjH2C {
+		t.Fatalf("SyncRevisions=false dropped split H2C hint: %+v", projCtrl.liveRules)
+	}
+}
+

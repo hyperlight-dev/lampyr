@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -55,6 +56,44 @@ var (
 	}
 )
 
+type stagedGeneration struct {
+	gen        string
+	rules      []RouteRule
+	certDirs   map[string]bool
+	referenced map[string]bool
+	revisions  map[string]fiberdintegration.RevisionRoute
+}
+
+func cloneRevisionMap(src map[string]fiberdintegration.RevisionRoute) map[string]fiberdintegration.RevisionRoute {
+	out := make(map[string]fiberdintegration.RevisionRoute, len(src))
+	for k, r := range src {
+		if r.ContainerConcurrency != nil {
+			cc := *r.ContainerConcurrency
+			r.ContainerConcurrency = &cc
+		}
+		if r.ActiveState != nil {
+			as := *r.ActiveState
+			r.ActiveState = &as
+		}
+		out[k] = r
+	}
+	return out
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(src))
+	for k, v := range src {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func isH2CPortName(name string) bool {
+	return strings.EqualFold(name, "h2c") || strings.EqualFold(name, networking.ServicePortNameH2C)
+}
+
 // Controller reconciles Knative Revision and Ingress resources directly from
 // Kubernetes into Router's in-memory Revision table and agentgateway's live
 // configuration file.
@@ -76,9 +115,12 @@ type Controller struct {
 
 	syncMu         sync.Mutex
 	lastReadyGen   string
+	readyUIDs      map[string]string
 	liveRules      []RouteRule
 	liveCertDirs   map[string]bool
 	liveReferenced map[string]bool
+	liveRevisions  map[string]fiberdintegration.RevisionRoute
+	pendingGens    []stagedGeneration
 }
 
 func acceptsIngressClass(annotations map[string]string) bool {
@@ -88,6 +130,7 @@ func acceptsIngressClass(annotations map[string]string) bool {
 
 type clusterRevisionSnapshot struct {
 	routes    map[string]fiberdintegration.RevisionRoute
+	ready     map[string]bool
 	active    map[string]bool
 	lampyr    map[string]bool
 	nonLampyr map[string]bool
@@ -97,13 +140,14 @@ func (c *Controller) buildClusterRevisions(
 	ctx context.Context,
 	referenced map[string]bool,
 ) (clusterRevisionSnapshot, error) {
-	prev := c.Router.Revisions()
 	list, err := c.API.Resource(revisionGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return clusterRevisionSnapshot{}, fmt.Errorf("list Knative Revisions: %w", err)
 	}
+	nextReadyUIDs := make(map[string]string, len(list.Items))
 	snap := clusterRevisionSnapshot{
 		routes:    make(map[string]fiberdintegration.RevisionRoute, len(list.Items)),
+		ready:     make(map[string]bool, len(list.Items)),
 		active:    make(map[string]bool, len(list.Items)),
 		lampyr:    make(map[string]bool, len(list.Items)),
 		nonLampyr: make(map[string]bool),
@@ -124,11 +168,18 @@ func (c *Controller) buildClusterRevisions(
 			log.Printf("decode Knative Revision %s: %v", key, err)
 			continue
 		}
-		prevRev, hadPrev := prev[key]
-		previouslyReady := hadPrev && prevRev.UID != "" && prevRev.UID == string(rev.UID)
-		if !rev.IsReady() && !previouslyReady {
+		uidStr := string(rev.UID)
+		previouslyReady := uidStr != "" && c.readyUIDs[key] == uidStr
+		resCond := rev.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
+		metadataPending := resCond != nil && resCond.IsUnknown() && resCond.Reason == "RouterMetadataPending"
+		readyNow := rev.IsReady() || previouslyReady
+		if readyNow && uidStr != "" {
+			nextReadyUIDs[key] = uidStr
+		}
+		if !readyNow && !metadataPending {
 			continue
 		}
+		snap.ready[key] = readyNow
 		execPolicy := project.ExecutionPolicy{
 			Mode:        rev.Annotations["lampyr.dev/execution-mode"],
 			IdleTimeout: rev.Annotations["lampyr.dev/idle-timeout"],
@@ -160,6 +211,7 @@ func (c *Controller) buildClusterRevisions(
 		if isActive {
 			snap.active[key] = true
 		}
+		activeCopy := isActive
 		route := fiberdintegration.RevisionRoute{
 			Kind:                 "revision",
 			Namespace:            rev.Namespace,
@@ -168,14 +220,17 @@ func (c *Controller) buildClusterRevisions(
 			Execution:            effective,
 			ContainerConcurrency: ccPtr,
 			H2C:                  rev.GetProtocol() == networking.ProtocolH2C,
+			Unready:              !readyNow,
+			ActiveState:          &activeCopy,
 			Timeout:              (time.Duration(timeoutSeconds) * time.Second).String(),
-			Routed:               isActive || referenced[key],
+			Routed:               readyNow && (isActive || referenced[key]),
 		}
 		if err := route.Validate(); err != nil {
 			continue
 		}
 		snap.routes[key] = route
 	}
+	c.readyUIDs = nextReadyUIDs
 	return snap, nil
 }
 
@@ -215,6 +270,10 @@ func (c *Controller) Sync(ctx context.Context) error {
 	c.syncMu.Lock()
 	defer c.syncMu.Unlock()
 
+	if strings.TrimSpace(c.GenerationProbeURL) == "" {
+		return errors.New("agentgateway generation probe URL is required")
+	}
+
 	list, err := c.API.Resource(kingressGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("list Knative Ingresses: %w", err)
@@ -227,8 +286,14 @@ func (c *Controller) Sync(ctx context.Context) error {
 	for k := range c.liveReferenced {
 		stagedReferenced[k] = true
 	}
+	for _, pg := range c.pendingGens {
+		for k := range pg.referenced {
+			stagedReferenced[k] = true
+		}
+	}
 
 	var revisions map[string]fiberdintegration.RevisionRoute
+	var stagedRevisions map[string]fiberdintegration.RevisionRoute
 	var revSnap clusterRevisionSnapshot
 	if c.SyncRevisions {
 		revSnap, err = c.buildClusterRevisions(ctx, stagedReferenced)
@@ -236,6 +301,25 @@ func (c *Controller) Sync(ctx context.Context) error {
 			return err
 		}
 		revisions = revSnap.routes
+		stagedRevisions = cloneRevisionMap(revSnap.routes)
+		retainOldRev := func(k string, old fiberdintegration.RevisionRoute) {
+			if old.Unready || !old.Routed {
+				return
+			}
+			// Never overwrite an existing Revision or rebind to a recreated UID.
+			if _, exists := stagedRevisions[k]; exists || revSnap.lampyr[k] {
+				return
+			}
+			stagedRevisions[k] = old
+		}
+		for k, r := range c.liveRevisions {
+			retainOldRev(k, r)
+		}
+		for _, pg := range c.pendingGens {
+			for k, r := range pg.revisions {
+				retainOldRev(k, r)
+			}
+		}
 	} else {
 		revisions = c.Router.Revisions()
 	}
@@ -287,7 +371,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 		for _, d := range certDirs {
 			activeCertDirs[d] = true
 		}
-		ingRules, transientErr, targetsReady := c.extractIngressRules(ctx, &ing, revisions, revSnap.lampyr, revSnap.nonLampyr)
+		ingRules, transientErr, targetsReady := c.extractIngressRules(ctx, &ing, revisions, revSnap.ready, revSnap.lampyr, revSnap.nonLampyr)
 		if transientErr != nil {
 			return transientErr
 		}
@@ -331,6 +415,7 @@ func (c *Controller) Sync(ctx context.Context) error {
 				Namespace: rev.Namespace,
 				Revision:  rev.Revision,
 				H2C:       rev.H2C,
+				Reuse:     rev.Execution.Mode == project.ExecutionReuse,
 				Percent:   100,
 			}},
 			Timeout: timeout,
@@ -373,25 +458,51 @@ func (c *Controller) Sync(ctx context.Context) error {
 		return err
 	}
 	if c.SyncRevisions {
-		c.Router.SetRevisions(revisions)
+		c.Router.SetRevisions(stagedRevisions)
 	}
-	keepCertDirs := make(map[string]bool, len(c.liveCertDirs)+len(activeCertDirs))
-	for k := range c.liveCertDirs {
-		keepCertDirs[k] = true
+	retainedRules := make([]RouteRule, 0, len(c.liveRules))
+	retainedRules = append(retainedRules, c.liveRules...)
+	retainedCertDirs := cloneBoolMap(c.liveCertDirs)
+	for _, pg := range c.pendingGens {
+		retainedRules = append(retainedRules, pg.rules...)
+		for k := range pg.certDirs {
+			retainedCertDirs[k] = true
+		}
 	}
+	keepCertDirs := cloneBoolMap(retainedCertDirs)
 	for k := range activeCertDirs {
 		keepCertDirs[k] = true
 	}
-	c.Table.Stage(c.liveRules, rules)
+	c.Table.Stage(retainedRules, rules)
 	changed, err := WriteAtomic(c.ConfigPath, rendered)
 	if err != nil {
-		c.Table.Stage(c.liveRules, nil)
-		c.pruneStaleCertDirs(c.liveCertDirs)
+		c.Table.Stage(retainedRules, nil)
+		c.pruneStaleCertDirs(retainedCertDirs)
 		return fmt.Errorf("write agentgateway config %s: %w", c.ConfigPath, err)
 	}
 	if changed {
 		c.lastReadyGen = ""
 	}
+	routedHere := cloneBoolMap(desiredReferenced)
+	for k, r := range revisions {
+		if r.Routed && !r.Unready {
+			routedHere[k] = true
+		}
+	}
+	snapEntry := stagedGeneration{
+		gen:        gen,
+		rules:      slices.Clone(rules),
+		certDirs:   cloneBoolMap(activeCertDirs),
+		referenced: routedHere,
+		revisions:  cloneRevisionMap(revSnap.routes),
+	}
+	for i := range c.pendingGens {
+		if c.pendingGens[i].gen == gen {
+			c.pendingGens = slices.Delete(c.pendingGens, i, i+1)
+			break
+		}
+	}
+	c.pendingGens = append(c.pendingGens, snapEntry)
 	c.pruneStaleCertDirs(keepCertDirs)
 
 	if changed || gen != c.lastReadyGen {
@@ -400,23 +511,25 @@ func (c *Controller) Sync(ctx context.Context) error {
 		}
 		c.lastReadyGen = gen
 	}
+	c.pendingGens = nil
 	c.liveRules = slices.Clone(rules)
-	c.liveCertDirs = activeCertDirs
-	c.liveReferenced = desiredReferenced
+	c.liveCertDirs = cloneBoolMap(activeCertDirs)
+	c.liveReferenced = routedHere
+	c.liveRevisions = cloneRevisionMap(revSnap.routes)
 	if c.SyncRevisions {
-		var shrunk bool
-		finalRoutes := make(map[string]fiberdintegration.RevisionRoute, len(revisions))
-		for k, r := range revisions {
-			wantRouted := revSnap.active[k] || desiredReferenced[k]
-			if r.Routed != wantRouted {
-				r.Routed = wantRouted
-				shrunk = true
+		finalRoutes := make(map[string]fiberdintegration.RevisionRoute, len(revSnap.routes))
+		finalRouted := cloneBoolMap(desiredReferenced)
+		for k, r := range revSnap.routes {
+			wantRouted := revSnap.ready[k] && (revSnap.active[k] || desiredReferenced[k])
+			r.Routed = wantRouted
+			if wantRouted {
+				finalRouted[k] = true
 			}
 			finalRoutes[k] = r
 		}
-		if shrunk {
-			c.Router.SetRevisions(finalRoutes)
-		}
+		c.Router.SetRevisions(finalRoutes)
+		c.liveReferenced = finalRouted
+		c.liveRevisions = cloneRevisionMap(finalRoutes)
 	}
 	c.Table.Replace(rules)
 	c.pruneStaleCertDirs(activeCertDirs)
@@ -446,30 +559,32 @@ func (c *Controller) Sync(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) resolveNamedServicePort(ctx context.Context, namespace, serviceName, portName string) (int, error, bool) {
+func (c *Controller) resolveNamedServicePort(ctx context.Context, namespace, serviceName, portName string) (int, bool, error, bool) {
 	raw, err := c.API.Resource(serviceGVR).Namespace(namespace).Get(ctx, serviceName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return 0, nil, false
+			return 0, false, nil, false
 		}
-		return 0, fmt.Errorf("get Service %s/%s: %w", namespace, serviceName, err), false
+		return 0, false, fmt.Errorf("get Service %s/%s: %w", namespace, serviceName, err), false
 	}
 	var svc corev1.Service
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &svc); err != nil {
-		return 0, nil, false
+		return 0, false, nil, false
 	}
 	for _, p := range svc.Spec.Ports {
 		if p.Name == portName && p.Port > 0 {
-			return int(p.Port), nil, true
+			portH2C := isH2CPortName(p.Name) || (p.AppProtocol != nil && (strings.EqualFold(*p.AppProtocol, "kubernetes.io/h2c") || strings.EqualFold(*p.AppProtocol, "h2c")))
+			return int(p.Port), portH2C, nil, true
 		}
 	}
-	return 0, nil, false
+	return 0, false, nil, false
 }
 
 func (c *Controller) extractIngressRules(
 	ctx context.Context,
 	ing *netv1alpha1.Ingress,
 	revisions map[string]fiberdintegration.RevisionRoute,
+	readyRevs map[string]bool,
 	knownLampyr map[string]bool,
 	knownNonLampyr map[string]bool,
 ) ([]RouteRule, error, bool) {
@@ -498,7 +613,8 @@ func (c *Controller) extractIngressRules(
 				if len(httpPath.Splits) == 1 && percent == 0 {
 					percent = 100
 				}
-				splitH2C := split.ServicePort.IntVal == 81 || strings.EqualFold(split.ServicePort.StrVal, "h2c")
+				splitH2C := split.ServicePort.IntVal == 81 || isH2CPortName(split.ServicePort.StrVal)
+				var splitReuse bool
 				key := ns + "/" + revName
 				_, hasKnativeRevHeader := split.AppendHeaders["Knative-Serving-Revision"]
 				if !hasKnativeRevHeader {
@@ -507,10 +623,15 @@ func (c *Controller) extractIngressRules(
 				isPendingLampyr := knownLampyr[key] || (!c.SyncRevisions && hasKnativeRevHeader) || (c.SyncRevisions && hasKnativeRevHeader && !knownNonLampyr[key])
 				var serviceHost string
 				if rev, ok := revisions[key]; ok {
-					// Authoritative protocol from the watched Revision overrides any
-					// single-port rollout simplification on KIngress splits.
-					splitH2C = rev.H2C
-					if !rev.Routed {
+					if c.SyncRevisions {
+						// Authoritative protocol from the watched Kubernetes Revision
+						// overrides any single-port rollout simplification on KIngress splits.
+						splitH2C = rev.H2C
+					} else if rev.H2C {
+						splitH2C = true
+					}
+					splitReuse = rev.Execution.Mode == project.ExecutionReuse
+					if !rev.Routed || (c.SyncRevisions && !readyRevs[key]) {
 						targetsReady = false
 					}
 					if d, err := time.ParseDuration(rev.Timeout); err == nil && d > maxTimeout {
@@ -521,7 +642,7 @@ func (c *Controller) extractIngressRules(
 				} else {
 					port := int(split.ServicePort.IntVal)
 					if port <= 0 && split.ServicePort.StrVal != "" {
-						resolved, transientErr, ok := c.resolveNamedServicePort(ctx, ns, revName, split.ServicePort.StrVal)
+						resolved, portH2C, transientErr, ok := c.resolveNamedServicePort(ctx, ns, revName, split.ServicePort.StrVal)
 						if transientErr != nil {
 							return nil, transientErr, false
 						}
@@ -531,6 +652,9 @@ func (c *Controller) extractIngressRules(
 							break
 						}
 						port = resolved
+						if portH2C {
+							splitH2C = true
+						}
 					}
 					if port <= 0 {
 						port = 80
@@ -547,6 +671,7 @@ func (c *Controller) extractIngressRules(
 					Revision:      revName,
 					ServiceHost:   serviceHost,
 					H2C:           splitH2C,
+					Reuse:         splitReuse,
 					Percent:       percent,
 					AppendHeaders: split.AppendHeaders,
 				})
@@ -723,8 +848,11 @@ func (c *Controller) pruneStaleCertDirs(active map[string]bool) {
 }
 
 func (c *Controller) waitAgentgatewayReady(ctx context.Context, gen string) error {
-	if c.ReadinessURL == "" && c.GenerationProbeURL == "" {
-		return nil
+	if strings.TrimSpace(c.GenerationProbeURL) == "" {
+		return errors.New("agentgateway generation probe URL is required")
+	}
+	if gen == "" {
+		return errors.New("agentgateway config generation is empty")
 	}
 	client := c.HTTPClient
 	if client == nil {

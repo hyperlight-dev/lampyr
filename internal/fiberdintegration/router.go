@@ -86,12 +86,34 @@ type RevisionRoute struct {
 	Execution            project.ExecutionPolicy `json:"execution"`
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
 	H2C                  bool                    `json:"h2c,omitempty"`
+	Unready              bool                    `json:"-"`
+	ActiveState          *bool                   `json:"-"`
 	Timeout              string                  `json:"timeout"`
 	Routed               bool                    `json:"routed"`
 }
 
 func (revision RevisionRoute) Version() string {
-	data, _ := json.Marshal(revision)
+	routed := revision.Routed
+	if revision.ActiveState != nil {
+		routed = *revision.ActiveState
+	}
+	data, _ := json.Marshal(struct {
+		Kind                 string                  `json:"kind"`
+		Namespace            string                  `json:"namespace"`
+		Revision             string                  `json:"revision"`
+		Execution            project.ExecutionPolicy `json:"execution"`
+		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		Timeout              string                  `json:"timeout"`
+		Routed               bool                    `json:"routed"`
+	}{
+		Kind:                 revision.Kind,
+		Namespace:            revision.Namespace,
+		Revision:             revision.Revision,
+		Execution:            revision.Execution,
+		ContainerConcurrency: revision.ContainerConcurrency,
+		Timeout:              revision.Timeout,
+		Routed:               routed,
+	})
 	return tokenDigest(data)
 }
 
@@ -2207,7 +2229,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	router.mu.RLock()
 	revision, known := router.revisions[namespace+"/"+revisionName]
 	router.mu.RUnlock()
-	if !known {
+	if !known || revision.Unready {
 		http.Error(w, "Knative Revision is not ready", http.StatusServiceUnavailable)
 		return
 	}
