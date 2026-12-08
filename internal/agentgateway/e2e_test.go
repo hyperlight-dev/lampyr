@@ -186,6 +186,17 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 			Timeout: 30 * time.Second,
 		},
 		{
+			ID:         "svc-mixed",
+			External:   true,
+			Hostnames:  []string{"svc.default.localhost"},
+			PathPrefix: "/",
+			Timeout:    15 * time.Second,
+			Splits: []WeightedSplit{
+				{ServiceHost: "127.0.0.1:19991", H2C: true, Percent: 50, AppendHeaders: map[string]string{"x-split": "h2c"}},
+				{ServiceHost: "127.0.0.1:19992", H2C: false, Percent: 50, AppendHeaders: map[string]string{"x-split": "h1"}},
+			},
+		},
+		{
 			ID:         "hello-h2c",
 			External:   false,
 			Hostnames:  []string{"grpc.default.svc.cluster.local"},

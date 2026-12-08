@@ -18,6 +18,8 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	grpccodes "google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -136,15 +138,22 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	var method, path, origHost string
+	inTrace := propagation.MapCarrier{}
 	if hm := reqHeaders.GetHeaders(); hm != nil {
 		for _, hv := range hm.Headers {
-			switch strings.ToLower(hv.Key) {
+			k := strings.ToLower(hv.Key)
+			v := headerVal(hv)
+			switch k {
 			case ":method":
-				method = headerVal(hv)
+				method = v
 			case ":path":
-				path = headerVal(hv)
+				path = v
 			case "k-original-host":
-				origHost = headerVal(hv)
+				origHost = v
+			default:
+				if !strings.HasPrefix(k, ":") {
+					inTrace[k] = v
+				}
 			}
 		}
 	}
@@ -154,6 +163,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if path == "" {
 		path = "/"
 	}
+	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
 
 	routeID := extractRouteID(first)
 	if routeID == "" {
@@ -171,9 +181,23 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Revision selection\n", ""))
 	}
 
-	lease, failure := s.Router.BeginAcquisition(reqCtx, split.Namespace, split.Revision, method, path)
+	var routeDeadline time.Time
+	if rule.Timeout > 0 {
+		routeDeadline = time.Now().Add(rule.Timeout)
+	}
+
+	// ExtProc delegates upstream connection pooling to agentgateway (which pools
+	// by host:port rather than FiberID); BeginUpgradeAcquisition verifies any
+	// cached reuse endpoint via Clone(ATTACH) while paying zero extra RPCs on
+	// fresh Revisions.
+	lease, failure := s.Router.BeginUpgradeAcquisition(traceCtx, split.Namespace, split.Revision, method, path)
 	if failure != nil {
 		return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+	}
+
+	effectiveDeadline := lease.Deadline
+	if !routeDeadline.IsZero() && routeDeadline.Before(effectiveDeadline) {
+		effectiveDeadline = routeDeadline
 	}
 
 	recordedStatus := http.StatusBadGateway
@@ -217,6 +241,11 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			headerOption("x-forwarded-host", origHost),
 		)
 	}
+	outTrace := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(lease.Context(), outTrace)
+	for _, k := range sortedHeaderKeys(outTrace) {
+		setReq = append(setReq, headerOption(k, outTrace[k]))
+	}
 
 	reqMutation := &extprocv3.HeaderMutation{
 		RemoveHeaders: []string{
@@ -238,7 +267,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			},
 		},
 	}); err != nil {
-		if !time.Now().Before(lease.Deadline) {
+		if !time.Now().Before(effectiveDeadline) {
 			recordedStatus = http.StatusGatewayTimeout
 			outcome = fiberdintegration.LeaseUpstreamFailed
 		} else if reqCtx.Err() != nil {
@@ -253,13 +282,14 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		headerOption("x-fiberd-clone", lease.CloneKind),
 	}
 
-	return s.awaitResponse(stream, reqCtx, lease, cloneHeaders, &recordedStatus, &outcome)
+	return s.awaitResponse(stream, reqCtx, lease, effectiveDeadline, cloneHeaders, &recordedStatus, &outcome)
 }
 
 func (s *ExtProcServer) awaitResponse(
 	stream extprocv3.ExternalProcessor_ProcessServer,
 	reqCtx context.Context,
 	lease *fiberdintegration.Lease,
+	effectiveDeadline time.Time,
 	cloneHeaders []*corev3.HeaderValueOption,
 	recordedStatus *int,
 	outcome *fiberdintegration.LeaseOutcome,
@@ -281,7 +311,7 @@ func (s *ExtProcServer) awaitResponse(
 		}
 	}()
 
-	deadlineTimer := time.NewTimer(max(time.Until(lease.Deadline), 0))
+	deadlineTimer := time.NewTimer(max(time.Until(effectiveDeadline), 0))
 	defer deadlineTimer.Stop()
 
 	timeoutOutcome := fiberdintegration.LeaseDestroySlot
@@ -303,7 +333,7 @@ func (s *ExtProcServer) awaitResponse(
 			))
 			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
 		case <-reqCtx.Done():
-			if !time.Now().Before(lease.Deadline) {
+			if !time.Now().Before(effectiveDeadline) {
 				*recordedStatus = http.StatusGatewayTimeout
 				*outcome = timeoutOutcome
 			} else {
@@ -313,7 +343,7 @@ func (s *ExtProcServer) awaitResponse(
 			return reqCtx.Err()
 		case res := <-recvCh:
 			if res.err != nil {
-				if !time.Now().Before(lease.Deadline) {
+				if !time.Now().Before(effectiveDeadline) {
 					*recordedStatus = http.StatusGatewayTimeout
 					*outcome = timeoutOutcome
 				} else if reqCtx.Err() != nil {
@@ -365,7 +395,7 @@ func (s *ExtProcServer) awaitResponse(
 				},
 			})
 			if err != nil {
-				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+				if reqCtx.Err() != nil && time.Now().Before(effectiveDeadline) {
 					*recordedStatus = 499
 					*outcome = cancelOutcome(lease)
 				} else {
@@ -391,7 +421,7 @@ func (s *ExtProcServer) awaitResponse(
 				},
 			},
 		}); err != nil {
-			if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+			if reqCtx.Err() != nil && time.Now().Before(effectiveDeadline) {
 				*recordedStatus = 499
 				*outcome = cancelOutcome(lease)
 			} else {
@@ -400,7 +430,7 @@ func (s *ExtProcServer) awaitResponse(
 			return err
 		}
 
-		return s.drainStreamedBodyWithChan(stream, reqCtx, lease, deadlineTimer, recvCh, recordedStatus, outcome)
+		return s.drainStreamedBodyWithChan(stream, reqCtx, lease, effectiveDeadline, deadlineTimer, recvCh, recordedStatus, outcome)
 	}
 }
 
@@ -408,6 +438,7 @@ func (s *ExtProcServer) drainStreamedBodyWithChan(
 	stream extprocv3.ExternalProcessor_ProcessServer,
 	reqCtx context.Context,
 	lease *fiberdintegration.Lease,
+	effectiveDeadline time.Time,
 	deadlineTimer *time.Timer,
 	recvCh <-chan extProcRecv,
 	recordedStatus *int,
@@ -425,7 +456,7 @@ func (s *ExtProcServer) drainStreamedBodyWithChan(
 			*outcome = timeoutOutcome
 			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
 		case <-reqCtx.Done():
-			if !time.Now().Before(lease.Deadline) {
+			if !time.Now().Before(effectiveDeadline) {
 				*recordedStatus = http.StatusGatewayTimeout
 				*outcome = timeoutOutcome
 			} else {
@@ -435,7 +466,7 @@ func (s *ExtProcServer) drainStreamedBodyWithChan(
 			return reqCtx.Err()
 		case res := <-recvCh:
 			if res.err != nil {
-				if !time.Now().Before(lease.Deadline) {
+				if !time.Now().Before(effectiveDeadline) {
 					*recordedStatus = http.StatusGatewayTimeout
 					*outcome = timeoutOutcome
 				} else if reqCtx.Err() != nil {
@@ -473,7 +504,7 @@ func (s *ExtProcServer) drainStreamedBodyWithChan(
 					},
 				},
 			}); sendErr != nil {
-				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+				if reqCtx.Err() != nil && time.Now().Before(effectiveDeadline) {
 					*recordedStatus = 499
 					*outcome = cancelOutcome(lease)
 				} else {
@@ -491,7 +522,7 @@ func (s *ExtProcServer) drainStreamedBodyWithChan(
 					ResponseTrailers: &extprocv3.TrailersResponse{},
 				},
 			}); sendErr != nil {
-				if reqCtx.Err() != nil && time.Now().Before(lease.Deadline) {
+				if reqCtx.Err() != nil && time.Now().Before(effectiveDeadline) {
 					*recordedStatus = 499
 					*outcome = cancelOutcome(lease)
 				} else {
