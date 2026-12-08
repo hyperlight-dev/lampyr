@@ -1357,6 +1357,136 @@ func TestRenderConfigInternalHTTPSIsolatesPrivateRoutes(t *testing.T) {
 	}
 }
 
+type blockingInitialRecvStream struct {
+	extprocv3.ExternalProcessor_ProcessServer
+	ctx     context.Context
+	unblock chan struct{}
+}
+
+func (b *blockingInitialRecvStream) Context() context.Context { return b.ctx }
+func (b *blockingInitialRecvStream) Recv() (*extprocv3.ProcessingRequest, error) {
+	select {
+	case <-b.unblock:
+		return nil, io.EOF
+	case <-b.ctx.Done():
+		return nil, b.ctx.Err()
+	}
+}
+func (b *blockingInitialRecvStream) Send(*extprocv3.ProcessingResponse) error { return nil }
+
+func TestWave3ConfigDurationOrderProbeExtProcRecvAndWSDrain(t *testing.T) {
+	// 1. Sub-second and fractional timeouts (60ms, 1.5s), rule Order priority, and probe fallback 404.
+	rendered, err := RenderConfig(ConfigOptions{
+		Generation: "gen42",
+	}, []RouteRule{
+		{
+			ID:         "zzz-first-path",
+			Order:      1,
+			External:   true,
+			Hostnames:  []string{"app.default.localhost"},
+			PathPrefix: "/special",
+			Timeout:    60 * time.Millisecond,
+			Splits:     []WeightedSplit{{ServiceHost: "svc.default.svc.cluster.local:80", Percent: 100}},
+		},
+		{
+			ID:         "aaa-second-path",
+			Order:      2,
+			External:   true,
+			Hostnames:  []string{"app.default.localhost"},
+			PathPrefix: "/",
+			Timeout:    1500 * time.Millisecond,
+			Splits:     []WeightedSplit{{Namespace: "default", Revision: "hello-00001", Percent: 100}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStr := string(rendered)
+	if !strings.Contains(cfgStr, "requestTimeout: 60ms") || !strings.Contains(cfgStr, "requestTimeout: 1.5s") {
+		t.Fatalf("expected exact sub-second/fractional requestTimeout values in config:\n%s", cfgStr)
+	}
+	idxFirst := strings.Index(cfgStr, "name: o00000001-zzz-first-path\n")
+	idxSecond := strings.Index(cfgStr, "name: o00000002-aaa-second-path\n")
+	if idxFirst < 0 || idxSecond < 0 || idxFirst > idxSecond {
+		t.Fatalf("expected Order=1 route key (o00000001-zzz-first-path) before Order=2 route key (o00000002-aaa-second-path):\n%s", cfgStr)
+	}
+	if !strings.Contains(cfgStr, "lampyr-config-probe-reject") {
+		t.Fatalf("expected probe fallback rejection route for ConfigProbeHost:\n%s", cfgStr)
+	}
+
+	// 2. Canceling ExtProcServer.BaseCtx must unblock Process while initial stream.Recv is waiting.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	epSrv := &ExtProcServer{BaseCtx: baseCtx}
+	unblockRecv := make(chan struct{})
+	t.Cleanup(func() { close(unblockRecv) })
+	procDone := make(chan error, 1)
+	go func() {
+		procDone <- epSrv.Process(&blockingInitialRecvStream{ctx: context.Background(), unblock: unblockRecv})
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelBase()
+	select {
+	case <-procDone:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("ExtProcServer.Process remained blocked in initial Recv after BaseCtx canceled")
+	}
+
+	// 3. WebSocketHandler.Wait tracks active Service-backed hijacked WebSocket upgrades and BaseCtx closes them.
+	wsUpgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	svcWS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, uErr := wsUpgrader.Upgrade(w, r, nil)
+		if uErr != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, rErr := c.ReadMessage(); rErr != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(svcWS.Close)
+	svcWSHost := strings.TrimPrefix(svcWS.URL, "http://")
+
+	router, _ := setupTestRouter(t, project.ExecutionFresh, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	table := NewTable()
+	table.Replace([]RouteRule{{
+		ID:         "svc-ws",
+		External:   true,
+		PathPrefix: "/",
+		Splits:     []WeightedSplit{{ServiceHost: svcWSHost, Percent: 100}},
+	}})
+	wsBaseCtx, cancelWSBase := context.WithCancel(context.Background())
+	defer cancelWSBase()
+	wsh := &WebSocketHandler{Router: router, Table: table, BaseCtx: wsBaseCtx}
+	wsFront := httptest.NewServer(wsh)
+	t.Cleanup(wsFront.Close)
+
+	conn, _, err := websocket.DefaultDialer.Dial("ws://"+strings.TrimPrefix(wsFront.URL, "http://")+"/live", http.Header{
+		"X-Lampyr-Route-Id": []string{"svc-ws"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	wsh.StopAccepting()
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancelShort()
+	if err := wsh.Wait(shortCtx); err == nil {
+		t.Fatal("expected WebSocketHandler.Wait to block while hijacked Service WebSocket is active")
+	}
+	cancelWSBase()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
+	defer cancelWait()
+	if err := wsh.Wait(waitCtx); err != nil {
+		t.Fatalf("expected WebSocketHandler.Wait to finish once BaseCtx closed hijacked Service WebSocket: %v", err)
+	}
+}
+
+
 
 
 
