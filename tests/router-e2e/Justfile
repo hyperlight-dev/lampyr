@@ -1,0 +1,13 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+suite-root := source_directory()
+repo-root := suite-root / "../.."
+
+# Check the node probe and fixture-runner assertions without a cluster.
+test-unit:
+    go -C "{{repo-root}}" test ./tests/router-e2e
+    python3 -m unittest discover -s "{{suite-root}}" -p 'test_*.py'
+
+# Build this checkout and exercise both cache modes in a disposable Kind cluster.
+test-integration:
+    LAMPYR_CI_SUITE=router-boundaries just --justfile "{{repo-root}}/Justfile" test-kind-integration
