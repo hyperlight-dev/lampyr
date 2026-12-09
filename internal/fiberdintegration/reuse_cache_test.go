@@ -859,6 +859,161 @@ func TestReusePoolQueuesBoundedWaitersInsteadOfImmediateShed(t *testing.T) {
 	}
 }
 
+func TestReusePoolRejectsOverflowWithoutChangingQueueOrLeakingHolds(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	router.AcquireTimeout = 10 * time.Second
+	home := &refCountedHome{
+		transientErrorOnceHome: &transientErrorOnceHome{
+			watchedCountingHome: &watchedCountingHome{
+				countingCloneHome: &countingCloneHome{FiberClient: client},
+				status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+				live:              true,
+			},
+		},
+	}
+	router.homes = testHomeResolver{client: home}
+	policy, err := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finishes []func(slotOutcome)
+	for range 2 {
+		_, finish, err := router.acquire(t.Context(), t.Context(), revision.Namespace, revision.Revision, policy, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		finishes = append(finishes, finish)
+	}
+	pool := router.pools[revision.Namespace+"/"+revision.Revision]
+	// Seed a full queue without making 1,024 scheduler-dependent callers.
+	waiters := make([]*slotWaiter, 1024)
+	for i := range waiters {
+		waiters[i] = &slotWaiter{ch: make(chan *routerSlot, 1)}
+	}
+	pool.mu.Lock()
+	pool.waiters = waiters
+	pool.mu.Unlock()
+	defer func() {
+		pool.mu.Lock()
+		pool.waiters = nil
+		pool.mu.Unlock()
+		for _, finish := range finishes {
+			finish(slotDestroy)
+		}
+	}()
+	beforeHolds, beforeDrops := home.holds.Load(), home.drops.Load()
+	beforeClones := home.clones.Load()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	recorder := httptest.NewRecorder()
+	go func() {
+		defer close(done)
+		router.ServeHTTP(recorder, revisionRequest(http.MethodGet, "/overflow", revision).WithContext(ctx))
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("overflow request joined the full queue instead of being shed")
+	}
+	if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Retry-After") != "1" {
+		t.Fatalf("overflow = %d, Retry-After=%q", recorder.Code, recorder.Header().Get("Retry-After"))
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if len(pool.waiters) != len(waiters) {
+		t.Fatalf("overflow changed queue length: %d", len(pool.waiters))
+	}
+	for i, waiter := range waiters {
+		if pool.waiters[i] != waiter {
+			t.Fatalf("overflow changed waiter %d", i)
+		}
+	}
+	if home.holds.Load()-beforeHolds != 1 || home.drops.Load()-beforeDrops != 1 {
+		t.Fatalf("overflow Hold/Drop deltas = %d/%d, want 1/1",
+			home.holds.Load()-beforeHolds, home.drops.Load()-beforeDrops)
+	}
+	if home.clones.Load() != beforeClones {
+		t.Fatal("overflow request reached the home")
+	}
+}
+
+func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	router.AcquireTimeout = 10 * time.Second
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 1, Client: client},
+	}
+	policy, err := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, finish, err := router.acquire(ctx, ctx, revision.Namespace, revision.Revision, policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initial sync.Once
+	defer initial.Do(func() { finish(slotOK) })
+	pool := router.pools[revision.Namespace+"/"+revision.Revision]
+	type result struct {
+		index int
+		err   error
+	}
+	acquired := make(chan result, 3)
+	var callers sync.WaitGroup
+	defer func() {
+		cancel()
+		callers.Wait()
+	}()
+	var release [3]chan struct{}
+	for i := range release {
+		release[i] = make(chan struct{})
+		callers.Go(func() {
+			_, finish, err := router.acquire(ctx, ctx, revision.Namespace, revision.Revision, policy, nil)
+			acquired <- result{index: i, err: err}
+			if err != nil {
+				return
+			}
+			defer finish(slotOK)
+			select {
+			case <-release[i]:
+			case <-ctx.Done():
+			}
+		})
+		for deadline := time.Now().Add(time.Second); ; {
+			pool.mu.Lock()
+			queued := len(pool.waiters)
+			pool.mu.Unlock()
+			if queued == i+1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("caller %d did not register in the queue", i)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	initial.Do(func() { finish(slotOK) })
+	for want := range release {
+		select {
+		case got := <-acquired:
+			if got.err != nil || got.index != want {
+				t.Fatalf("queued acquisition = %d, %v; want caller %d", got.index, got.err, want)
+			}
+			close(release[got.index])
+		case <-time.After(time.Second):
+			t.Fatalf("queued caller %d did not acquire the released slot", want)
+		}
+	}
+}
+
 func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	pool := &routerPool{
