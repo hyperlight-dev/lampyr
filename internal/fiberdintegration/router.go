@@ -142,15 +142,16 @@ type FiberClient interface {
 	Release(context.Context, string, bool) error
 }
 
-// slotOutcome classifies how a request on a Fiber slot ended so reuse slots
-// distinguish normal completion, cached upstream failure, and slot teardown.
-type slotOutcome int
+// LeaseOutcome classifies how a request on a Fiber slot ended so reuse slots
+// distinguish normal completion, client cancellation, cached upstream failure,
+// and slot teardown.
+type LeaseOutcome int
 
 const (
-	slotOK slotOutcome = iota
-	slotClientCanceled
-	slotUpstreamFailed
-	slotDestroy
+	LeaseOK LeaseOutcome = iota
+	LeaseClientCanceled
+	LeaseUpstreamFailed
+	LeaseDestroySlot
 )
 
 type cloneFlight struct {
@@ -287,8 +288,14 @@ type Router struct {
 	// slots while the slot's home connection, caller grant, and Watch
 	// departure invariant remain valid.
 	CacheReuseEndpoints bool
+	readyGate           atomic.Bool
 	observer            func(RequestMetric)
 	requests            *requestTracker
+}
+
+// SetReady controls whether ProbeHandler answers 200 on /readyz.
+func (router *Router) SetReady(ready bool) {
+	router.readyGate.Store(ready)
 }
 
 // DefaultAcquireTimeout is AcquireTimeout unless the router is told
@@ -495,9 +502,12 @@ func NewRouter(homes HomeResolver, routesDir string) (*Router, error) {
 		AcquireTimeout: DefaultAcquireTimeout,
 		requests:       newRequestTracker(),
 	}
-	if err := router.Reload(); err != nil {
-		homes.Close()
-		return nil, err
+	router.readyGate.Store(routesDir != "")
+	if routesDir != "" {
+		if err := router.Reload(); err != nil {
+			homes.Close()
+			return nil, err
+		}
 	}
 	return router, nil
 }
@@ -756,6 +766,40 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 
 func (router *Router) Handler() http.Handler { return probe.NewHandler(router) }
 
+// ProbeHandler serves only Knative network probes, /healthz, and /readyz
+// projection checks, rejecting any reverse-proxy traffic on the admin port.
+func (router *Router) ProbeHandler() http.Handler {
+	return probe.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if strings.HasPrefix(request.URL.Path, "/__lampyr_config_gen/") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch request.URL.Path {
+		case "/healthz":
+			w.WriteHeader(http.StatusOK)
+		case "/readyz":
+			if !router.readyGate.Load() {
+				http.Error(w, "initial route sync is pending", http.StatusServiceUnavailable)
+				return
+			}
+			probeNamespace := request.URL.Query().Get("namespace")
+			probeRevision := request.URL.Query().Get("revision")
+			if probeNamespace != "" || probeRevision != "" {
+				router.mu.RLock()
+				current, exists := router.revisions[probeNamespace+"/"+probeRevision]
+				router.mu.RUnlock()
+				if !exists || current.Version() != request.URL.Query().Get("version") {
+					http.Error(w, "Revision projection is not current", http.StatusServiceUnavailable)
+					return
+				}
+			}
+			fmt.Fprintln(w, "ready")
+		default:
+			http.NotFound(w, request)
+		}
+	}))
+}
+
 func (router *Router) Run(ctx context.Context) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -764,8 +808,10 @@ func (router *Router) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			if err := router.Reload(); err != nil {
-				log.Printf("reload protected routes: %v", err)
+			if router.routesDir != "" {
+				if err := router.Reload(); err != nil {
+					log.Printf("reload protected routes: %v", err)
+				}
 			}
 			router.mu.RLock()
 			pools := make([]*routerPool, 0, len(router.pools))
@@ -966,7 +1012,7 @@ func (router *Router) Close() error {
 // retried, if set, is told of each retry.
 type reverifyFunc func(context.Context, func(string)) (consumer.Fiber, bool, error)
 
-func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(slotOutcome), error) {
+func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(LeaseOutcome), error) {
 	fiber, finish, _, err := router.acquireSlot(ctx, request, namespace, revision, execution, retried, nil)
 	return fiber, finish, err
 }
@@ -1017,7 +1063,7 @@ func (router *Router) nextRetryGrant(
 	return fresh, nil, true
 }
 
-func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
@@ -1349,7 +1395,7 @@ func (router *Router) completeFlight(
 	}
 }
 
-func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
@@ -1363,7 +1409,7 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 			}
 			return consumer.Fiber{}, nil, nil, err
 		}
-		return fiber, func(slotOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
+		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
 	idle, err := time.ParseDuration(execution.IdleTimeout)
 	if err != nil {
@@ -1578,7 +1624,7 @@ selectSlot:
 	grantUID := grant.UID
 	var cachedAttempt atomic.Bool
 	var seatProxying bool
-	finish := func(outcome slotOutcome) {
+	finish := func(outcome LeaseOutcome) {
 		wasCached := cachedAttempt.Load()
 		pool.mu.Lock()
 		selected.lastUse = time.Now()
@@ -1587,11 +1633,11 @@ selectSlot:
 			seatProxying = false
 		}
 		switch outcome {
-		case slotClientCanceled:
+		case LeaseClientCanceled:
 			if slotCap == 1 {
 				selected.endpointVerified = false
 			}
-		case slotUpstreamFailed:
+		case LeaseUpstreamFailed:
 			if wasCached {
 				// A cached reuse session may have been parked under memory
 				// pressure; force the next request through Clone(ATTACH) so
@@ -1600,8 +1646,8 @@ selectSlot:
 			}
 		}
 		if pool.closed ||
-			outcome == slotDestroy ||
-			(outcome == slotUpstreamFailed && !wasCached) {
+			outcome == LeaseDestroySlot ||
+			(outcome == LeaseUpstreamFailed && !wasCached) {
 			selected.dead = true
 		}
 		if !selected.dead && selected.active <= slotCap {
@@ -1645,7 +1691,7 @@ selectSlot:
 		}
 	}
 
-	waitCloneFlight := func(fl *cloneFlight, initiator bool) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
+	waitCloneFlight := func(fl *cloneFlight, initiator bool) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 		select {
 		case <-fl.done:
 		default:
@@ -1662,7 +1708,7 @@ selectSlot:
 					seatProxying = true
 				}
 				pool.mu.Unlock()
-				finish(slotOK)
+				finish(LeaseOK)
 				if request.Err() != nil {
 					return consumer.Fiber{}, nil, nil, request.Err()
 				}
@@ -1676,9 +1722,9 @@ selectSlot:
 		dead := selected.dead || pool.closed
 		pool.mu.Unlock()
 		if fl.err != nil || dead || fl.fiber.Endpoint == "" {
-			outcome := slotOK
+			outcome := LeaseOK
 			if initiator && fl.err != nil && !fl.keep {
-				outcome = slotDestroy
+				outcome = LeaseDestroySlot
 			}
 			finish(outcome)
 			if fl.err != nil {
@@ -1705,7 +1751,7 @@ selectSlot:
 				drop(grant.Client)
 			}
 			router.endSlotLater(staleRel)
-			finish(slotOK)
+			finish(LeaseOK)
 			if request.Err() != nil {
 				return consumer.Fiber{}, nil, nil, request.Err()
 			}
@@ -1963,7 +2009,7 @@ selectSlot:
 			drop(grant.Client)
 		}
 		router.endSlotLater(staleRel)
-		finish(slotOK)
+		finish(LeaseOK)
 		if request.Err() != nil {
 			return consumer.Fiber{}, nil, nil, request.Err()
 		}
@@ -1994,13 +2040,13 @@ selectSlot:
 		if !router.enter() {
 			shutErr := fmt.Errorf("fiber-router is shutting down")
 			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, shutErr)
-			finish(slotDestroy)
+			finish(LeaseDestroySlot)
 			return consumer.Fiber{}, nil, nil, shutErr
 		}
 		if err := hold(grant.Client); err != nil {
 			router.releases.Done()
 			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, err)
-			finish(slotDestroy)
+			finish(LeaseDestroySlot)
 			return consumer.Fiber{}, nil, nil, err
 		}
 		go func() {
@@ -2234,9 +2280,9 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		var keepRunning bool
 		fiber, keepRunning, err = reverify(acquireTraceCtx, onRetry)
 		if err != nil {
-			errOutcome := slotOK
+			errOutcome := LeaseOK
 			if !keepRunning {
-				errOutcome = slotDestroy
+				errOutcome = LeaseDestroySlot
 			}
 			upgradeCleanup = func() { finish(errOutcome) }
 		} else {
@@ -2324,7 +2370,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			fibersBusy.WithLabelValues(namespace, revision.Revision).Inc()
 		})
 	}
-	outcome := slotOK
+	outcome := LeaseOK
 	defer func() {
 		if !allowConcurrent {
 			metrics.record(func() { fibersBusy.WithLabelValues(namespace, revision.Revision).Dec() })
@@ -2370,12 +2416,12 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 				recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
 				if allowConcurrent {
 					if clientCtx.Err() != nil && !errors.Is(revisionCtx.Err(), context.DeadlineExceeded) {
-						outcome = slotClientCanceled
+						outcome = LeaseClientCanceled
 					} else {
-						outcome = slotUpstreamFailed
+						outcome = LeaseUpstreamFailed
 					}
 				} else {
-					outcome = slotDestroy
+					outcome = LeaseDestroySlot
 				}
 				recorder.fail()
 				finishAbortServerSpan(serverSpan, recorder, clientCtx, revisionCtx)
@@ -2387,7 +2433,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		target, parseErr := url.Parse(strings.Replace(currentFiber.Endpoint, "tcp://", "http://", 1))
 		if parseErr != nil || target.Scheme != "http" || target.Host == "" {
 			recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
-			outcome = slotDestroy
+			outcome = LeaseDestroySlot
 			http.Error(w, "Fiberd returned an invalid HTTP fiber endpoint", http.StatusBadGateway)
 			return false
 		}
@@ -2433,21 +2479,21 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
 				errors.Is(proxyErr, context.DeadlineExceeded) {
 				if allowConcurrent {
-					outcome = slotUpstreamFailed
+					outcome = LeaseUpstreamFailed
 				} else {
-					outcome = slotDestroy
+					outcome = LeaseDestroySlot
 				}
 				http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
 				return
 			}
 			if clientCtx.Err() != nil {
 				if allowConcurrent {
-					outcome = slotClientCanceled
+					outcome = LeaseClientCanceled
 				} else {
-					outcome = slotDestroy
+					outcome = LeaseDestroySlot
 				}
 			} else {
-				outcome = slotUpstreamFailed
+				outcome = LeaseUpstreamFailed
 			}
 			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
 		}
@@ -2476,7 +2522,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		cloneMS = totalAcquired.Milliseconds()
 		if revErr != nil {
 			if !keepRunning {
-				outcome = slotDestroy
+				outcome = LeaseDestroySlot
 			}
 			recordAcquireFailure(revErr, totalAcquired)
 			writeAcquireFailure(revErr)
