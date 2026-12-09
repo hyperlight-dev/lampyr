@@ -147,9 +147,7 @@ cleanup() {
       --all-containers=true --tail=100 --prefix=true 2>&1 || true
     kubectl --context "$context" -n knative-serving logs deployment/lampyr-serving-controller \
       --tail=100 2>&1 || true
-    kubectl --context "$context" -n knative-serving logs deployment/net-kourier-controller \
-      --tail=100 2>&1 || true
-    kubectl --context "$context" -n lampyr-system logs deployment/fiber-router \
+    kubectl --context "$context" -n lampyr-system logs deployment/fiber-router --all-containers=true \
       --tail=100 2>&1 || true
     docker exec "$node" journalctl -u containerd \
       --no-pager -n 100 2>&1 || true
@@ -673,7 +671,7 @@ run_worker_workspace_checks() {
     "$repo_root/build/ly" deploy --context "$context" \
       --image "$images/$service:$tag" "$project/services/$service"
   done
-  kubectl --context "$context" -n kourier-system get secret lampyr-kourier-tls \
+  kubectl --context "$context" -n lampyr-system get secret lampyr-gateway-tls \
     -o 'jsonpath={.data.tls\.crt}' | base64 --decode > "$project/ingress-trust.pem"
   SSL_CERT_FILE="$project/ingress-trust.pem" \
     python3 "$repo_root/tests/contracts/test_worker_workspace.py" \

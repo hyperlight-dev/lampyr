@@ -57,8 +57,7 @@ func request(client *http.Client, base, namespace, revision, path string) (*http
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Knative-Serving-Namespace", namespace)
-	req.Header.Set("Knative-Serving-Revision", revision)
+	req.Host = fmt.Sprintf("%s.%s.svc.cluster.local", revision, namespace)
 	return client.Do(req)
 }
 
@@ -160,8 +159,7 @@ func held(base, namespace, revision, marker, mode string) (func(), <-chan error,
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Sec-WebSocket-Version", "13")
 		req.Header.Set("Sec-WebSocket-Key", key)
-		req.Header.Set("Knative-Serving-Namespace", namespace)
-		req.Header.Set("Knative-Serving-Revision", revision)
+		req.Host = fmt.Sprintf("%s.%s.svc.cluster.local", revision, namespace)
 		if err := req.Write(conn); err != nil {
 			closeClient()
 			return nil, nil, err
