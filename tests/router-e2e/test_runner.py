@@ -13,6 +13,76 @@ spec.loader.exec_module(runner)
 
 
 class RunnerTest(unittest.TestCase):
+    def test_fault_recovery_requires_ten_correct_responses(self):
+        recovered = [{"status": 200, "instance": "new"}] * 10
+        self.assertFalse(runner.recovery_complete(recovered[:9], "old"))
+        self.assertTrue(runner.recovery_complete(recovered, "old"))
+        self.assertFalse(runner.recovery_complete(
+            recovered[:9] + [{"status": 503}], "old"))
+        self.assertFalse(runner.recovery_complete(
+            recovered[:9] + [{"status": 200, "error": "body read timeout"}], "old"))
+        with self.assertRaisesRegex(RuntimeError, "dead guest"):
+            runner.recovery_complete([{"status": 200, "instance": "old"}], "old")
+
+    def test_revoked_route_must_return_503_not_timeout_or_success(self):
+        denied = [{"status": 503}] * 10
+        self.assertTrue(runner.recovery_complete(denied, revoked=True))
+        self.assertFalse(runner.recovery_complete(
+            denied[:9] + [{"error": "timeout"}], revoked=True))
+        with self.assertRaisesRegex(RuntimeError, "revoked"):
+            runner.recovery_complete([{"status": 200, "instance": "guest"}], revoked=True)
+
+    def test_control_fault_removes_only_its_rules_even_after_partial_install(self):
+        for fail_input in (False, True):
+            with self.subTest(fail_input=fail_input):
+                suite = runner.Suite.__new__(runner.Suite)
+                suite.router_container = "router"
+                suite.pid = Mock(return_value="42")
+                calls = []
+
+                def node_command(*args):
+                    calls.append(args)
+                    if fail_input and args[6:8] == ("-I", "INPUT"):
+                        raise RuntimeError("rule install failed")
+
+                suite.node_command = node_command
+                home = {"status": {"podIP": "10.2.3.4"}}
+                if fail_input:
+                    with self.assertRaisesRegex(RuntimeError, "rule install failed"):
+                        with runner.cleanup_scope() as cleanup:
+                            suite.block_control(home, {}, cleanup)
+                else:
+                    with runner.cleanup_scope() as cleanup:
+                        unblock = suite.block_control(home, {}, cleanup)
+                        unblock()
+                inserted = [args for args in calls if "-I" in args]
+                removed = [args for args in calls if "-D" in args]
+                self.assertEqual(len(inserted), 2)
+                self.assertEqual(len(removed), 1 if fail_input else 2)
+                for args in inserted:
+                    self.assertIn("10.2.3.4", args)
+                    self.assertIn("8484", args)
+                    self.assertIn("--comment", args)
+                self.assertEqual({args[7] for args in inserted}, {"INPUT", "OUTPUT"})
+                for args in removed:
+                    original = next(row for row in inserted if row[7] == args[7])
+                    self.assertEqual(args[8:], original[9:])
+
+    def test_one_way_control_fault_drops_forwarded_requests_only(self):
+        suite = runner.Suite.__new__(runner.Suite)
+        suite.node_command = Mock()
+        home = {"status": {"podIP": "10.2.3.4"}}
+        with runner.cleanup_scope() as cleanup:
+            unblock = suite.block_control(home, {}, cleanup, one_way=True)
+            unblock()
+        inserted, removed = [call.args for call in suite.node_command.call_args_list]
+        self.assertEqual(inserted[:5], ("iptables", "-w", "-I", "FORWARD", "1"))
+        self.assertEqual(removed[:4], ("iptables", "-w", "-D", "FORWARD"))
+        self.assertEqual(inserted[5:], removed[4:])
+        self.assertIn("10.2.3.4", inserted)
+        self.assertIn("--dport", inserted)
+        self.assertNotIn("--sport", inserted)
+
     def test_recovery_rejects_restarted_or_replaced_home(self):
         def pod(uid="uid-1", cid="container-1", restarts=0):
             return {"metadata": {"uid": uid}, "status": {"containerStatuses": [

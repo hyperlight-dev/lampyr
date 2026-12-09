@@ -407,7 +407,10 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
 
     def test_release_gates_run_in_existing_kind_ci(self):
         kind_job = self.ci["jobs"]["kind-runtime-integration"]
-        self.assertEqual(kind_job["timeout-minutes"], 25)
+        self.assertEqual(kind_job["timeout-minutes"], "${{ matrix.timeout_minutes || 25 }}")
+        for shard in kind_job["strategy"]["matrix"]["include"]:
+            if shard["name"] != "router-boundaries":
+                self.assertNotIn("timeout_minutes", shard)
         release_shards = [
             entry["name"]
             for entry in kind_job["strategy"]["matrix"]["include"]
@@ -462,6 +465,7 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(shard["suite"], "router-boundaries")
         self.assertEqual(shard["eventing"], "0")
         self.assertEqual(shard["extras"], "0")
+        self.assertEqual(shard["timeout_minutes"], 35)
         self.assertNotIn("continue-on-error", job)
         self.assertIn("kind-runtime-integration", self.ci["jobs"]["ci-passed"]["needs"])
         evidence = named(job, "Upload router boundary evidence")

@@ -271,6 +271,36 @@ func revoked(root, uid string, audit *os.File) error {
 	return fmt.Errorf("missing revoke evidence: deny=%t audit=%t", denySeen, auditSeen)
 }
 
+func revoke(root string, beforeUnlink func() error) error {
+	if root == "" {
+		return fmt.Errorf("revoke requires -root")
+	}
+	grants, err := filepath.Glob(filepath.Join(root, "run/fiberd/grants/*.jwt"))
+	if err != nil || len(grants) != 1 {
+		return fmt.Errorf("expected one grant: %v (%v)", grants, err)
+	}
+	uid := strings.TrimSuffix(filepath.Base(grants[0]), ".jwt")
+	audit, err := os.Open(filepath.Join(root, "var/lib/fiberd/private/audit.jsonl"))
+	if err != nil {
+		return err
+	}
+	defer audit.Close()
+	if _, err := audit.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	if beforeUnlink != nil {
+		if err := beforeUnlink(); err != nil {
+			return err
+		}
+	}
+	event("grant-unlink-start", uid)
+	if err := os.Remove(grants[0]); err != nil {
+		return err
+	}
+	event("grant-unlink-returned", uid)
+	return revoked(root, uid, audit)
+}
+
 func connection(root, base, namespace, revision, marker, mode string) error {
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{}}
 	defer client.CloseIdleConnections()
@@ -331,30 +361,14 @@ func connection(root, base, namespace, revision, marker, mode string) error {
 		return fmt.Errorf("no established upstream relay: %v", rows)
 	}
 	event("relay-before", rows)
-	grants, err := filepath.Glob(filepath.Join(root, "run/fiberd/grants/*.jwt"))
-	if err != nil || len(grants) != 1 {
-		return fmt.Errorf("expected one grant: %v (%v)", grants, err)
-	}
-	uid := strings.TrimSuffix(filepath.Base(grants[0]), ".jwt")
-	audit, err := os.Open(filepath.Join(root, "var/lib/fiberd/private/audit.jsonl"))
-	if err != nil {
-		return err
-	}
-	defer audit.Close()
-	if _, err := audit.Seek(0, io.SeekEnd); err != nil {
-		return err
-	}
-	select {
-	case err := <-ended:
-		return fmt.Errorf("held relay closed before revoke: %w", err)
-	default:
-	}
-	event("grant-unlink-start", uid)
-	if err := os.Remove(grants[0]); err != nil {
-		return err
-	}
-	event("grant-unlink-returned", uid)
-	if err := revoked(root, uid, audit); err != nil {
+	if err := revoke(root, func() error {
+		select {
+		case err := <-ended:
+			return fmt.Errorf("held relay closed before revoke: %w", err)
+		default:
+			return nil
+		}
+	}); err != nil {
 		return err
 	}
 	if ended != nil {
@@ -447,8 +461,130 @@ func proxy(listen, upstream string) error {
 	}))
 }
 
+type trafficSample struct {
+	Phase    string `json:"phase"`
+	ID       string `json:"id"`
+	Status   int    `json:"status,omitempty"`
+	Instance string `json:"instance,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+func unavailableNetwork(err error) bool {
+	var netErr net.Error
+	return (errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET)
+}
+
+func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase, id string, allowUnavailable bool) (sample trafficSample, err error) {
+	sample = trafficSample{Phase: phase, ID: id}
+	defer func() {
+		if err != nil {
+			sample.Error = err.Error()
+		}
+	}()
+	permitted := allowUnavailable && phase != "warm"
+	res, err := request(client, base, namespace, revision, "/?id="+url.QueryEscape(id))
+	if err != nil {
+		if permitted && unavailableNetwork(err) {
+			sample.Error = err.Error()
+			return sample, nil
+		}
+		return sample, err
+	}
+	defer res.Body.Close()
+	sample.Status = res.StatusCode
+	if res.StatusCode != http.StatusOK && !(permitted && (res.StatusCode == http.StatusBadGateway || res.StatusCode == http.StatusServiceUnavailable)) {
+		return sample, fmt.Errorf("unexpected HTTP %d", res.StatusCode)
+	}
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		if permitted && res.StatusCode != http.StatusServiceUnavailable && unavailableNetwork(err) {
+			sample.Error = err.Error()
+			return sample, nil
+		}
+		return sample, err
+	}
+	switch res.StatusCode {
+	case http.StatusServiceUnavailable:
+		if string(data) != "no Fiber is available for this Revision\n" {
+			return sample, fmt.Errorf("unexpected HTTP 503 body: %q", data)
+		}
+		sample.Error = "no Fiber is available for this Revision"
+	case http.StatusBadGateway:
+		sample.Error = "HTTP 502 Bad Gateway"
+	default:
+		p, err := checkPayload(data, marker, id)
+		if err != nil {
+			return sample, err
+		}
+		sample.Instance = p.Instance
+		if p.Instance == "" {
+			return sample, fmt.Errorf("missing instance")
+		}
+	}
+	return sample, nil
+}
+
+func traffic(base, namespace, revision, marker, phaseFile, stopFile string, allowUnavailable bool) error {
+	if base == "" || namespace == "" || revision == "" || marker == "" || phaseFile == "" || stopFile == "" {
+		return fmt.Errorf("traffic requires -router, -namespace, -revision, -marker, -phase-file and -stop-file")
+	}
+	client := &http.Client{
+		Timeout: time.Second, Transport: &http.Transport{},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	defer client.CloseIdleConnections()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	prefix := fmt.Sprintf("traffic-%d-%d", os.Getpid(), time.Now().UnixNano())
+	for i := uint64(0); ; i++ {
+		if _, err := os.Stat(stopFile); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("stop file: %w", err)
+		}
+		data, err := os.ReadFile(phaseFile)
+		if err != nil {
+			return fmt.Errorf("phase file: %w", err)
+		}
+		phase := strings.TrimSpace(string(data))
+		switch phase {
+		case "warm", "fault", "blocked", "recovery":
+		default:
+			return fmt.Errorf("invalid traffic phase %q", phase)
+		}
+		sample, err := sampleTraffic(client, base, namespace, revision, marker, phase, fmt.Sprintf("%s-%d", prefix, i), allowUnavailable)
+		event("sample", sample)
+		if err != nil {
+			return err
+		}
+		<-ticker.C
+	}
+}
+
+func control(address string, blocked bool, dial func(string, string, time.Duration) (net.Conn, error)) error {
+	conn, err := dial("tcp", address, 2*time.Second)
+	if err != nil {
+		var netErr net.Error
+		if blocked && errors.As(err, &netErr) && netErr.Timeout() {
+			event("control-blocked", map[string]string{"address": address, "error": err.Error()})
+			return nil
+		}
+		return err
+	}
+	if blocked {
+		_ = conn.Close()
+		return fmt.Errorf("control %s reachable, expected TCP dial timeout", address)
+	}
+	event("control-reachable", map[string]string{
+		"local": conn.LocalAddr().String(), "remote": conn.RemoteAddr().String(),
+	})
+	return conn.Close()
+}
+
 func main() {
-	mode := flag.String("mode", "", "idle, stream, websocket, websocket-half-open, proxy, or control")
+	mode := flag.String("mode", "", "idle, stream, websocket, websocket-half-open, proxy, control, control-blocked, traffic, or revoke")
 	root := flag.String("root", "", "fiberd /proc/PID/root")
 	base := flag.String("router", "", "router HTTP URL")
 	namespace := flag.String("namespace", "", "Serving namespace")
@@ -457,6 +593,9 @@ func main() {
 	listen := flag.String("listen", "", "proxy listen address")
 	upstream := flag.String("upstream", "", "replacement real revision relay URL")
 	address := flag.String("address", "", "control TCP address to probe")
+	phaseFile := flag.String("phase-file", "", "traffic phase file: warm, fault, blocked, or recovery")
+	stopFile := flag.String("stop-file", "", "stop traffic when this file exists")
+	allowUnavailable := flag.Bool("allow-unavailable", false, "permit no-Fiber 503, HTTP 502, and timeout/EOF/reset outside the warm traffic phase")
 	flag.Parse()
 	var err error
 	switch *mode {
@@ -464,15 +603,12 @@ func main() {
 		err = connection(*root, *base, *namespace, *revision, *marker, *mode)
 	case "proxy":
 		err = proxy(*listen, *upstream)
-	case "control":
-		var conn net.Conn
-		conn, err = net.DialTimeout("tcp", *address, 2*time.Second)
-		if err == nil {
-			event("control-reachable", map[string]string{
-				"local": conn.LocalAddr().String(), "remote": conn.RemoteAddr().String(),
-			})
-			err = conn.Close()
-		}
+	case "traffic":
+		err = traffic(*base, *namespace, *revision, *marker, *phaseFile, *stopFile, *allowUnavailable)
+	case "revoke":
+		err = revoke(*root, nil)
+	case "control", "control-blocked":
+		err = control(*address, *mode == "control-blocked", net.DialTimeout)
 	default:
 		err = fmt.Errorf("invalid mode %q", *mode)
 	}

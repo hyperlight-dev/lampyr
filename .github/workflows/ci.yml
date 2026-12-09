@@ -717,7 +717,7 @@ jobs:
     name: kind-runtime-integration (${{ matrix.name }})
     needs: [cluster-inputs]
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ matrix.timeout_minutes || 25 }}
     strategy:
       fail-fast: false
       matrix:
@@ -782,6 +782,7 @@ jobs:
             mode_checks: reuse
           - name: router-boundaries
             suite: router-boundaries
+            timeout_minutes: 35
             examples: ""
             eventing: "0"
             extras: "0"

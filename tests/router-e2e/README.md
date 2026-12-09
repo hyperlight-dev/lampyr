@@ -5,15 +5,17 @@ router's endpoint cache **on and off**.
 
 ## What they test
 
-| Scenario | What it checks | Coverage |
-| --- | --- | --- |
-| Remove the grant | Idle keep-alive, stream, and WebSocket relays close; later requests return 503. | CI |
-| Kill the Fiber | The dead guest is not reused; a new instance restores the route. | CI, within endpoint replacement |
-| Replace its endpoint with another app or revision | No original request reaches the replacement; the original route recovers without restarting its home. | CI |
-| Replace the Pod | Routing recovers with the correct app and revision. | Earlier local experiment only |
-| Interrupt control traffic | Cached routing stops. Recovery was checked but failed in both cache modes. | Earlier local experiment only |
+| Scenario | What it checks |
+| --- | --- |
+| Remove the grant | Idle keep-alive, stream, and WebSocket relays close; later requests return 503. |
+| Kill the Fiber | The dead guest is not reused; a new instance restores the route. |
+| Replace its endpoint with another app or revision | No original request reaches the replacement; the original route recovers without restarting its home. |
+| Replace the Pod | Routing recovers with the correct app and revision. |
+| Interrupt control traffic, one-way or both ways | Cached routing stops; restoring connectivity restores the route without a router or home restart. |
+| Revoke the grant during control loss | Requests remain denied after revocation and control connectivity returns. |
 
-The local-only experiments are not part of this committed suite.
+Other apps and revisions must keep serving correct responses throughout the
+crash, Pod replacement, and control-outage cases.
 The diagram shows the endpoint-replacement case:
 
 ```mermaid

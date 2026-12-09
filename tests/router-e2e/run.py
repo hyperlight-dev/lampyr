@@ -2,6 +2,7 @@
 """Destructive, opt-in real Kind/KVM router boundary tests. See README.md."""
 
 import argparse
+from collections import Counter
 import contextlib
 import json
 import os
@@ -34,6 +35,28 @@ def cache_args(args, enabled):
         else:
             result.append(arg)
     return result + [f"-cache-reuse-endpoints={str(enabled).lower()}"]
+
+
+def control_rules(ip, tag):
+    return [
+        ("OUTPUT", ["-d", ip, "-p", "tcp", "--dport", "8484",
+                    "-m", "comment", "--comment", tag, "-j", "DROP"]),
+        ("INPUT", ["-s", ip, "-p", "tcp", "--sport", "8484",
+                   "-m", "comment", "--comment", tag, "-j", "DROP"]),
+    ]
+
+
+def recovery_complete(samples, previous_instance=None, revoked=False):
+    for row in samples:
+        if row.get("status") == 200:
+            if revoked:
+                raise RuntimeError("Request succeeded after the grant was observed revoked")
+            if previous_instance and row.get("instance") == previous_instance:
+                raise RuntimeError("Recovery reused the dead guest instance")
+    expected = 503 if revoked else 200
+    return len(samples) >= 10 and all(
+        row.get("status") == expected and (revoked or not row.get("error"))
+        for row in samples[-10:])
 
 
 @contextlib.contextmanager
@@ -272,6 +295,221 @@ class Suite:
         prefix = "DIAGNOSTIC" if case == "websocket-half-open" else "PASS"
         print(f"{prefix} cache={mode} grant-removal/{case}", flush=True)
 
+    def kill_helper(self, home):
+        helper = self.kube("-n", self.args.namespace, "exec", home["metadata"]["name"],
+                           "-c", "fiberd", "--", "sh", "-c",
+                           'for p in /proc/[0-9]*/comm; do '
+                           'if [ "$(cat "$p")" = helper ]; then echo "$p"; fi; done').strip()
+        if not re.fullmatch(r"/proc/[0-9]+/comm", helper):
+            raise RuntimeError(f"Expected one real KVM helper: {helper}")
+        self.node_command("nsenter", "-t", self.pid(home, "fiberd"), "-p", "/bin/kill",
+                          "-KILL", helper.split("/")[2])
+
+    def traffic_phase(self, path, phase):
+        self.node_command("sh", "-ec", 'printf %s "$1" > "$2.tmp"; mv "$2.tmp" "$2"',
+                          "phase", phase, path)
+
+    def start_traffic(self, cleanup, label, revision, marker, router, phase, affected):
+        path = self.output / f"{label}-{revision}-traffic.jsonl"
+        logfile = path.open("w")
+        stderr_path = self.output / f"{label}-{revision}.stderr"
+        stderr_file = stderr_path.open("w")
+        cleanup(logfile.close)
+        cleanup(stderr_file.close)
+        pidfile = self.remote + f"/{label}-{revision}.pid"
+        stopfile = self.remote + f"/{label}-{revision}.stop"
+        args = [self.remote + "/probe", "-mode", "traffic",
+                "-router", f"http://{router['status']['podIP']}:8080",
+                "-namespace", self.args.namespace, "-revision", revision,
+                "-marker", marker, "-phase-file", phase, "-stop-file", stopfile]
+        if affected:
+            args += ["-allow-unavailable"]
+        process = subprocess.Popen(
+            ["docker", "exec", self.node, "sh", "-c",
+             'echo $$ > "$1"; shift; exec "$@"', "traffic", pidfile, *args],
+            stdout=logfile, stderr=stderr_file, text=True)
+        cleanup(self.stop_fixture, process, pidfile, logfile)
+        return {"process": process, "path": path, "stopfile": stopfile, "stderr": stderr_path}
+
+    def traffic_samples(self, worker, phase=None):
+        records = []
+        for line in worker["path"].read_text().splitlines(keepends=True):
+            if not line.endswith("\n"):
+                continue
+            row = json.loads(line)
+            if row["event"] == "failed":
+                raise RuntimeError(f"Traffic probe failed ({worker['path']}): {row['data']}")
+            if row["event"] == "sample" and (phase is None or row["data"]["phase"] == phase):
+                records.append(row["data"])
+        if worker["process"].poll() is not None:
+            raise RuntimeError(f"Traffic probe exited unexpectedly: {worker['path']}")
+        return records
+
+    def observe_traffic(self, workers, duration):
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            for worker in workers:
+                self.traffic_samples(worker)
+            time.sleep(0.1)
+
+    def block_control(self, home, router, cleanup, one_way=False):
+        prefix = ["iptables", "-w"] if one_way else [
+            "nsenter", "-t", self.pid(router, self.router_container), "-n", "iptables", "-w"]
+        rules = control_rules(home["status"]["podIP"], "router-e2e-" + uuid.uuid4().hex)
+        if one_way:
+            rules = [("FORWARD", rules[0][1])]
+        removals = []
+        for chain, rule in rules:
+            state = {"installed": False}
+
+            def remove(chain=chain, rule=rule, state=state):
+                if state["installed"]:
+                    self.node_command(*prefix, "-D", chain, *rule)
+                    state["installed"] = False
+
+            cleanup(remove)
+            self.node_command(*prefix, "-I", chain, "1", *rule)
+            state["installed"] = True
+            removals.append(remove)
+
+        def unblock():
+            for remove in reversed(removals):
+                remove()
+
+        return unblock
+
+    def fault_case(self, mode, case):
+        source = self.args.source_revision
+        label = f"{mode}-{case}"
+        with cleanup_scope() as cleanup:
+            cleanup(self.restore_home, source)
+            self.restore_home(source)
+            hits_before = self.cache_hits(source)
+            for i in range(12):
+                request_id = f"{label}-warm-{i}"
+                baseline = self.expect(self.routed(source, request_id),
+                                       self.args.source_marker, request_id)
+                time.sleep(0.1)
+            warm_hits = self.cache_hits(source) - hits_before
+            if (mode == "on" and warm_hits <= 0) or (mode == "off" and warm_hits != 0):
+                raise RuntimeError(f"Unexpected {label} warm cache activity: {warm_hits} hits")
+            home, router = self.home(source), self.router()
+            self.save(label + "-pods.json", {"source": home, "router": router})
+            phase = self.remote + "/" + label + ".phase"
+            self.traffic_phase(phase, "warm")
+            workers = [
+                self.start_traffic(cleanup, label, revision, marker, router, phase, revision == source)
+                for revision, marker in [(source, self.args.source_marker), *self.args.replacement]
+            ]
+            for _ in range(150):
+                if all(len(self.traffic_samples(worker, "warm")) >= 3 for worker in workers):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"{label}: continuous traffic did not become ready")
+            self.traffic_phase(phase, "fault")
+            previous_instance = None
+            revoked = case == "control-outage-revoke"
+            recovery_offset = 0
+            if case == "fiber-kill":
+                self.kill_helper(home)
+                previous_instance = baseline["instance"]
+            elif case == "pod-replace":
+                name = home["metadata"]["name"]
+                self.kube("-n", self.args.namespace, "delete", "pod", name, "--wait=false")
+                self.kube("-n", self.args.namespace, "wait", "--for=delete", "pod/" + name,
+                          "--timeout=120s")
+                self.kube("-n", self.args.namespace, "rollout", "status",
+                          "deployment/fiberd-" + source, "--timeout=120s")
+                if self.home(source)["metadata"]["uid"] == home["metadata"]["uid"]:
+                    raise RuntimeError("Pod replacement did not create a new home")
+                previous_instance = baseline["instance"]
+            elif case in ("control-outage", "control-outage-one-way", "control-outage-revoke"):
+                address = home["status"]["podIP"] + ":8484"
+                probe = ["nsenter", "-t", self.pid(router, self.router_container), "-n",
+                         self.remote + "/probe"]
+                self.save(label + "-control-before.jsonl",
+                          self.node_command(*probe, "-mode", "control", "-address", address))
+                unblock = self.block_control(home, router, cleanup, case == "control-outage-one-way")
+                blocked_at = time.monotonic()
+                self.save(label + "-control-blocked.jsonl",
+                          self.node_command(*probe, "-mode", "control-blocked", "-address", address))
+                self.save(label + "-relay-reachable.jsonl", self.node_command(
+                    *probe, "-mode", "control",
+                    "-address", home["status"]["podIP"] + ":" + str(self.relay_port(home))))
+                # Watch snapshots expire after 2s; inspect the last 3s of a 9s outage.
+                self.observe_traffic(workers, max(0, 6 - (time.monotonic() - blocked_at)))
+                self.traffic_phase(phase, "blocked")
+                self.observe_traffic(workers, 3)
+                blocked = self.traffic_samples(workers[0], "blocked")
+                if not blocked or any(row.get("status") == 200 for row in blocked):
+                    raise RuntimeError(f"{label}: cached routing did not stop under control loss: {blocked}")
+                if revoked:
+                    self.save(label + "-revoke.jsonl", self.node_command(
+                        self.remote + "/probe", "-mode", "revoke",
+                        "-root", f"/proc/{self.pid(home, 'fiberd')}/root"))
+                    self.traffic_phase(phase, "recovery")
+                unblock()
+                self.save(label + "-control-after.jsonl",
+                          self.node_command(*probe, "-mode", "control", "-address", address))
+                if revoked:
+                    recovery_offset = len(self.traffic_samples(workers[0], "recovery"))
+            else:
+                raise RuntimeError(f"Unknown fault case: {case}")
+            if case in ("fiber-kill", "pod-replace"):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    fault_samples = [self.traffic_samples(worker, "fault") for worker in workers]
+                    if all(len(samples) >= 3 for samples in fault_samples):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(f"{label}: missing overlapping traffic during the fault")
+            self.traffic_phase(phase, "recovery")
+            recovery_started = time.monotonic()
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                for worker in workers[1:]:
+                    self.traffic_samples(worker)
+                recovered = self.traffic_samples(workers[0], "recovery")
+                if revoked and any(row.get("status") == 200 for row in recovered):
+                    raise RuntimeError(f"{label}: request succeeded after observed revocation")
+                if recovery_complete(recovered[recovery_offset:], previous_instance, revoked):
+                    break
+                time.sleep(0.1)
+            else:
+                raise RuntimeError(f"{label}: route did not recover within 60 seconds; see {workers[0]['path']}")
+            if case != "pod-replace":
+                # A revoked grant can make the unchanged home unready.
+                after = json.loads(self.kube(
+                    "-n", self.args.namespace, "get", "pod", home["metadata"]["name"], "-o", "json")
+                ) if revoked else self.home(source)
+                self.save(label + "-home-after.json", after)
+                same_home(home, after)
+            if self.router()["metadata"]["uid"] != router["metadata"]["uid"]:
+                raise RuntimeError(f"{label}: recovery restarted the router")
+            summaries = {}
+            for revision, worker in zip([source, *[rev for rev, _ in self.args.replacement]], workers):
+                samples = self.traffic_samples(worker)
+                if revision != source and not any(row["phase"] == "fault" for row in samples):
+                    raise RuntimeError(f"{label}: missing unaffected traffic during fault: {revision}")
+                summaries[revision] = {
+                    "samples": len(samples),
+                    "successful": sum(row.get("status") == 200 and not row.get("error") for row in samples),
+                    "outcomes": dict(Counter(str(row.get("status", "network-error")) for row in samples)),
+                }
+                self.node_command("touch", worker["stopfile"])
+                worker["process"].communicate(timeout=10)
+                if worker["process"].returncode:
+                    raise RuntimeError(f"{label}/{revision}: traffic probe failed: {worker['stderr'].read_text()}")
+            self.save(label + "-summary.json", {
+                "warm_cache_hits": warm_hits, "traffic": summaries,
+                "recovery_seconds": time.monotonic() - recovery_started,
+                "claim": "revoked route stays unavailable after control TCP restoration"
+                if revoked else "route recovers without restarting the router",
+            })
+        print(f"PASS cache={mode} {case}", flush=True)
+
     def endpoint_case(self, mode, replacement, marker):
         source = self.args.source_revision
         label = f"{mode}-endpoint-{replacement}"
@@ -324,14 +562,7 @@ class Suite:
                  "fixture", pidfile, source_pid, self.remote + "/probe", f"0.0.0.0:{port}", upstream],
                 stdout=logfile, stderr=subprocess.STDOUT, text=True)
             cleanup(self.stop_fixture, process, pidfile, logfile)
-            helper = self.kube("-n", self.args.namespace, "exec", home["metadata"]["name"],
-                               "-c", "fiberd", "--", "sh", "-c",
-                               'for p in /proc/[0-9]*/comm; do '
-                               'if [ "$(cat "$p")" = helper ]; then echo "$p"; fi; done').strip()
-            if not re.fullmatch(r"/proc/[0-9]+/comm", helper):
-                raise RuntimeError(f"Expected one real KVM helper: {helper}")
-            self.node_command("nsenter", "-t", source_pid, "-p", "/bin/kill",
-                              "-KILL", helper.split("/")[2])
+            self.kill_helper(home)
             for _ in range(200):
                 if '"event":"bound"' in proxy_log.read_text():
                     break
@@ -428,6 +659,9 @@ class Suite:
                     self.connection_case(mode, "websocket-half-open")
                 for replacement, marker in self.args.replacement:
                     self.endpoint_case(mode, replacement, marker)
+                for case in ("fiber-kill", "pod-replace", "control-outage",
+                             "control-outage-one-way", "control-outage-revoke"):
+                    self.fault_case(mode, case)
         print("PASS restored original router args and all four real routes", flush=True)
 
     def verify_routes(self):
