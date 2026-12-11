@@ -19,11 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
@@ -40,6 +42,7 @@ var capacityGrantResource = schema.GroupVersionResource{
 type HomeGrant struct {
 	UID, Token string
 	MaxFibers  int
+	ExpiresAt  time.Time
 	Client     FiberClient
 }
 
@@ -331,6 +334,29 @@ type heldClient interface {
 	Drop()
 }
 
+type statusWatcher interface {
+	Watch(context.Context, func(consumer.Status)) error
+}
+
+type watchStarter interface {
+	EnsureWatch()
+}
+
+type watchSnapshotter interface {
+	WatchSnapshot(grantUID string) (consumer.Status, bool)
+}
+
+type sessionDiscarder interface {
+	Discard(ctx context.Context, grantJWT, session string) error
+}
+
+// watchStreamCycle bounds each server-streaming Watch RPC for two reasons:
+// fiberd's grpc.Server.GracefulStop on SIGTERM waits for open Watch streams
+// that have not yet noticed HTTP/2 GOAWAY, and clearing statuses between
+// cycles bounds cached status staleness (to 2s) when a grant is revoked
+// without emitting a further Watch line.
+const watchStreamCycle = 2 * time.Second
+
 // homeConnection is one grant Pod's connection. It counts its holders, so
 // pruning never closes it under a clone in flight or a fiber not yet
 // released.
@@ -339,6 +365,145 @@ type homeConnection struct {
 	grants *CallerGrants
 	refs   int
 	closed bool
+
+	watchOnce   sync.Once
+	watchCancel context.CancelFunc
+	statusMu    sync.RWMutex
+	cycleID     uint64
+	cycleCtx    context.Context
+	cycleCancel context.CancelFunc
+	watchLive   bool
+	statuses    map[string]consumer.Status
+}
+
+func (connection *homeConnection) EnsureWatch() {
+	connection.watchOnce.Do(func() {
+		watcher, ok := connection.FiberClient.(statusWatcher)
+		if !ok {
+			return
+		}
+		connection.grants.mu.Lock()
+		if connection.closed {
+			connection.grants.mu.Unlock()
+			return
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		connection.watchCancel = cancel
+		connection.grants.mu.Unlock()
+
+		go func() {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				cycleCtx, cancelCycle := context.WithTimeout(ctx, watchStreamCycle)
+				connection.statusMu.Lock()
+				connection.cycleID++
+				thisCycle := connection.cycleID
+				connection.cycleCtx = cycleCtx
+				connection.cycleCancel = cancelCycle
+				connection.watchLive = false
+				clear(connection.statuses)
+				connection.statusMu.Unlock()
+
+				var received atomic.Bool
+				err := watcher.Watch(cycleCtx, func(st consumer.Status) {
+					connection.statusMu.Lock()
+					if connection.cycleID == thisCycle && cycleCtx.Err() == nil {
+						if connection.statuses == nil {
+							connection.statuses = make(map[string]consumer.Status)
+						}
+						connection.statuses[st.GrantUID] = st
+						connection.watchLive = true
+						received.Store(true)
+					}
+					connection.statusMu.Unlock()
+				})
+				timedOut := errors.Is(cycleCtx.Err(), context.DeadlineExceeded)
+				cancelCycle()
+				connection.statusMu.Lock()
+				if connection.cycleID == thisCycle {
+					connection.watchLive = false
+					clear(connection.statuses)
+				}
+				connection.statusMu.Unlock()
+				if ctx.Err() != nil {
+					return
+				}
+				if timedOut && received.Load() && err == nil {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+		}()
+	})
+}
+
+func (connection *homeConnection) interruptWatchCycle() {
+	connection.statusMu.Lock()
+	connection.cycleID++
+	cancel := connection.cycleCancel
+	connection.cycleCtx = nil
+	connection.cycleCancel = nil
+	connection.watchLive = false
+	clear(connection.statuses)
+	connection.statusMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (connection *homeConnection) Clone(ctx context.Context, token, session string, deadline time.Duration, payload []byte) (consumer.Fiber, error) {
+	fiber, err := connection.FiberClient.Clone(ctx, token, session, deadline, payload)
+	if err != nil {
+		var unsent *notSent
+		if errors.As(err, &unsent) || status.Code(err) == codes.Unavailable {
+			connection.interruptWatchCycle()
+		}
+	}
+	return fiber, err
+}
+
+func (connection *homeConnection) Release(ctx context.Context, id string, discard bool) error {
+	err := connection.FiberClient.Release(ctx, id, discard)
+	if err != nil {
+		var unsent *notSent
+		if errors.As(err, &unsent) || status.Code(err) == codes.Unavailable {
+			connection.interruptWatchCycle()
+		}
+	}
+	return err
+}
+
+func (connection *homeConnection) Discard(ctx context.Context, token, session string) error {
+	discarder, ok := connection.FiberClient.(sessionDiscarder)
+	if !ok {
+		return nil
+	}
+	err := discarder.Discard(ctx, token, session)
+	if err != nil {
+		var unsent *notSent
+		if errors.As(err, &unsent) || status.Code(err) == codes.Unavailable {
+			connection.interruptWatchCycle()
+		}
+	}
+	return err
+}
+
+// WatchSnapshot returns the latest live Watch status for grantUID when the
+// connection's Watch stream is active.
+func (connection *homeConnection) WatchSnapshot(grantUID string) (consumer.Status, bool) {
+	connection.statusMu.RLock()
+	defer connection.statusMu.RUnlock()
+	if !connection.watchLive || connection.cycleCtx == nil || connection.cycleCtx.Err() != nil {
+		return consumer.Status{}, false
+	}
+	st, ok := connection.statuses[grantUID]
+	return st, ok
 }
 
 func (connection *homeConnection) Hold() error {
@@ -371,6 +536,9 @@ func (connection *homeConnection) ResetConnectBackoff() {
 // close closes the connection. grants.mu must be held.
 func (connection *homeConnection) close() error {
 	connection.closed = true
+	if connection.watchCancel != nil {
+		connection.watchCancel()
+	}
 	if closer, ok := connection.FiberClient.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -504,7 +672,12 @@ func (grants *CallerGrants) ask(ctx context.Context, namespace, name string) ([]
 		// Each token names its Pod as audience, so it is presented to
 		// that Pod's own address and never to the grant's Service.
 		homes = append(homes, cachedHome{
-			HomeGrant: HomeGrant{UID: grant.UID, Token: grant.Token, MaxFibers: int(maxFibers)},
+			HomeGrant: HomeGrant{
+				UID:       grant.UID,
+				Token:     grant.Token,
+				MaxFibers: int(maxFibers),
+				ExpiresAt: grant.ExpiresAt,
+			},
 			home:      homeAddress{address: grant.Address, serverName: answer.ServerName},
 			expiresAt: grant.ExpiresAt,
 		})

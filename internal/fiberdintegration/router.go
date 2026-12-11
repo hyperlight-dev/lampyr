@@ -6,12 +6,14 @@ package fiberdintegration
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -104,18 +106,74 @@ type FiberClient interface {
 	Release(context.Context, string, bool) error
 }
 
+// slotOutcome classifies how a request on a Fiber slot ended so reuse slots
+// distinguish normal completion, cached upstream failure, and slot teardown.
+type slotOutcome int
+
+const (
+	slotOK slotOutcome = iota
+	slotUpstreamFailed
+	slotDestroy
+)
+
 type routerSlot struct {
-	session string
-	fiber   consumer.Fiber
-	client  FiberClient
-	busy    bool
-	lastUse time.Time
+	session          string
+	grantUID         string
+	fiber            consumer.Fiber
+	client           FiberClient
+	token            string
+	expiresAt        time.Time
+	watchEpoch       uint64
+	watchSeq         uint64
+	departures       uint64
+	departuresKnown  bool
+	endpointVerified bool
+	busy             bool
+	lastUse          time.Time
+}
+
+type slotRelease struct {
+	namespace, revision string
+	client              FiberClient
+	token               string
+	expiresAt           time.Time
+	session             string
+	id                  string
+	poolClosed          bool
+}
+
+func (pool *routerPool) releaseForLocked(slot *routerSlot) slotRelease {
+	if slot == nil {
+		return slotRelease{}
+	}
+	return slotRelease{
+		namespace:  pool.namespace,
+		revision:   pool.revision,
+		client:     slot.client,
+		token:      slot.token,
+		expiresAt:  slot.expiresAt,
+		session:    slot.session,
+		id:         slot.fiber.ID,
+		poolClosed: pool.closed,
+	}
+}
+
+type slotWaiter struct {
+	ch chan *routerSlot
+}
+
+type watchSeqKey struct {
+	client   FiberClient
+	grantUID string
+	epoch    uint64
 }
 
 type routerPool struct {
 	mu                  sync.Mutex
 	namespace, revision string
 	slots               []*routerSlot
+	waiters             []*slotWaiter
+	minWatchSeq         map[watchSeqKey]uint64
 	busy                int
 	idle                time.Duration
 	limit               int
@@ -152,8 +210,12 @@ type Router struct {
 	// over. Restores compete for CPU, so a large burst of cold requests on
 	// a small node may need more than the default.
 	AcquireTimeout time.Duration
-	observer       func(RequestMetric)
-	requests       *requestTracker
+	// CacheReuseEndpoints skips per-request Clone/ATTACH RPCs on warm reuse
+	// slots while the slot's home connection, caller grant, and Watch
+	// departure invariant remain valid.
+	CacheReuseEndpoints bool
+	observer            func(RequestMetric)
+	requests            *requestTracker
 }
 
 // DefaultAcquireTimeout is AcquireTimeout unless the router is told
@@ -266,13 +328,91 @@ func (router *Router) Observe(observer func(RequestMetric)) { router.observer = 
 func (router *Router) StopRequests()                         { router.requests.Stop() }
 func (router *Router) WaitRequests(ctx context.Context) bool { return router.requests.Wait(ctx) }
 
+var errCachedEndpointNeedsVerify = errors.New("cached reuse endpoint has no idle keep-alive connection")
+
+type idleOnlyDialKey struct{}
+type fiberPoolIDKey struct{}
+
+const fiberPoolSuffix = ".fiber.invalid:80"
+
+func encodeFiberPoolHost(fiberID, actualHostPort string) string {
+	idSum := sha256.Sum256([]byte(fiberID))
+	addrHex := hex.EncodeToString([]byte(actualHostPort))
+	var b strings.Builder
+	fmt.Fprintf(&b, "f-%x", idSum[:8])
+	for len(addrHex) > 60 {
+		b.WriteByte('.')
+		b.WriteString(addrHex[:60])
+		addrHex = addrHex[60:]
+	}
+	if len(addrHex) > 0 {
+		b.WriteByte('.')
+		b.WriteString(addrHex)
+	}
+	b.WriteString(fiberPoolSuffix)
+	return b.String()
+}
+
+func decodeFiberPoolAddr(addr string) string {
+	trimmed, ok := strings.CutSuffix(addr, fiberPoolSuffix)
+	if !ok {
+		return addr
+	}
+	_, rest, ok := strings.Cut(trimmed, ".")
+	if !ok || rest == "" {
+		return addr
+	}
+	raw, err := hex.DecodeString(strings.ReplaceAll(rest, ".", ""))
+	if err != nil || len(raw) == 0 {
+		return addr
+	}
+	return string(raw)
+}
+
+func newCachedSafeDialer() func(context.Context, string, string) (net.Conn, error) {
+	base := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if idleOnly, _ := ctx.Value(idleOnlyDialKey{}).(bool); idleOnly {
+			return nil, errCachedEndpointNeedsVerify
+		}
+		return base.DialContext(ctx, network, decodeFiberPoolAddr(addr))
+	}
+}
+
+type preserveOnVerifyBody struct {
+	io.ReadCloser
+	wasRead atomic.Bool
+}
+
+func (b *preserveOnVerifyBody) Read(p []byte) (int, error) {
+	b.wasRead.Store(true)
+	return b.ReadCloser.Read(p)
+}
+
+func (b *preserveOnVerifyBody) Close() error {
+	return nil
+}
+
+func newHTTP1Transport() http.RoundTripper {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = newCachedSafeDialer()
+	transport.MaxIdleConns = 2048
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
+	return transport
+}
+
 func NewRouter(homes HomeResolver, routesDir string) (*Router, error) {
 	router := &Router{
 		homes: homes, routesDir: routesDir,
 		revisions:   make(map[string]RevisionRoute),
 		generations: make(map[string]uint64),
 		pools:       make(map[string]*routerPool),
-		transport:   tracedTransport(http.DefaultTransport),
+		transport:   tracedTransport(newHTTP1Transport()),
 		h2cTransport: tracedTransport(
 			newH2CTransport(),
 			otelhttp.WithSpanNameFormatter(func(_ string, request *http.Request) string {
@@ -304,6 +444,15 @@ type upgradeCloseWriteTransport struct {
 }
 
 func (transport upgradeCloseWriteTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if fiberID, _ := request.Context().Value(fiberPoolIDKey{}).(string); fiberID != "" && request.URL != nil && request.URL.Host != "" {
+		actualHost := request.URL.Host
+		cloned := request.Clone(request.Context())
+		if cloned.Host == "" {
+			cloned.Host = actualHost
+		}
+		cloned.URL.Host = encodeFiberPoolHost(fiberID, actualHost)
+		request = cloned
+	}
 	response, err := transport.transport.RoundTrip(request)
 	if err != nil || response == nil || response.StatusCode != http.StatusSwitchingProtocols {
 		return response, err
@@ -373,6 +522,11 @@ func tracedTransport(transport http.RoundTripper, options ...otelhttp.Option) ht
 
 func newH2CTransport() http.RoundTripper {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.DialContext = newCachedSafeDialer()
+	transport.MaxIdleConns = 2048
+	transport.MaxIdleConnsPerHost = 16
+	transport.IdleConnTimeout = 90 * time.Second
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
 	return transport
@@ -544,40 +698,71 @@ func (router *Router) Run(ctx context.Context) {
 	}
 }
 
+func pruneWatchWatermarksLocked(pool *routerPool) {
+	if len(pool.minWatchSeq) == 0 {
+		return
+	}
+	if len(pool.slots) == 0 {
+		clear(pool.minWatchSeq)
+		return
+	}
+	for key := range pool.minWatchSeq {
+		needed := false
+		for _, slot := range pool.slots {
+			if slot.client == key.client && slot.grantUID == key.grantUID && slot.watchEpoch == key.epoch {
+				needed = true
+				break
+			}
+		}
+		if !needed {
+			delete(pool.minWatchSeq, key)
+		}
+	}
+}
+
 func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 	pool.mu.Lock()
 	pool.closed = pool.closed || closePool
-	var released []*routerSlot
+	var waiters []*slotWaiter
+	if pool.closed {
+		waiters = pool.waiters
+		pool.waiters = nil
+	}
+	var released []slotRelease
 	retained := pool.slots[:0]
 	for _, slot := range pool.slots {
 		if !slot.busy && (pool.closed || now.Sub(slot.lastUse) >= pool.idle) {
-			released = append(released, slot)
+			released = append(released, pool.releaseForLocked(slot))
 		} else {
 			retained = append(retained, slot)
 		}
 	}
 	pool.slots = retained
+	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
+	for _, waiter := range waiters {
+		close(waiter.ch)
+	}
 	router.observeReusePool(pool)
-	for _, slot := range released {
-		router.endSlotLater(slot.client, slot.fiber.ID)
+	for _, rel := range released {
+		router.endSlotLater(rel)
 	}
 }
 
 // endSlotLater is endSlot in the background, so a frozen home, whose
 // release takes its whole timeout, holds up neither a request nor the
 // reload loop's sweeps.
-func (router *Router) endSlotLater(client FiberClient, id string) {
-	if client == nil {
+func (router *Router) endSlotLater(rel slotRelease) {
+	if rel.client == nil {
 		return
 	}
 	if !router.enter() {
-		router.endSlot(client, id)
+		router.endSlot(rel)
 		return
 	}
 	go func() {
 		defer router.releases.Done()
-		router.endSlot(client, id)
+		router.endSlot(rel)
 	}()
 }
 
@@ -592,16 +777,15 @@ func (router *Router) enter() bool {
 	return true
 }
 
-// endSlot releases a slot's fiber, if it has one, and drops the slot's
-// hold on its home's connection.
-func (router *Router) endSlot(client FiberClient, id string) {
-	if client == nil {
+// endSlot releases a slot's fiber, if it has one, discards any orphaned
+// parked session when Release reports NotFound, and drops the slot's hold
+// on its home's connection.
+func (router *Router) endSlot(rel slotRelease) {
+	if rel.client == nil {
 		return
 	}
-	if id != "" {
-		router.release(client, id)
-	}
-	drop(client)
+	router.release(rel)
+	drop(rel.client)
 }
 
 // resetConnectBackoff has client's connection try its home again at once,
@@ -625,11 +809,48 @@ func drop(client FiberClient) {
 	}
 }
 
-func (router *Router) release(client FiberClient, id string) {
+func (router *Router) release(rel slotRelease) {
+	if rel.id == "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := client.Release(ctx, id, true); err != nil && !consumer.NotFound(err) {
-		log.Printf("release fiber %s: %v", id, err)
+	err := rel.client.Release(ctx, rel.id, true)
+	if err == nil {
+		return
+	}
+	if !consumer.NotFound(err) {
+		log.Printf("release fiber %s: %v", rel.id, err)
+		return
+	}
+	// If fiberd parked this reuse session under pressure while the slot sat
+	// idle, Release by fiberID returns NotFound and leaves the session parked
+	// with no TTL; fall through to Discard by session.
+	if rel.session == "" {
+		return
+	}
+	discarder, ok := rel.client.(sessionDiscarder)
+	if !ok {
+		return
+	}
+	tok := rel.token
+	if !rel.poolClosed &&
+		(tok == "" || (!rel.expiresAt.IsZero() && !time.Now().Before(rel.expiresAt))) &&
+		rel.namespace != "" && rel.revision != "" {
+		if fresh, err := router.resolveHeld(ctx, rel.namespace, rel.revision); err == nil {
+			if fresh.Client == rel.client && fresh.Token != "" {
+				tok = fresh.Token
+			}
+			drop(fresh.Client)
+		}
+	}
+	if tok == "" {
+		return
+	}
+	if err := discarder.Discard(ctx, tok, rel.session); err != nil &&
+		!consumer.NotFound(err) &&
+		status.Code(err) != codes.InvalidArgument {
+		log.Printf("discard session %s: %v", rel.session, err)
 	}
 }
 
@@ -660,62 +881,78 @@ func (router *Router) Close() error {
 // tries again, and one no home received, as when a rollout has replaced the
 // grant's Pod, asks for the grant's homes again and tries the one named.
 // retried, if set, is told of each retry.
-func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(bool), error) {
+type reverifyFunc func(context.Context, func(string)) (consumer.Fiber, bool, error)
+
+func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(slotOutcome), error) {
+	fiber, finish, _, err := router.acquireSlot(ctx, request, namespace, revision, execution, retried, nil)
+	return fiber, finish, err
+}
+
+func (router *Router) nextRetryGrant(
+	request context.Context,
+	deadline time.Time,
+	namespace, revision string,
+	current HomeGrant,
+	err error,
+	retried func(reason string),
+) (HomeGrant, error, bool) {
+	var reason string
+	var wait time.Duration
+	if after, limited := rateLimited(err); limited {
+		reason, wait = retryRateLimit, jitter(after)
+	} else if restoresBusy(err) {
+		reason, wait = retryRestoresBusy, restoresBusyBackoff()
+	} else if unsent(request, err) {
+		reason = retryUnreachable
+	} else {
+		return HomeGrant{}, err, false
+	}
+	if !pause(request, deadline, wait) {
+		return HomeGrant{}, err, false
+	}
+	failed := current.UID
+	retryCtx, cancel := context.WithDeadline(request, deadline)
+	fresh, resolveErr := router.resolveHeld(retryCtx, namespace, revision)
+	retryTimedOut := retryCtx.Err() != nil
+	cancel()
+	if resolveErr != nil {
+		if retryTimedOut {
+			return HomeGrant{}, err, false
+		}
+		return HomeGrant{}, resolveErr, false
+	}
+	if reason == retryUnreachable && fresh.UID == failed {
+		if !pause(request, deadline, jitter(unreachableBackoff)) {
+			drop(fresh.Client)
+			return HomeGrant{}, err, false
+		}
+		resetConnectBackoff(fresh.Client)
+	}
+	if retried != nil {
+		retried(reason)
+	}
+	return fresh, nil, true
+}
+
+func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCacheMiss func()) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
 	grant, err := router.resolveHeld(ctx, namespace, revision)
 	if err != nil {
-		return consumer.Fiber{}, nil, err
+		return consumer.Fiber{}, nil, nil, err
 	}
 	deadline := time.Now().Add(router.AcquireTimeout)
 	for attempt := 0; ; attempt++ {
-		fiber, finish, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant)
+		fiber, finish, reverify, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant, onCacheMiss)
 		if err == nil {
-			return fiber, finish, nil
+			return fiber, finish, reverify, nil
 		}
-		var reason string
-		var wait time.Duration
-		if after, limited := rateLimited(err); limited {
-			reason, wait = retryRateLimit, jitter(after)
-		} else if restoresBusy(err) {
-			reason, wait = retryRestoresBusy, restoresBusyBackoff()
-		} else if unsent(request, err) {
-			reason = retryUnreachable
-		} else {
-			return consumer.Fiber{}, nil, err
+		nextGrant, finalErr, ok := router.nextRetryGrant(request, deadline, namespace, revision, grant, err, retried)
+		if !ok {
+			return consumer.Fiber{}, nil, nil, finalErr
 		}
-		if !pause(request, deadline, wait) {
-			return consumer.Fiber{}, nil, err
-		}
-		failed := grant.UID
-		retryCtx, cancel := context.WithDeadline(request, deadline)
-		var resolveErr error
-		grant, resolveErr = router.resolveHeld(retryCtx, namespace, revision)
-		cancel()
-		if resolveErr != nil {
-			// The Clone's own error says why there is no Fiber: a lapsed
-			// deadline here only means the retry ran out of time.
-			if retryCtx.Err() != nil {
-				return consumer.Fiber{}, nil, err
-			}
-			return consumer.Fiber{}, nil, resolveErr
-		}
-		// A fresh answer that still names the home no Clone reached, as
-		// while its Pod is listed, gets a moment before the next try, so
-		// the request does not spin on a connection that fails fast.
-		if reason == retryUnreachable && grant.UID == failed {
-			if !pause(request, deadline, jitter(unreachableBackoff)) {
-				drop(grant.Client)
-				return consumer.Fiber{}, nil, err
-			}
-			// The Pod kept its IP, so it may be back already: try it
-			// now rather than when its connection's backoff ends.
-			resetConnectBackoff(grant.Client)
-		}
-		if retried != nil {
-			retried(reason)
-		}
+		grant = nextGrant
 	}
 }
 
@@ -795,7 +1032,107 @@ func pause(request context.Context, deadline time.Time, d time.Duration) bool {
 // the client turns it back into deadline before it waits, and fiberd
 // measures what is left of that from when the Clone arrives, so a slow
 // connect does not give the helper more time than the request has.
-func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant) (consumer.Fiber, func(bool), error) {
+func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
+	if handed == nil {
+		return
+	}
+	var handoffDone bool
+	var destroyStale bool
+	var staleRel slotRelease
+	pool.mu.Lock()
+	if !pool.closed && len(pool.waiters) > 0 {
+		next := pool.waiters[0]
+		pool.waiters = pool.waiters[1:]
+		next.ch <- handed
+		handoffDone = true
+	} else {
+		if handed.busy {
+			handed.busy = false
+			pool.busy--
+		}
+		if pool.closed {
+			for idx, slot := range pool.slots {
+				if slot == handed {
+					pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+					break
+				}
+			}
+			destroyStale = true
+			staleRel = pool.releaseForLocked(handed)
+			pruneWatchWatermarksLocked(pool)
+		}
+	}
+	pool.mu.Unlock()
+	if !handoffDone {
+		router.observeReusePool(pool)
+		if destroyStale {
+			router.endSlotLater(staleRel)
+		}
+	}
+}
+
+func (router *Router) cloneReuseSlot(
+	request context.Context,
+	deadline time.Time,
+	whole bool,
+	waited bool,
+	namespace, revision string,
+	grant HomeGrant,
+	pool *routerPool,
+	selected *routerSlot,
+) (consumer.Fiber, bool, error) {
+	var preEpoch, preDepartures uint64
+	var preOK bool
+	if snapper, ok := grant.Client.(watchSnapshotter); ok {
+		if preSt, live := snapper.WatchSnapshot(grant.UID); live && preSt.Parked == 0 && preSt.Latest.Seq >= uint64(preSt.Running) {
+			preEpoch = preSt.Latest.Epoch
+			preDepartures = preSt.Latest.Seq - uint64(preSt.Running)
+			preOK = true
+		}
+	}
+	cloneCtx, cancel := context.WithDeadline(request, deadline)
+	fiber, cloneErr := grant.Client.Clone(cloneCtx, grant.Token, selected.session, time.Until(deadline), nil)
+	waitExhausted := waited && cloneCtx.Err() != nil
+	cut := (!whole || waited) && cloneCtx.Err() != nil
+	cancel()
+	if cloneErr != nil {
+		pool.mu.Lock()
+		pruneWatchWatermarksLocked(pool)
+		pool.mu.Unlock()
+		if !cut {
+			router.forgetHome(request, namespace, revision, grant.UID, cloneErr)
+		}
+		keepRunning := backpressure(cloneErr) || (waitExhausted && selected.fiber.ID != "")
+		return consumer.Fiber{}, keepRunning, cloneErr
+	}
+	pool.mu.Lock()
+	if pool.minWatchSeq == nil {
+		pool.minWatchSeq = make(map[watchSeqKey]uint64)
+	}
+	seqKey := watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: fiber.Fence.Epoch}
+	if fiber.Fence.Seq > pool.minWatchSeq[seqKey] {
+		pool.minWatchSeq[seqKey] = fiber.Fence.Seq
+	}
+	for _, other := range pool.slots {
+		if other != selected && other.grantUID == grant.UID && other.fiber.Endpoint == fiber.Endpoint {
+			other.endpointVerified = false
+		}
+	}
+	selected.grantUID = grant.UID
+	selected.fiber = fiber
+	selected.token = grant.Token
+	selected.expiresAt = grant.ExpiresAt
+	selected.watchEpoch = fiber.Fence.Epoch
+	selected.watchSeq = fiber.Fence.Seq
+	selected.departures = preDepartures
+	selected.departuresKnown = preOK && preEpoch == fiber.Fence.Epoch
+	selected.endpointVerified = true
+	pruneWatchWatermarksLocked(pool)
+	pool.mu.Unlock()
+	return fiber, true, nil
+}
+
+func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCacheMiss func()) (consumer.Fiber, func(slotOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
@@ -807,14 +1144,19 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 			if !cut {
 				router.forgetHome(request, namespace, revision, grant.UID, err)
 			}
-			return consumer.Fiber{}, nil, err
+			return consumer.Fiber{}, nil, nil, err
 		}
-		return fiber, func(bool) { router.endSlot(grant.Client, fiber.ID) }, nil
+		return fiber, func(slotOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
 	idle, err := time.ParseDuration(execution.IdleTimeout)
 	if err != nil {
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, err
+		return consumer.Fiber{}, nil, nil, err
+	}
+	if router.CacheReuseEndpoints {
+		if starter, ok := grant.Client.(watchStarter); ok {
+			starter.EnsureWatch()
+		}
 	}
 	router.mu.Lock()
 	pool := router.pools[poolKey]
@@ -827,43 +1169,172 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 	if pool.closed {
 		pool.mu.Unlock()
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, fmt.Errorf("revision is draining")
+		return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
 	}
 	pool.limit = grant.MaxFibers
+	for !pool.closed && len(pool.waiters) > 0 && len(pool.slots) < grant.MaxFibers {
+		head := pool.waiters[0]
+		pool.waiters = pool.waiters[1:]
+		grown := &routerSlot{
+			session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
+			busy:    true,
+		}
+		pool.slots = append(pool.slots, grown)
+		pool.busy++
+		head.ch <- grown
+	}
 	var selected *routerSlot
+	waited := false
 	for _, slot := range pool.slots {
 		if !slot.busy {
 			selected = slot
 			break
 		}
 	}
-	if selected == nil {
-		if len(pool.slots) >= grant.MaxFibers {
+	if selected != nil {
+		selected.busy = true
+		pool.busy++
+	} else if len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers {
+		selected = &routerSlot{
+			session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
+			busy:    true,
+		}
+		pool.slots = append(pool.slots, selected)
+		pool.busy++
+	} else {
+		maxWaiters := max(grant.MaxFibers*16, 1024)
+		if len(pool.waiters) >= maxWaiters || !time.Now().Before(deadline) {
 			pool.mu.Unlock()
 			drop(grant.Client)
-			return consumer.Fiber{}, nil, &consumer.Shed{RetryAfter: time.Second}
+			return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 		}
-		selected = &routerSlot{session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1))}
-		pool.slots = append(pool.slots, selected)
+		waiter := &slotWaiter{ch: make(chan *routerSlot, 1)}
+		pool.waiters = append(pool.waiters, waiter)
+		pool.mu.Unlock()
+
+		waitCtx, cancelWait := context.WithDeadline(request, deadline)
+		select {
+		case slot, ok := <-waiter.ch:
+			expired := waitCtx.Err() != nil || !time.Now().Before(deadline)
+			cancelWait()
+			if !ok || slot == nil {
+				drop(grant.Client)
+				return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
+			}
+			if expired {
+				router.returnHandedSlot(pool, slot)
+				drop(grant.Client)
+				if request.Err() != nil {
+					return consumer.Fiber{}, nil, nil, request.Err()
+				}
+				return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+			}
+			selected = slot
+			waited = true
+			// Re-resolve after waiting so a grant or home refreshed while queued
+			// is adopted rather than discarding a slot already on the new home.
+			refreshCtx, cancelRefresh := context.WithDeadline(request, deadline)
+			freshGrant, refreshErr := router.resolveHeld(refreshCtx, namespace, revision)
+			refreshExpired := refreshCtx.Err() != nil
+			cancelRefresh()
+			if refreshErr != nil {
+				router.returnHandedSlot(pool, selected)
+				drop(grant.Client)
+				if request.Err() != nil {
+					return consumer.Fiber{}, nil, nil, request.Err()
+				}
+				if refreshExpired {
+					return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+				}
+				return consumer.Fiber{}, nil, nil, refreshErr
+			}
+			drop(grant.Client)
+			grant = freshGrant
+			pool.mu.Lock()
+		case <-waitCtx.Done():
+			cancelWait()
+			pool.mu.Lock()
+			for i, w := range pool.waiters {
+				if w == waiter {
+					pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
+					break
+				}
+			}
+			var handed *routerSlot
+			select {
+			case s, ok := <-waiter.ch:
+				if ok && s != nil {
+					handed = s
+				}
+			default:
+			}
+			pool.mu.Unlock()
+			router.returnHandedSlot(pool, handed)
+			drop(grant.Client)
+			if request.Err() != nil {
+				return consumer.Fiber{}, nil, nil, request.Err()
+			}
+			return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+		}
 	}
-	selected.busy = true
-	pool.busy++
 	// A slot's session lives on the home it was first cloned on, and the
 	// slot holds that home's connection for as long as it keeps the
 	// session. Once that home is no longer the one served, its fiber is
 	// released there and the slot starts a new session, so no session runs
 	// on two homes.
-	var stale routerSlot
+	var staleRel slotRelease
 	if selected.client != nil && selected.client != grant.Client {
-		stale = *selected
+		staleRel = pool.releaseForLocked(selected)
 		selected.session = fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1))
+		selected.grantUID = ""
 		selected.fiber, selected.client = consumer.Fiber{}, nil
+		selected.token, selected.expiresAt = "", time.Time{}
+		selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
+		selected.departuresKnown, selected.endpointVerified = false, false
 	}
 	// The slot keeps one hold on its home's connection: one that already
 	// holds it lets go of the request's, and an empty one takes it.
 	held := selected.client != nil
 	if !held {
 		selected.client = grant.Client
+	}
+	now := time.Now()
+	watchAllows := false
+	if snapper, ok := grant.Client.(watchSnapshotter); ok {
+		// In fiberd's ledger within one epoch, Latest.Seq - Running is
+		// invariant across every committed birth/attach/resume and strictly
+		// increases by +1 on every exit, park, release, or failed birth.
+		// fiberd never parks a grant's slots to admit births within MaxFibers
+		// (parking is asynchronous cgroup memory pressure only), so already-
+		// verified warm slots stay cached while sibling slots cold-clone.
+		st, live := snapper.WatchSnapshot(grant.UID)
+		minSeq := pool.minWatchSeq[watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: st.Latest.Epoch}]
+		if live &&
+			st.Parked == 0 &&
+			st.Latest.Epoch == selected.watchEpoch &&
+			st.Latest.Seq >= max(selected.watchSeq, minSeq) &&
+			st.Latest.Seq >= uint64(st.Running) {
+			curDepartures := st.Latest.Seq - uint64(st.Running)
+			if selected.departuresKnown {
+				watchAllows = curDepartures == selected.departures
+			} else {
+				watchAllows = curDepartures == 0
+			}
+		}
+	}
+	// Cached keep-alive hits intentionally skip fiberd's per-request attach
+	// audit record and attach rate limit; fiberd still audits every create,
+	// resume, park, release, discard, and closed-connection reverify attach.
+	cached := router.CacheReuseEndpoints &&
+		selected.endpointVerified &&
+		selected.fiber.Endpoint != "" &&
+		selected.token == grant.Token &&
+		(selected.expiresAt.IsZero() || now.Before(selected.expiresAt)) &&
+		watchAllows
+	var cachedFiber consumer.Fiber
+	if cached {
+		cachedFiber = selected.fiber
+		cachedFiber.Kind = consumer.Attach
 	}
 	pool.mu.Unlock()
 	router.observeReusePool(pool)
@@ -873,48 +1344,163 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 	// Off the request path, since a hung home would hold it for the whole
 	// release timeout. The stale slot's hold keeps that connection open
 	// until the release ends, and the new session has a name of its own.
-	router.endSlotLater(stale.client, stale.fiber.ID)
-	finish := func(gone bool) {
+	router.endSlotLater(staleRel)
+	grantUID := grant.UID
+	var cachedAttempt atomic.Bool
+	cachedAttempt.Store(cached)
+	finish := func(outcome slotOutcome) {
+		wasCached := cachedAttempt.Load()
 		pool.mu.Lock()
+		selected.lastUse = time.Now()
+		if outcome == slotUpstreamFailed && wasCached {
+			// A cached reuse session may have been parked under memory
+			// pressure; force the next request through Clone(ATTACH) so
+			// fiberd resumes or replaces it instead of killing its state.
+			selected.endpointVerified = false
+		}
+		destroy := pool.closed ||
+			outcome == slotDestroy ||
+			(outcome == slotUpstreamFailed && !wasCached)
+		if !destroy && len(pool.waiters) > 0 {
+			waiter := pool.waiters[0]
+			pool.waiters = pool.waiters[1:]
+			waiter.ch <- selected
+			pool.mu.Unlock()
+			return
+		}
 		if selected.busy {
 			selected.busy = false
 			pool.busy--
 		}
-		selected.lastUse = time.Now()
-		destroy := gone || pool.closed
+		var replacement *routerSlot
+		var destroyRel slotRelease
 		if destroy {
+			destroyRel = pool.releaseForLocked(selected)
 			for index, slot := range pool.slots {
 				if slot == selected {
-					pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+					if !pool.closed && len(pool.waiters) > 0 && len(pool.slots) <= pool.limit {
+						replacement = &routerSlot{
+							session: fmt.Sprintf("%s-%d", grantUID, router.sequence.Add(1)),
+							busy:    true,
+						}
+						pool.slots[index] = replacement
+						pool.busy++
+					} else {
+						pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+					}
 					break
 				}
 			}
+			pruneWatchWatermarksLocked(pool)
 		}
-		client, id := selected.client, selected.fiber.ID
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
 		if destroy {
-			router.endSlot(client, id)
+			router.endSlot(destroyRel)
+			if replacement != nil {
+				var cleanup bool
+				pool.mu.Lock()
+				if !pool.closed && len(pool.waiters) > 0 {
+					waiter := pool.waiters[0]
+					pool.waiters = pool.waiters[1:]
+					waiter.ch <- replacement
+				} else {
+					if replacement.busy {
+						replacement.busy = false
+						pool.busy--
+					}
+					for index, slot := range pool.slots {
+						if slot == replacement {
+							pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+							break
+						}
+					}
+					cleanup = true
+				}
+				pool.mu.Unlock()
+				if cleanup {
+					router.observeReusePool(pool)
+				}
+			}
 		}
 	}
-	cloneCtx, cancel := context.WithDeadline(request, deadline)
-	fiber, cloneErr := grant.Client.Clone(cloneCtx, grant.Token, selected.session, time.Until(deadline), nil)
-	cut := !whole && cloneCtx.Err() != nil
-	cancel()
+	if cached {
+		acquiredAt := time.Now()
+		reverify := func(reqCtx context.Context, retried func(string)) (consumer.Fiber, bool, error) {
+			cachedAttempt.Store(false)
+			var hasLiveFiber bool
+			pool.mu.Lock()
+			selected.endpointVerified = false
+			hasLiveFiber = selected.fiber.ID != ""
+			pool.mu.Unlock()
+			if reqCtx.Err() != nil {
+				return consumer.Fiber{}, hasLiveFiber, reqCtx.Err()
+			}
+			if !time.Now().Before(deadline) {
+				return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+			}
+			probeSpent := router.AcquireTimeout > 0 && time.Since(acquiredAt) >= router.AcquireTimeout/10
+			budgetSpent := waited || probeSpent
+			curGrant := grant
+			curHeld := false
+			defer func() {
+				if curHeld {
+					drop(curGrant.Client)
+				}
+			}()
+			for attempt := 0; ; attempt++ {
+				reverified, keepRunning, revErr := router.cloneReuseSlot(
+					reqCtx, deadline, whole && !budgetSpent && attempt == 0, budgetSpent, namespace, revision, curGrant, pool, selected,
+				)
+				if revErr == nil {
+					return reverified, true, nil
+				}
+				nextGrant, finalErr, ok := router.nextRetryGrant(reqCtx, deadline, namespace, revision, curGrant, revErr, retried)
+				if !ok {
+					return consumer.Fiber{}, keepRunning, finalErr
+				}
+				if curHeld {
+					drop(curGrant.Client)
+				}
+				curGrant = nextGrant
+				curHeld = true
+				var switched slotRelease
+				pool.mu.Lock()
+				if selected.client != nil && selected.client != curGrant.Client {
+					switched = pool.releaseForLocked(selected)
+					selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
+					selected.grantUID = ""
+					selected.fiber = consumer.Fiber{}
+					selected.client = curGrant.Client
+					selected.token, selected.expiresAt = "", time.Time{}
+					selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
+					selected.departuresKnown, selected.endpointVerified = false, false
+					curHeld = false
+				} else if selected.client == nil {
+					selected.client = curGrant.Client
+					curHeld = false
+				}
+				pool.mu.Unlock()
+				router.endSlotLater(switched)
+			}
+		}
+		return cachedFiber, finish, reverify, nil
+	}
+	if onCacheMiss != nil {
+		onCacheMiss()
+	}
+	fiber, keepRunning, cloneErr := router.cloneReuseSlot(
+		request, deadline, whole, waited, namespace, revision, grant, pool, selected,
+	)
 	if cloneErr != nil {
-		// A home that refused for backpressure did nothing to the session:
-		// the slot and its running Fiber stay for the retry, which attaches
-		// rather than restoring a new one.
-		finish(!backpressure(cloneErr))
-		if !cut {
-			router.forgetHome(request, namespace, revision, grant.UID, cloneErr)
+		cloneOutcome := slotOK
+		if !keepRunning {
+			cloneOutcome = slotDestroy
 		}
-		return consumer.Fiber{}, nil, cloneErr
+		finish(cloneOutcome)
+		return consumer.Fiber{}, nil, nil, cloneErr
 	}
-	pool.mu.Lock()
-	selected.fiber = fiber
-	pool.mu.Unlock()
-	return fiber, finish, nil
+	return fiber, finish, nil, nil
 }
 
 func (router *Router) observeReusePool(pool *routerPool) {
@@ -1097,113 +1683,128 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		attribute.String("lampyr.revision", revision.Revision),
 		attribute.String("lampyr.execution.mode", execution.Mode),
 	)
-	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
-	fiber, finish, err := router.acquire(acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, func(reason string) {
-		metrics.record(func() { cloneRetriesTotal.WithLabelValues(namespace, revision.Revision, reason).Inc() })
-	})
-	stopAcquire()
-	metric.CloneDuration = time.Since(start)
-	if err != nil {
-		acquireSpan.RecordError(err)
-		acquireSpan.SetStatus(otelcodes.Error, "Fiber acquisition failed")
-		acquireSpan.End()
-		recorder.fail()
-		outcome := "error"
-		if clientCtx.Err() != nil {
-			outcome = "canceled"
+	var cacheRecorded sync.Once
+	recordReuseCache := func(result string) {
+		if execution.Mode != project.ExecutionReuse {
+			return
 		}
-		metrics.record(func() {
-			fiberAcquireSeconds.WithLabelValues(namespace, revision.Revision, outcome).Observe(time.Since(start).Seconds())
+		cacheRecorded.Do(func() {
+			metrics.record(func() {
+				reuseCacheTotal.WithLabelValues(namespace, revision.Revision, result).Inc()
+			})
 		})
-		// The error names the controller, the grant and its Pods'
-		// addresses, which are the operator's to read, not the client's.
+	}
+	onRetry := func(reason string) {
+		metrics.record(func() { cloneRetriesTotal.WithLabelValues(namespace, revision.Revision, reason).Inc() })
+	}
+	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
+	fiber, finish, reverify, err := router.acquireSlot(
+		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry,
+		func() { recordReuseCache("miss") },
+	)
+	stopAcquire()
+	var upgradeCleanup func()
+	if err == nil && reverify != nil && request.Header.Get("Upgrade") != "" {
+		// Protocol upgrades always open a new TCP connection, so verify the
+		// session synchronously rather than relying on an idle keep-alive pool.
+		recordReuseCache("reverify")
+		var keepRunning bool
+		fiber, keepRunning, err = reverify(acquireTraceCtx, onRetry)
+		if err != nil {
+			errOutcome := slotOK
+			if !keepRunning {
+				errOutcome = slotDestroy
+			}
+			upgradeCleanup = func() { finish(errOutcome) }
+		} else {
+			reverify = nil
+		}
+	}
+	initialAcquired := time.Since(start)
+	metric.CloneDuration = initialAcquired
+	writeAcquireFailure := func(acqErr error) {
+		recorder.fail()
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, err)
+			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, acqErr)
 			http.Error(w, "the Revision's timeout passed before a Fiber was available", http.StatusGatewayTimeout)
 			return
 		}
 		var refused *GrantsRefused
-		if errors.As(err, &refused) {
+		if errors.As(acqErr, &refused) {
 			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", refused.RetryAfter.Seconds()))
-			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, err)
-		} else if retryAfter, shed := shedRetryAfter(err); shed {
-			// Counted rather than logged: a home sheds under load, when a
-			// line per request would flood the log. A client that left
-			// while the request waited out a refusal is counted as
-			// canceled, not as the home's shed.
+			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, acqErr)
+		} else if retryAfter, shed := shedRetryAfter(acqErr); shed {
 			if clientCtx.Err() == nil {
 				metrics.record(func() { shedTotal.WithLabelValues(namespace, revision.Revision).Inc() })
 			}
 			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", retryAfter.Seconds()))
 		} else {
-			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, err)
+			log.Printf("acquire revision %s/%s fiber: %v", namespace, revision.Revision, acqErr)
 		}
 		http.Error(w, "no Fiber is available for this Revision", http.StatusServiceUnavailable)
+	}
+	var acquireRecorded sync.Once
+	recordAcquireSuccess := func(acquiredFiber consumer.Fiber, dur time.Duration, endAt time.Time) {
+		acquireRecorded.Do(func() {
+			metric.CloneDuration = dur
+			metric.FiberID = acquiredFiber.ID
+			metric.FiberKind = acquiredFiber.Kind.String()
+			acquireSpan.SetAttributes(
+				attribute.String("lampyr.fiber.id", acquiredFiber.ID),
+				attribute.String("lampyr.fiber.kind", acquiredFiber.Kind.String()),
+			)
+			if !endAt.IsZero() {
+				acquireSpan.End(trace.WithTimestamp(endAt))
+			} else {
+				acquireSpan.End()
+			}
+			serverSpan.SetAttributes(
+				attribute.String("lampyr.fiber.id", acquiredFiber.ID),
+				attribute.String("lampyr.fiber.kind", acquiredFiber.Kind.String()),
+			)
+			metrics.record(func() {
+				fiberAcquireSeconds.WithLabelValues(namespace, revision.Revision, acquiredFiber.Kind.String()).Observe(dur.Seconds())
+			})
+		})
+	}
+	recordAcquireFailure := func(acqErr error, dur time.Duration) {
+		acquireRecorded.Do(func() {
+			metric.CloneDuration = dur
+			acquireSpan.RecordError(acqErr)
+			acquireSpan.SetStatus(otelcodes.Error, "Fiber acquisition failed")
+			acquireSpan.End()
+			errKind := "error"
+			if clientCtx.Err() != nil {
+				errKind = "canceled"
+			}
+			metrics.record(func() {
+				fiberAcquireSeconds.WithLabelValues(namespace, revision.Revision, errKind).Observe(dur.Seconds())
+			})
+		})
+	}
+	if err != nil {
+		recordAcquireFailure(err, initialAcquired)
+		if upgradeCleanup != nil {
+			upgradeCleanup()
+		}
+		writeAcquireFailure(err)
 		return
 	}
-	acquireSpan.SetAttributes(
-		attribute.String("lampyr.fiber.id", fiber.ID),
-		attribute.String("lampyr.fiber.kind", fiber.Kind.String()),
-	)
-	acquireSpan.End()
-	serverSpan.SetAttributes(
-		attribute.String("lampyr.fiber.id", fiber.ID),
-		attribute.String("lampyr.fiber.kind", fiber.Kind.String()),
-	)
+	cachedReadyAt := start.Add(initialAcquired)
+	cloneMS := initialAcquired.Milliseconds()
+	if reverify == nil {
+		recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
+	}
 	transitionStage("proxy")
-	acquired := metric.CloneDuration
-	cloneMS := acquired.Milliseconds()
 	metrics.record(func() {
-		fiberAcquireSeconds.WithLabelValues(namespace, revision.Revision, fiber.Kind.String()).Observe(acquired.Seconds())
 		fibersBusy.WithLabelValues(namespace, revision.Revision).Inc()
 	})
-	metric.FiberID = fiber.ID
-	metric.FiberKind = fiber.Kind.String()
-	gone := false
+	outcome := slotOK
 	defer func() {
 		metrics.record(func() { fibersBusy.WithLabelValues(namespace, revision.Revision).Dec() })
-		finish(gone)
+		finish(outcome)
 	}()
 	defer finishStage()
-	target, err := url.Parse(strings.Replace(fiber.Endpoint, "tcp://", "http://", 1))
-	if err != nil || target.Scheme != "http" || target.Host == "" {
-		gone = true
-		http.Error(w, "Fiberd returned an invalid HTTP fiber endpoint", http.StatusBadGateway)
-		return
-	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.Transport = router.transport
-	if request.ProtoMajor == 2 {
-		proxy.Transport = router.h2cTransport
-	}
-	proxy.FlushInterval = -1
-	proxy.ModifyResponse = func(response *http.Response) error {
-		if response.StatusCode == http.StatusSwitchingProtocols {
-			if connection, ok := response.Body.(io.ReadWriteCloser); ok {
-				response.Body = recorder.observeUpgrade(connection)
-			}
-		}
-		if _, present := response.Header["Content-Type"]; !present {
-			// Preserve untyped streams instead of letting net/http sniff HTML.
-			w.Header()["Content-Type"] = nil
-		}
-		response.Header.Set("X-Fiberd-Clone-Ms", fmt.Sprint(cloneMS))
-		response.Header.Set("X-Fiberd-Clone", fiber.Kind.String())
-		return nil
-	}
-	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		gone = true
-		recorder.fail()
-		log.Printf("proxy revision %s fiber %s endpoint %s: %v", revision.Revision, fiber.ID, fiber.Endpoint, err)
-		// The error names the Fiber's address on its home, which is the
-		// operator's to read, in the log above, not the client's.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
-			errors.Is(err, context.DeadlineExceeded) {
-			http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
-			return
-		}
-		http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
-	}
 	// Once the response has started, ReverseProxy reports a broken copy
 	// (client or Fiber gone) by panicking with ErrAbortHandler. Note it, so
 	// the request isn't recorded as its upstream status and the Fiber isn't
@@ -1211,9 +1812,9 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	defer func() {
 		if recorder.switched {
 			ended := time.Now()
-			outcome := websocketOutcome(recorder, revisionCtx)
+			wsOutcome := websocketOutcome(recorder, revisionCtx)
 			var spanErr error
-			switch outcome {
+			switch wsOutcome {
 			case "timeout":
 				spanErr = context.DeadlineExceeded
 			case "error":
@@ -1228,7 +1829,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 				websocketSessionSeconds.WithLabelValues(
 					namespace,
 					revision.Revision,
-					outcome,
+					wsOutcome,
 				).Observe(ended.Sub(websocketStarted).Seconds())
 			})
 		}
@@ -1236,12 +1837,111 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	defer func() {
 		if failure := recover(); failure != nil {
 			if failure == http.ErrAbortHandler {
-				gone = true
+				if reverify != nil {
+					recordReuseCache("hit")
+				}
+				recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
+				outcome = slotDestroy
 				recorder.fail()
 				finishAbortServerSpan(serverSpan, recorder, clientCtx, revisionCtx)
 			}
 			panic(failure)
 		}
 	}()
-	proxy.ServeHTTP(w, request)
+	serveProxy := func(currentFiber consumer.Fiber, idleOnly bool) bool {
+		target, parseErr := url.Parse(strings.Replace(currentFiber.Endpoint, "tcp://", "http://", 1))
+		if parseErr != nil || target.Scheme != "http" || target.Host == "" {
+			recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+			outcome = slotDestroy
+			http.Error(w, "Fiberd returned an invalid HTTP fiber endpoint", http.StatusBadGateway)
+			return false
+		}
+		var bodyGuard *preserveOnVerifyBody
+		var needsReverify bool
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy.Transport = router.transport
+		if request.ProtoMajor == 2 {
+			proxy.Transport = router.h2cTransport
+		}
+		proxy.FlushInterval = -1
+		proxy.ModifyResponse = func(response *http.Response) error {
+			if idleOnly {
+				recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+			}
+			if response.StatusCode == http.StatusSwitchingProtocols {
+				if connection, ok := response.Body.(io.ReadWriteCloser); ok {
+					response.Body = recorder.observeUpgrade(connection)
+				}
+			}
+			if _, present := response.Header["Content-Type"]; !present {
+				// Preserve untyped streams instead of letting net/http sniff HTML.
+				w.Header()["Content-Type"] = nil
+			}
+			response.Header.Set("X-Fiberd-Clone-Ms", fmt.Sprint(cloneMS))
+			response.Header.Set("X-Fiberd-Clone", currentFiber.Kind.String())
+			return nil
+		}
+		proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, proxyErr error) {
+			if idleOnly &&
+				recorder.code == 0 &&
+				!recorder.switched &&
+				(bodyGuard == nil || !bodyGuard.wasRead.Load()) &&
+				errors.Is(proxyErr, errCachedEndpointNeedsVerify) {
+				needsReverify = true
+				return
+			}
+			if idleOnly {
+				recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+			}
+			recorder.fail()
+			log.Printf("proxy revision %s fiber %s endpoint %s: %v", revision.Revision, currentFiber.ID, currentFiber.Endpoint, proxyErr)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+				errors.Is(proxyErr, context.DeadlineExceeded) {
+				outcome = slotDestroy
+				http.Error(w, "the Revision's timeout passed before its Fiber answered", http.StatusGatewayTimeout)
+				return
+			}
+			if clientCtx.Err() != nil {
+				outcome = slotDestroy
+			} else {
+				outcome = slotUpstreamFailed
+			}
+			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
+		}
+		reqCtx := context.WithValue(ctx, fiberPoolIDKey{}, currentFiber.ID)
+		origBody := request.Body
+		if idleOnly {
+			reqCtx = context.WithValue(reqCtx, idleOnlyDialKey{}, true)
+		}
+		proxyReq := request.WithContext(reqCtx)
+		if idleOnly && origBody != nil && origBody != http.NoBody {
+			bodyGuard = &preserveOnVerifyBody{ReadCloser: origBody}
+			proxyReq.Body = bodyGuard
+		}
+		proxy.ServeHTTP(w, proxyReq)
+		if idleOnly && !needsReverify {
+			recordReuseCache("hit")
+			recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+		}
+		return needsReverify
+	}
+	if serveProxy(fiber, reverify != nil) {
+		recordReuseCache("reverify")
+		transitionStage("acquire")
+		reverified, keepRunning, revErr := reverify(acquireTraceCtx, onRetry)
+		totalAcquired := time.Since(start)
+		cloneMS = totalAcquired.Milliseconds()
+		if revErr != nil {
+			if !keepRunning {
+				outcome = slotDestroy
+			}
+			recordAcquireFailure(revErr, totalAcquired)
+			writeAcquireFailure(revErr)
+			return
+		}
+		fiber = reverified
+		recordAcquireSuccess(fiber, totalAcquired, time.Time{})
+		transitionStage("proxy")
+		serveProxy(fiber, false)
+	}
 }

@@ -68,6 +68,11 @@ var (
 		Help: "Maximum retained reuse slots permitted by the Revision's currently selected CapacityGrant home.",
 	}, []string{"namespace", "revision"})
 
+	reuseCacheTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "lampyr_router_reuse_cache_total",
+		Help: "Reuse-mode slot acquisitions by endpoint-cache outcome: hit (dispatched over an already-verified keep-alive connection without a Clone RPC), reverify (cached slot re-verified via Clone after keep-alive closure or protocol upgrade), or miss (uncached Clone RPC).",
+	}, []string{"namespace", "revision", "result"})
+
 	shedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "lampyr_router_shed_total",
 		Help: "Requests the Revision's home refused: at fibers.max, too busy restoring to start a Fiber within the request's deadline, or under memory or task-limit (pids) pressure, or still over its clone rate limit at the acquire deadline.",
@@ -81,7 +86,7 @@ var (
 
 func init() {
 	registry.MustRegister(fibersBusy, fiberAcquireSeconds, requestSeconds, requestsInFlight,
-		websocketSessions, websocketSessionSeconds, reuseSlots, reuseSlotLimit,
+		websocketSessions, websocketSessionSeconds, reuseSlots, reuseSlotLimit, reuseCacheTotal,
 		shedTotal, cloneRetriesTotal,
 		prometheus.NewGoCollector(), prometheus.NewProcessCollector(prometheus.ProcessCollectorOpts{}))
 }
@@ -291,6 +296,7 @@ func forgetRevision(namespace, revision string) {
 	websocketSessionSeconds.DeletePartialMatch(labels)
 	reuseSlots.DeletePartialMatch(labels)
 	reuseSlotLimit.DeletePartialMatch(labels)
+	reuseCacheTotal.DeletePartialMatch(labels)
 	shedTotal.DeletePartialMatch(labels)
 	cloneRetriesTotal.DeletePartialMatch(labels)
 }

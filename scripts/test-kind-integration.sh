@@ -12,18 +12,27 @@ context="kind-$cluster"
 node="$cluster-control-plane"
 suite=${LAMPYR_CI_SUITE:-full}
 case "$suite" in
-  full|runtime|modes|lifecycle|eventing-lifecycle) ;;
+  full|runtime|modes|lifecycle|eventing-lifecycle|router-boundaries) ;;
   *)
-    echo "LAMPYR_CI_SUITE must be full, runtime, modes, lifecycle, or eventing-lifecycle" >&2
+    echo "LAMPYR_CI_SUITE must be full, runtime, modes, lifecycle, eventing-lifecycle, or router-boundaries" >&2
     exit 1
     ;;
 esac
-project=$(mktemp -d /tmp/lampyr-kind-ci.XXXXXX)
+if [[ "$suite" == "router-boundaries" ]]; then
+  mkdir -p "$repo_root/build"
+  project=$(mktemp -d "$repo_root/build/lampyr-kind-ci.XXXXXX")
+else
+  project=$(mktemp -d /tmp/lampyr-kind-ci.XXXXXX)
+fi
 "$repo_root/build/ly" scaffold workspace "$project" >/dev/null
 rm -r -- "$project/services/app"
 mkdir -p "$project/docker-only-bin"
 ln -s "$(command -v docker)" "$project/docker-only-bin/docker"
 export LAMPYR_HOME="$project/data"
+if [[ "$suite" == "router-boundaries" ]]; then
+  # Never merge a destructive boundary run into the caller's kubeconfig.
+  export KUBECONFIG="$project/kubeconfig"
+fi
 kind_config="$project/kind.yaml"
 tag=${GITHUB_SHA:-local}
 images="localhost:$registry_port/ci"
@@ -89,7 +98,7 @@ if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "/dev/kvm must be readable and writable for the Kind integration test" >&2
   exit 1
 fi
-if [[ "$suite" == "full" || "$suite" == "runtime" || "$runtime_extras" == 1 ]]; then
+if [[ "$suite" == "full" || "$suite" == "runtime" || "$suite" == "router-boundaries" || "$runtime_extras" == 1 ]]; then
   prepare_fiberd_template_tools "$repo_root"
 fi
 cd "$project"
@@ -210,7 +219,11 @@ if [[ "$suite" == "full" || "$suite" == "runtime" ]]; then
   phase_done "build runtime examples"
 fi
 
-# Two workers leave room for Serving and Eventing on two-core hosts.
+if [[ "$suite" == "router-boundaries" ]]; then
+  python3 "$repo_root/tests/router-e2e/ci/prepare.py" build --workspace "$project"
+  phase_done "build four real router fixtures"
+fi
+
 cat >"$kind_config" <<EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
@@ -234,6 +247,11 @@ nodes:
         hostPort: $https_port
         listenAddress: 127.0.0.1
         protocol: TCP
+EOF
+# The boundary runner requires all four homes and the router on one node.
+# Other suites retain two workers for Serving and Eventing on two-core hosts.
+if [[ "$suite" != "router-boundaries" ]]; then
+cat >>"$kind_config" <<EOF
   - role: worker
     image: kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0
     extraMounts:
@@ -257,6 +275,7 @@ nodes:
         listenAddress: 127.0.0.1
         protocol: TCP
 EOF
+fi
 
 docker run -d \
   --name "$registry" \
@@ -347,6 +366,10 @@ fi
 provider_network=$(docker inspect "$node" | jq -er '.[0].NetworkSettings.Networks | keys[] | select(startswith("lampyr-"))')
 docker network connect "$provider_network" "$registry"
 kind_nodes=$(kind get nodes --name "$cluster")
+if [[ "$suite" == "router-boundaries" && "$kind_nodes" != "$node" ]]; then
+  echo "router-boundaries requires exactly one Kind node: $node" >&2
+  exit 1
+fi
 for kind_node in $kind_nodes; do
   docker exec "$kind_node" mkdir -p "/etc/containerd/certs.d/localhost:$registry_port"
   cat <<EOF | docker exec -i "$kind_node" tee "/etc/containerd/certs.d/localhost:$registry_port/hosts.toml" >/dev/null
@@ -840,11 +863,22 @@ if [[ "$suite" == "full" || "$suite" == "runtime" ]]; then
   fi
 fi
 
-if [[ "$runtime_extras" == 1 ]]; then
+if [[ "$runtime_extras" == 1 && "$suite" != "router-boundaries" ]]; then
   run_runtime_mode_checks
 fi
 
+runtime_only=false
 if [[ "$suite" == "runtime" || "$suite" == "modes" ]]; then
+  runtime_only=true
+fi
+if [[ "$suite" == "router-boundaries" ]]; then
+  python3 "$repo_root/tests/router-e2e/ci/prepare.py" run \
+    --workspace "$project" --image-prefix "$images/router-e2e" --tag "$tag" \
+    --kubeconfig "$KUBECONFIG" --context "$context"
+  phase_done "router boundaries (cache on/off; separately labelled half-open diagnostic)"
+  runtime_only=true
+fi
+if [[ "$runtime_only" == true ]]; then
   docker network disconnect "$provider_network" "$registry"
   docker rm -f "$registry" >/dev/null
   registry_owned=false

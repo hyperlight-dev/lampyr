@@ -8,6 +8,7 @@ mod providers 'providers/Justfile'
 mod k3d 'providers/k3d/Justfile'
 mod helper 'helper/Justfile'
 mod upstream 'upstream/Justfile'
+mod router_e2e 'tests/router-e2e/Justfile'
 
 repo-root := justfile_directory()
 exe-suffix := if os() == "windows" { ".exe" } else { "" }
@@ -279,7 +280,7 @@ check-action-versions:
     "{{repo-root}}/hack/update-actions.sh" --check
 
 # Run focused unit tests for Lampyr.
-test-unit:
+test-unit: router_e2e::test-unit
     python3 "{{repo-root}}/scripts/tests/test_scale_test.py"
     go test ./cmd/... ./internal/...
     python3 "{{repo-root}}/scripts/tests/test_worker_workspace.py"
@@ -387,10 +388,10 @@ scale-test context service lampyr-url baseline-image duration="30s" concurrency=
         "${extra[@]}"
 
 # Run the repository test suites used in CI.
-test: test-unit test-cli examples-check test-preview-release cli::test cli::test-intent helper::test azure::test kind::test k3d::test test-examples-local test-kind-integration test-k3d-integration test-existing-kind-integration test-knative-portability test-walkthrough
+test: test-unit test-cli examples-check test-preview-release cli::test cli::test-intent helper::test azure::test kind::test k3d::test test-examples-local test-kind-integration router_e2e::test-integration test-k3d-integration test-existing-kind-integration test-knative-portability test-walkthrough
 
 # Reproduce the build and focused unit and CLI checks.
 ci-unit: build test-unit test-cli examples-check test-preview-release cli::test cli::test-intent helper::test azure::test-unit kind::test-unit k3d::test-unit
 
 # Reproduce the build and regression suite from a clean checkout.
-ci: ci-unit azure::test kind::test k3d::test test-kind-integration test-k3d-integration test-existing-kind-integration test-knative-portability test-walkthrough
+ci: ci-unit azure::test kind::test k3d::test test-kind-integration router_e2e::test-integration test-k3d-integration test-existing-kind-integration test-knative-portability test-walkthrough
