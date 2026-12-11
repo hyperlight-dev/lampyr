@@ -13,7 +13,15 @@ param nodeVmSize string
 param nodeCount int
 param eventingEnabled bool
 param eventingResourceGroup string
+param ingressResourceGroup string
 param lampyrSourceDigest string
+param ingressDnsEnabled bool = false
+param clusterOidcIssuerEnabled bool = false
+param clusterWorkloadIdentityEnabled bool = false
+param ingressDnsSubscriptionId string = ''
+param ingressDnsResourceGroup string = ''
+param ingressDnsZone string = ''
+param ingressDnsRecord string = ''
 
 var tags = {
   'lampyr-installation-id': installationId
@@ -30,6 +38,11 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = {
     dnsPrefix: clusterName
     kubernetesVersion: kubernetesVersion
     enableRBAC: true
+    aadProfile: {
+      managed: true
+      enableAzureRBAC: false
+    }
+    disableLocalAccounts: false
     agentPoolProfiles: [
       {
         name: 'nodepool1'
@@ -48,13 +61,33 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = {
       networkPolicy: 'cilium'
     }
     oidcIssuerProfile: {
-      enabled: eventingEnabled
+      enabled: eventingEnabled || clusterOidcIssuerEnabled
     }
     securityProfile: {
       workloadIdentity: {
-        enabled: eventingEnabled
+        enabled: eventingEnabled || clusterWorkloadIdentityEnabled
       }
     }
+  }
+}
+
+module ingressInfrastructure 'modules/ingress.bicep' = if (ingressDnsEnabled) {
+  name: 'lampyr-ingress-${take(installationId, 12)}'
+  scope: resourceGroup(ingressResourceGroup)
+  params: {
+    installationId: installationId
+    location: location
+    clusterPrincipalId: cluster.identity.principalId!
+  }
+}
+
+module ingressDns 'modules/ingress-dns.bicep' = if (ingressDnsEnabled) {
+  name: 'lampyr-ingress-dns-${take(installationId, 12)}'
+  scope: resourceGroup(ingressDnsSubscriptionId, ingressDnsResourceGroup)
+  params: {
+    installationId: installationId
+    zoneName: ingressDnsZone
+    recordName: ingressDnsRecord
   }
 }
 
@@ -86,6 +119,17 @@ output lampyr object = {
   clusterId: cluster.id
   clusterName: cluster.name
   resourceGroup: resourceGroupName
+  ingress: ingressDnsEnabled ? {
+    resourceGroup: ingressResourceGroup
+    resourceGroupId: ingressInfrastructure!.outputs.resourceGroupId
+    publicIpAddress: ingressInfrastructure!.outputs.publicIpAddress
+    publicIpId: ingressInfrastructure!.outputs.publicIpId
+    publicIpName: ingressInfrastructure!.outputs.publicIpName
+    publicIpRoleAssignmentId: ingressInfrastructure!.outputs.publicIpRoleAssignmentId
+    clusterPrincipalId: cluster.identity.principalId!
+    dnsZoneId: ingressDns!.outputs.zoneId
+    dnsRecordSetIds: ingressDns!.outputs.recordSetIds
+  } : {}
   eventing: eventingEnabled ? union(eventing!.outputs.platform, {
     resourceGroup: eventingResourceGroup
     publisherResourceGroup: resourceGroup().name
