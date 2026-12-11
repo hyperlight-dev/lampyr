@@ -172,9 +172,33 @@ fn deploy_uses_knative_service_with_snapshot_revision_metadata() {
     assert_eq!(reapplied, resource);
     deploy::keep_existing_timeout(
         &mut reapplied,
-        Some(&serde_json::json!({"spec": {"timeoutSeconds": 30}})),
+        Some(&serde_json::json!({"spec": {"timeoutSeconds": 30, "containerConcurrency": 4}})),
     );
     assert_eq!(reapplied["spec"]["template"]["spec"]["timeoutSeconds"], 30);
+    assert_eq!(
+        reapplied["spec"]["template"]["spec"]["containerConcurrency"],
+        4
+    );
+
+    let mut reuse_meta = metadata.clone();
+    reuse_meta.project.execution = Some(lampyr_cli::project::Execution {
+        mode: "reuse".into(),
+        idle_timeout: "30s".into(),
+        idle_action: String::new(),
+    });
+    let reuse_resource = deploy::resources(
+        &reuse_meta,
+        &format!("sha256:{}", "ef".repeat(32)),
+        &image,
+        "demo-00001",
+        &routing::traffic("", "demo-00001").unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        reuse_resource["spec"]["template"]["spec"]["containerConcurrency"],
+        0
+    );
     let internal = deploy::resources(
         &metadata,
         &format!("sha256:{}", "ef".repeat(32)),
