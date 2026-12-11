@@ -552,6 +552,16 @@ fn keep_platform_inputs(config: &mut Value, previous: &Value) {
         {
             let mut merged = previous.clone();
             merge_requested_ingress(&mut merged, &requested);
+            if previous
+                .get("azureDnsZoneResourceId")
+                .is_some_and(|zone| !zone.is_null())
+                && requested["azureDnsZoneResourceId"].is_null()
+                && requested.get("azureDnsZoneResourceId").is_some()
+                && requested.get("service").is_none()
+                && let Some(merged) = merged.as_object_mut()
+            {
+                merged.remove("service");
+            }
             config[field] = merged;
         } else if config.get(field).is_none() {
             config[field] = previous.clone();
@@ -592,6 +602,9 @@ fn merge_platform_settings(
             if field == "ingress" {
                 if let Some(mut ingress) = value.as_object().cloned() {
                     ingress.remove("azureDnsZoneResourceId");
+                    if ingress.get("service").is_some_and(Value::is_null) {
+                        ingress.remove("service");
+                    }
                     merge_requested_ingress(
                         settings.entry(field).or_insert_with(|| json!({})),
                         &Value::Object(ingress),
@@ -610,6 +623,22 @@ fn persisted_platform_settings(config: &Value, defaulted: &[String], eventing: b
     let mut settings = without_fields(config, defaulted);
     settings["eventing"] = eventing.into();
     settings
+}
+
+fn complete_provider_install(
+    bootstrap: impl FnOnce() -> Result<()>,
+    health: impl FnOnce() -> Result<()>,
+    persist: impl FnOnce() -> Result<()>,
+    supports_finalize: impl FnOnce() -> Result<bool>,
+    finalize: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    bootstrap()?;
+    health()?;
+    persist()?;
+    if supports_finalize()? {
+        finalize()?;
+    }
+    Ok(())
 }
 
 /// What the provider is given for an operation other than install: the
@@ -791,22 +820,30 @@ fn lifecycle(
             },
         )?;
         apply_manifests(&kube, &plan.before)?;
-        platform("platform.install", settings)?;
-        if eventing {
-            crate::eventing::install_core(&kube)?;
-        }
-        apply_manifests(&kube, &plan.after)?;
-        crate::bootstrap::installation_health(&kube)?;
-        let settings = persisted_platform_settings(&config, &defaulted, eventing);
-        installation
-            .host_state
-            .write_state("platform-settings", &settings)?;
-        if installation.supports_operation(Operation::Finalize)? {
-            installation.invoke(Operation::Finalize, provider_config, host)?;
-        }
+        let persisted = persisted_platform_settings(&config, &defaulted, eventing);
+        complete_provider_install(
+            || {
+                platform("platform.install", settings)?;
+                if eventing {
+                    crate::eventing::install_core(&kube)?;
+                }
+                apply_manifests(&kube, &plan.after)
+            },
+            || crate::bootstrap::installation_health(&kube),
+            || {
+                installation
+                    .host_state
+                    .write_state("platform-settings", &persisted)
+            },
+            || installation.supports_operation(Operation::Finalize),
+            || {
+                installation.invoke(Operation::Finalize, provider_config, host)?;
+                Ok(())
+            },
+        )?;
         return Ok(json!({"name":name,"installed":true,"ready":true,
             "provider":installation.record.provider,"context":kube.context,
-            "domain":settings["domain"],"eventing":eventing}));
+            "domain":persisted["domain"],"eventing":eventing}));
     }
     let teardown_config = teardown_config(config, &installation.record.provider, operation)?;
     let observed = installation.invoke(Operation::Inspect, teardown_config.clone(), host)?;
@@ -1561,6 +1598,34 @@ mod tests {
             service_update["ingress"]["service"]["annotations"]["example.dev/profile"],
             "private"
         );
+
+        let previous = json!({"ingress":{
+            "azureDnsZoneResourceId":"/subscriptions/one/resourceGroups/dns/providers/Microsoft.Network/dnsZones/example.com",
+            "tls":{"mode":"acme","email":"platform@example.com"},
+            "service":{"annotations":{"example.dev/profile":"private"}}
+        }});
+        let mut disable_dns = json!({"ingress":{
+            "azureDnsZoneResourceId":null,
+            "tls":{"mode":"selfSigned"}
+        }});
+        keep_platform_inputs(&mut disable_dns, &previous);
+        assert!(disable_dns["ingress"]["azureDnsZoneResourceId"].is_null());
+        assert_eq!(disable_dns["ingress"]["tls"]["mode"], "selfSigned");
+        assert!(disable_dns["ingress"].get("service").is_none());
+
+        let previous = json!({"ingress":{
+            "tls":{"mode":"selfSigned"},
+            "service":{"publicIpAddress":"192.0.2.10"}
+        }});
+        let mut remain_unmanaged = json!({"ingress":{
+            "azureDnsZoneResourceId":null,
+            "tls":{"mode":"selfSigned"}
+        }});
+        keep_platform_inputs(&mut remain_unmanaged, &previous);
+        assert_eq!(
+            remain_unmanaged["ingress"]["service"]["publicIpAddress"],
+            "192.0.2.10"
+        );
     }
 
     #[test]
@@ -1622,8 +1687,82 @@ mod tests {
         );
         assert_eq!(merged["ingress"]["tls"], resolved["ingress"]["tls"]);
         assert!(merged["ingress"].get("azureDnsZoneResourceId").is_none());
+        let mut null_service = config.clone();
+        null_service["ingress"]["service"] = Value::Null;
+        let merged = merge_platform_settings(resolved.as_object().unwrap().clone(), &null_service);
+        assert_eq!(merged["ingress"]["service"], resolved["ingress"]["service"]);
         let persisted = persisted_platform_settings(&config, &[], false);
         assert_eq!(persisted["ingress"], config["ingress"]);
+    }
+
+    #[test]
+    fn provider_finalization_runs_only_after_bootstrap_and_health() {
+        use std::cell::RefCell;
+
+        let run = |bootstrap_ok: bool, health_ok: bool, finalize_ok: bool| {
+            let calls = RefCell::new(Vec::new());
+            let result = complete_provider_install(
+                || {
+                    calls.borrow_mut().push("bootstrap");
+                    ensure!(bootstrap_ok, "bootstrap failed");
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("health");
+                    ensure!(health_ok, "health failed");
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("persist");
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push("supports");
+                    Ok(true)
+                },
+                || {
+                    calls.borrow_mut().push("finalize");
+                    ensure!(finalize_ok, "finalize failed");
+                    Ok(())
+                },
+            );
+            (result, calls.into_inner())
+        };
+        assert_eq!(
+            run(true, true, true).1,
+            ["bootstrap", "health", "persist", "supports", "finalize"]
+        );
+        assert_eq!(run(false, true, true).1, ["bootstrap"]);
+        assert_eq!(run(true, false, true).1, ["bootstrap", "health"]);
+
+        let calls = RefCell::new(Vec::new());
+        complete_provider_install(
+            || {
+                calls.borrow_mut().push("bootstrap");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("health");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("persist");
+                Ok(())
+            },
+            || {
+                calls.borrow_mut().push("supports");
+                Ok(false)
+            },
+            || {
+                calls.borrow_mut().push("finalize");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            ["bootstrap", "health", "persist", "supports"]
+        );
     }
 
     #[test]

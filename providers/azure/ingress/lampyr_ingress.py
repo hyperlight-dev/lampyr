@@ -87,11 +87,8 @@ class Ingress:
                 "invalid-config",
                 "Unknown ingress.tls keys: " + ", ".join(sorted(map(str, unknown))),
             )
-        zone = (
-            self.zone(ingress["azureDnsZoneResourceId"])
-            if "azureDnsZoneResourceId" in ingress
-            else None
-        )
+        zone_id = ingress.get("azureDnsZoneResourceId")
+        zone = self.zone(zone_id) if zone_id is not None else None
         service = ingress.get("service")
         if zone is not None and service is not None:
             if not isinstance(service, dict):

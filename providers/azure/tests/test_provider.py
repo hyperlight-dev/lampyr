@@ -188,6 +188,19 @@ class ProviderTests(unittest.TestCase):
         bindings = provider.INGRESS.bindings(self.request["config"])
         self.assertTrue(bindings["ingressDnsEnabled"])
 
+    def test_null_zone_explicitly_disables_managed_azure_dns(self):
+        self.request["config"].update({
+            "domain": "localhost",
+            "ingress": {
+                "azureDnsZoneResourceId": None,
+                "tls": {"mode": "selfSigned"},
+            },
+        })
+        with patch.object(provider, "apply", return_value={}) as apply:
+            self.assertEqual(provider.invoke(self.request)["status"], "ok")
+        apply.assert_called_once()
+        self.assertFalse(provider.INGRESS.bindings(self.request["config"])["ingressDnsEnabled"])
+
     def test_managed_ingress_rejects_customer_address_selection(self):
         zone = (
             f"/subscriptions/{PRINCIPAL}/resourceGroups/customer-dns/"
@@ -315,6 +328,93 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(len(writes), 2)
         self.assertTrue(all("If-None-Match=*" in call for call in writes))
         self.assertTrue(all("%2A" in call[call.index("--url") + 1] for call in writes))
+
+    def test_existing_dns_records_use_etags_and_reject_changed_owners(self):
+        zone = (
+            f"/subscriptions/{PRINCIPAL}/resourceGroups/customer-dns/"
+            "providers/Microsoft.Network/dnsZones/example.com"
+        )
+        inventory = {
+            "publicIpAddress": "203.0.113.10",
+            "dnsZoneId": zone,
+            "dnsRecordSetIds": [zone + "/A/*.apps"],
+        }
+
+        def owned(*args, **kwargs):
+            if args[:5] == ("network", "dns", "record-set", "a", "show"):
+                return {"etag": "record-version", "metadata": {provider.OWNER_TAG: OWNER}}
+            if args[0] == "rest":
+                return json.loads(args[args.index("--body") + 1])
+            raise AssertionError(args)
+
+        with patch.object(provider, "az", side_effect=owned) as az:
+            provider.INGRESS.reconcile_records(
+                self.request, inventory, provider.az, provider.ProviderError,
+            )
+        write = next(call.args for call in az.call_args_list if call.args[0] == "rest")
+        self.assertIn("If-Match=record-version", write)
+
+        with patch.object(provider, "az", return_value={
+            "etag": "customer-version",
+            "metadata": {provider.OWNER_TAG: "customer"},
+        }) as az:
+            with self.assertRaises(provider.ProviderError) as error:
+                provider.INGRESS.reconcile_records(
+                    self.request, inventory, provider.az, provider.ProviderError,
+                )
+        self.assertEqual(error.exception.code, "not-owned")
+        self.assertFalse(any(call.args[0] == "rest" for call in az.call_args_list))
+
+        def changed_concurrently(*args, **kwargs):
+            if args[:5] == ("network", "dns", "record-set", "a", "show"):
+                return {"etag": "record-version", "metadata": {provider.OWNER_TAG: OWNER}}
+            if args[0] == "rest":
+                raise provider.ProviderError(
+                    "azure-command", "PreconditionFailed: record changed",
+                )
+            raise AssertionError(args)
+
+        with patch.object(provider, "az", side_effect=changed_concurrently):
+            with self.assertRaises(provider.ProviderError) as error:
+                provider.INGRESS.reconcile_records(
+                    self.request, inventory, provider.az, provider.ProviderError,
+                )
+        self.assertEqual(error.exception.code, "operation-conflict")
+
+    def test_dns_precondition_failure_does_not_advance_ingress_inventory(self):
+        self.saved["phase"] = "deploying"
+        previous = [{"dnsZoneId": "previous"}]
+        self.saved["managedIngress"] = copy.deepcopy(previous)
+        remote = {
+            "properties": {
+                "provisioningState": "Succeeded",
+                "parameters": {"lampyrSourceDigest": {"value": "digest"}},
+            },
+        }
+        result = {
+            name: self.parameters[name]
+            for name in ("installationId", "tenantId", "subscriptionId", "clusterName")
+        }
+        result["ingress"] = {"dnsZoneId": "current"}
+        current = {"tags": {provider.OWNER_TAG: OWNER}, "provisioningState": "Succeeded"}
+        conflict = provider.ProviderError(
+            "operation-conflict", "Azure DNS record changed concurrently",
+        )
+        with patch.object(provider, "runtime_manifests", return_value={}), \
+             patch.object(provider, "settings", return_value=(self.parameters, self.saved)), \
+             patch.object(provider, "source_digest", return_value="digest"), \
+             patch.object(provider, "cluster", return_value=current), \
+             patch.object(provider, "deployment", return_value=remote), \
+             patch.object(provider, "wait_deployment", return_value=result), \
+             patch.object(provider, "validate_outputs", return_value=result), \
+             patch.object(provider.INGRESS, "reconcile_records", side_effect=conflict), \
+             patch.object(provider.INGRESS, "record_transition") as transition, \
+             patch.object(provider, "save"):
+            with self.assertRaises(provider.ProviderError) as error:
+                provider.apply(self.request)
+        self.assertEqual(error.exception.code, "operation-conflict")
+        transition.assert_not_called()
+        self.assertEqual(self.saved["managedIngress"], previous)
 
     def test_ordered_event_grid_image_setting_is_rejected(self):
         self.request["config"]["eventGridImages"] = [
