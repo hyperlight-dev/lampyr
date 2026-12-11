@@ -877,7 +877,7 @@ func TestReusePoolRejectsOverflowWithoutChangingQueueOrLeakingHolds(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	var finishes []func(slotOutcome)
+	var finishes []func(LeaseOutcome)
 	for range 2 {
 		_, finish, err := router.acquire(t.Context(), t.Context(), revision.Namespace, revision.Revision, policy, nil)
 		if err != nil {
@@ -899,7 +899,7 @@ func TestReusePoolRejectsOverflowWithoutChangingQueueOrLeakingHolds(t *testing.T
 		pool.waiters = nil
 		pool.mu.Unlock()
 		for _, finish := range finishes {
-			finish(slotDestroy)
+			finish(LeaseDestroySlot)
 		}
 	}()
 	beforeHolds, beforeDrops := home.holds.Load(), home.drops.Load()
@@ -960,7 +960,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	var initial sync.Once
-	defer initial.Do(func() { finish(slotOK) })
+	defer initial.Do(func() { finish(LeaseOK) })
 	pool := router.pools[revision.Namespace+"/"+revision.Revision]
 	type result struct {
 		index int
@@ -981,7 +981,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 			if err != nil {
 				return
 			}
-			defer finish(slotOK)
+			defer finish(LeaseOK)
 			select {
 			case <-release[i]:
 			case <-ctx.Done():
@@ -1000,7 +1000,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	initial.Do(func() { finish(slotOK) })
+	initial.Do(func() { finish(LeaseOK) })
 	for want := range release {
 		select {
 		case got := <-acquired:

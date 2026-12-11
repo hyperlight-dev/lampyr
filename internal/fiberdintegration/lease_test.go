@@ -172,14 +172,44 @@ func TestLeaseLifecycleAndCachedReuseMetrics(t *testing.T) {
 	}
 }
 
+func TestRevisionsReturnsIndependentConcurrencyPointers(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionReuse)
+	key := revision.Namespace + "/" + revision.Revision
+	concurrency := int64(0)
+	target := 70.0
+	router.mu.Lock()
+	configured := router.revisions[key]
+	configured.ContainerConcurrency = &concurrency
+	configured.TargetConcurrency = &target
+	router.revisions[key] = configured
+	router.mu.Unlock()
+
+	snapshot := router.Revisions()
+	*snapshot[key].ContainerConcurrency = 4
+	*snapshot[key].TargetConcurrency = 2
+
+	router.mu.RLock()
+	live := router.revisions[key]
+	router.mu.RUnlock()
+	if *live.ContainerConcurrency != 0 || *live.TargetConcurrency != 70 {
+		t.Fatalf(
+			"mutating snapshot changed live route: containerConcurrency=%d targetConcurrency=%v",
+			*live.ContainerConcurrency,
+			*live.TargetConcurrency,
+		)
+	}
+}
+
 func TestLeaseMultiConcurrentCoalescing(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	router.CacheReuseEndpoints = true
 	poolKey := revision.Namespace + "/" + revision.Revision
 	zero := int64(0)
+	target := 8.0
 	router.mu.Lock()
 	rev := router.revisions[poolKey]
 	rev.ContainerConcurrency = &zero
+	rev.TargetConcurrency = &target
 	router.revisions[poolKey] = rev
 	router.mu.Unlock()
 
@@ -559,4 +589,3 @@ func TestLeaseReverifyPostFinishStageAndServerSpanKind(t *testing.T) {
 		t.Fatalf("requests_in_flight{stage=acquire} after Finish = %v, want 0", got)
 	}
 }
-

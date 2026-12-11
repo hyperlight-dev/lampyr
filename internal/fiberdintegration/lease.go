@@ -414,6 +414,10 @@ func (router *Router) Revisions() map[string]RevisionRoute {
 			cc := *v.ContainerConcurrency
 			v.ContainerConcurrency = &cc
 		}
+		if v.TargetConcurrency != nil {
+			target := *v.TargetConcurrency
+			v.TargetConcurrency = &target
+		}
 		out[k] = v
 	}
 	return out
@@ -617,7 +621,7 @@ func (router *Router) beginAcquisition(
 		attribute.String("lampyr.revision", revision.Revision),
 		attribute.String("lampyr.execution.mode", execution.Mode),
 	)
-	allowConcurrent := revision.SlotConcurrency(execution) > 1
+	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
 	fiber, finish, reverify, err := router.acquireSlot(
 		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry, recordReuseCache,
