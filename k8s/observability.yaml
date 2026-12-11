@@ -106,6 +106,44 @@ data:
             target_label: pod
           - source_labels: [__meta_kubernetes_namespace]
             target_label: kubernetes_namespace
+      - job_name: lampyr-helper
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [default]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_lampyr_dev_home]
+            regex: "true"
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_phase]
+            regex: Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_init]
+            regex: "false"
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_name]
+            regex: fiberd
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_container_port_number]
+            regex: "8484|"
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: (.+)
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: ([^:]+)
+            target_label: __address__
+            replacement: $1:9090
+          - source_labels: [__meta_kubernetes_pod_ip]
+            regex: (.+:.+)
+            target_label: __address__
+            replacement: "[$1]:9090"
+          - source_labels: [__meta_kubernetes_namespace]
+            target_label: namespace
+          - source_labels: [__meta_kubernetes_pod_label_serving_knative_dev_revision]
+            target_label: revision
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
       - job_name: kube-state-metrics
         static_configs:
           - targets: [kube-state-metrics.lampyr-observability.svc.cluster.local:8080]
@@ -666,6 +704,31 @@ spec:
   podSelector:
     matchLabels:
       app: fiber-router
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: lampyr-observability
+          podSelector:
+            matchLabels:
+              app: prometheus
+      ports:
+        - protocol: TCP
+          port: 9090
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: lampyr-observability-scrape-homes
+  namespace: default
+  labels:
+    app.kubernetes.io/part-of: lampyr-observability
+spec:
+  podSelector:
+    matchLabels:
+      lampyr.dev/home: "true"
   policyTypes:
     - Ingress
   ingress:

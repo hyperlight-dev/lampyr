@@ -69,7 +69,9 @@ func TestLocalDashboardSharesRemoteRouterPanelsAndLayout(t *testing.T) {
 		assertSameJSON(variable, local.Spec.Variables[index])
 	}
 	for key, panel := range remote.Spec.Panels {
-		clusterOnly := bytes.Contains(panel, []byte("kube_")) || bytes.Contains(panel, []byte("container_"))
+		clusterOnly := bytes.Contains(panel, []byte("kube_")) ||
+			bytes.Contains(panel, []byte("container_")) ||
+			bytes.Contains(panel, []byte("lampyr_helper_"))
 		localPanel, exists := local.Spec.Panels[key]
 		if clusterOnly {
 			if exists {
