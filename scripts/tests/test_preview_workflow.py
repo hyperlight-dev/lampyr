@@ -24,6 +24,7 @@ CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
 DEPENDABOT = ROOT / ".github/dependabot.yml"
 PUBLISH_SCRIPT = ROOT / "scripts/publish-preview-release.sh"
 KIND_INTEGRATION = ROOT / "scripts/test-kind-integration.sh"
+EXISTING_KIND_INTEGRATION = ROOT / "scripts/test-existing-kind-integration.sh"
 VERSION_SCRIPT = ROOT / "scripts/publish-version-release.sh"
 TOOLCHAIN = ROOT / "cli/rust-toolchain.toml"
 CLI_JUSTFILE = ROOT / "cli/Justfile"
@@ -654,6 +655,22 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
             script.index('\ncd "$project"\n'),
             script.index('PATH="$project/docker-only-bin" "$repo_root/build/ly" cluster install'),
         )
+
+    def test_kind_tls_uses_knative_exact_service_certificates(self):
+        script = KIND_INTEGRATION.read_text(encoding="utf-8")
+        self.assertIn(
+            '--for=condition=Ready clusterissuer/lampyr-self-signed',
+            script,
+        )
+        self.assertIn("configmap/config-certmanager", script)
+        self.assertIn("wait_for_exact_certificate", script)
+        self.assertNotIn("lampyr-kourier-tls", script)
+        self.assertNotIn('mode:"existingSecret"', script)
+
+    def test_existing_kind_waits_for_the_service_certificate(self):
+        script = EXISTING_KIND_INTEGRATION.read_text(encoding="utf-8")
+        self.assertIn("certificates.cert-manager.io", script)
+        self.assertIn('.type == "Ready" and .status == "True"', script)
 
     def test_new_developer_timeout_leaves_diagnostic_headroom(self):
         job = self.ci["jobs"]["new-developer-workflow"]
