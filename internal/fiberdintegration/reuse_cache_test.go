@@ -1923,9 +1923,11 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 	router.CacheReuseEndpoints = true
 	poolKey := revision.Namespace + "/" + revision.Revision
 	zero := int64(0)
+	target := 8.0
 	router.mu.Lock()
 	rev := router.revisions[poolKey]
 	rev.ContainerConcurrency = &zero
+	rev.TargetConcurrency = &target
 	router.revisions[poolKey] = rev
 	router.mu.Unlock()
 
@@ -1953,7 +1955,7 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 2, Client: home},
 	}
 
-	const concurrency = 16
+	const concurrency = 17
 	var inWave1, inWave2 atomic.Int32
 	allInWave1 := make(chan struct{})
 	releaseWave1 := make(chan struct{})
@@ -1975,8 +1977,8 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 		fmt.Fprint(w, "ok")
 	})
 
-	// Wave 1: 16 concurrent cold requests across MaxFibers=2 (8 seats per Fiber)
-	// must coalesce onto 2 Fibers and issue only 2 Clone(CREATE) RPCs total.
+	// Wave 1: target 8 starts a second Fiber, but it is soft: the 17th
+	// concurrent request still runs once MaxFibers=2 is reached.
 	var wg1 sync.WaitGroup
 	errs1 := make(chan int, concurrency)
 	for range concurrency {
@@ -2022,7 +2024,7 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 	}
 	if busy := testutil.ToFloat64(fibersBusy.WithLabelValues(revision.Namespace, revision.Revision)); busy != 2 {
 		close(releaseWave1)
-		t.Fatalf("fibers_busy during 16 concurrent requests on 2 Fibers = %v, want 2", busy)
+		t.Fatalf("fibers_busy during 17 concurrent requests on 2 Fibers = %v, want 2", busy)
 	}
 	close(releaseWave1)
 	wg1.Wait()
@@ -2037,7 +2039,7 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 		t.Fatalf("fibers_busy after wave 1 drained = %v, want 0", busy)
 	}
 
-	// Wave 2: 16 concurrent warm requests reuse the 16 keep-alive sockets with 0 Clones.
+	// Wave 2: 17 concurrent warm requests reuse both Fibers with 0 Clones.
 	var wg2 sync.WaitGroup
 	errs2 := make(chan int, concurrency)
 	for range concurrency {
@@ -2064,6 +2066,80 @@ func TestMultiConcurrentReuseCoalescesColdAndWarmWavesOntoSharedSlots(t *testing
 	if got := baseHome.clones.Load(); got != 2 {
 		t.Fatalf("warm wave issued extra Clone RPCs: total = %d, want 2", got)
 	}
+}
+
+func TestFractionalSoftTargetUsesPoolAverage(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	poolKey := revision.Namespace + "/" + revision.Revision
+	zero := int64(0)
+	target := 2.8
+	router.mu.Lock()
+	rev := router.revisions[poolKey]
+	rev.ContainerConcurrency = &zero
+	rev.TargetConcurrency = &target
+	router.revisions[poolKey] = rev
+	router.mu.Unlock()
+
+	baseHome := &watchedCountingHome{
+		countingCloneHome: &countingCloneHome{FiberClient: client},
+		status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+		live:              true,
+	}
+	releaseClones := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseClones) }) }
+	defer release()
+	var entered atomic.Int32
+	home := &gatedCloneHome{
+		watchedCountingHome: baseHome,
+		onClone: func(ctx context.Context) {
+			entered.Add(1)
+			select {
+			case <-releaseClones:
+			case <-ctx.Done():
+			}
+		},
+	}
+	router.homes = &switchableResolver{
+		current: HomeGrant{UID: "grant-1", Token: "token", MaxFibers: 3, Client: home},
+	}
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, revisionRequest(http.MethodGet, "/", revision))
+			if rec.Code != http.StatusOK {
+				t.Errorf("request status = %d, want 200", rec.Code)
+			}
+		})
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		router.mu.RLock()
+		pool := router.pools[poolKey]
+		router.mu.RUnlock()
+		active := 0
+		if pool != nil {
+			pool.mu.Lock()
+			for _, slot := range pool.slots {
+				active += slot.active
+			}
+			pool.mu.Unlock()
+		}
+		if active == 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d/5 requests acquired seats", active)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := entered.Load(); got != 2 {
+		t.Fatalf("five requests at target 2.8 started %d Fibers, want 2", got)
+	}
+	release()
+	wg.Wait()
 }
 
 func TestMultiConcurrentReverifyAndLeaderCancelSingleFlight(t *testing.T) {
@@ -2972,7 +3048,3 @@ func TestSharedFlightBackpressureAfterInitiatorCancelsWakesCrossHomeWaiter(t *te
 		t.Fatal(err)
 	}
 }
-
-
-
-

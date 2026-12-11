@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,9 +40,12 @@ import (
 	"knative.dev/pkg/controller"
 	dynamicclient "knative.dev/pkg/injection/clients/dynamicclient"
 	"knative.dev/pkg/kmap"
+	"knative.dev/pkg/logging"
 	"knative.dev/pkg/reconciler"
 	"knative.dev/serving/pkg/apis/autoscaling"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
+	asconfig "knative.dev/serving/pkg/autoscaler/config"
+	"knative.dev/serving/pkg/autoscaler/config/autoscalerconfig"
 	revisioninformer "knative.dev/serving/pkg/client/injection/informers/serving/v1/revision"
 	revisionreconciler "knative.dev/serving/pkg/client/injection/reconciler/serving/v1/revision"
 )
@@ -108,7 +112,36 @@ type Reconciler struct {
 	router  string
 }
 
-func NewController(ctx context.Context, _ configmap.Watcher) *controller.Impl {
+type autoscalerConfigKey struct{}
+
+var defaultAutoscalerConfig = func() *autoscalerconfig.Config {
+	config, err := asconfig.NewConfigFromMap(nil)
+	if err != nil {
+		panic(err)
+	}
+	return config
+}()
+
+type autoscalerStore struct {
+	*configmap.UntypedStore
+}
+
+func (store *autoscalerStore) ToContext(ctx context.Context) context.Context {
+	config, _ := store.UntypedLoad(asconfig.ConfigName).(*autoscalerconfig.Config)
+	if config == nil {
+		config = defaultAutoscalerConfig
+	}
+	return context.WithValue(ctx, autoscalerConfigKey{}, config.DeepCopy())
+}
+
+func autoscalerConfigFromContext(ctx context.Context) *autoscalerconfig.Config {
+	if config, ok := ctx.Value(autoscalerConfigKey{}).(*autoscalerconfig.Config); ok && config != nil {
+		return config
+	}
+	return defaultAutoscalerConfig
+}
+
+func NewController(ctx context.Context, watcher configmap.Watcher) *controller.Impl {
 	revisionInformer := revisioninformer.Get(ctx)
 	r := &Reconciler{
 		kube:    client.Get(ctx),
@@ -116,8 +149,19 @@ func NewController(ctx context.Context, _ configmap.Watcher) *controller.Impl {
 		http:    http.DefaultClient,
 		router:  routerReadyURL,
 	}
-	impl := revisionreconciler.NewImpl(ctx, r, func(*controller.Impl) controller.Options {
-		return controller.Options{AgentName: controllerAgentName}
+	impl := revisionreconciler.NewImpl(ctx, r, func(impl *controller.Impl) controller.Options {
+		store := &autoscalerStore{configmap.NewUntypedStore(
+			"lampyr autoscaler",
+			logging.FromContext(ctx).Named("config-store"),
+			configmap.Constructors{
+				asconfig.ConfigName: asconfig.NewConfigFromConfigMap,
+			},
+			func(string, interface{}) {
+				impl.GlobalResync(revisionInformer.Informer())
+			},
+		)}
+		store.WatchConfigs(watcher)
+		return controller.Options{AgentName: controllerAgentName, ConfigStore: store}
 	})
 	r.impl = impl
 	revisionInformer.Informer().AddEventHandler(controller.HandleAll(impl.Enqueue))
@@ -126,7 +170,7 @@ func NewController(ctx context.Context, _ configmap.Watcher) *controller.Impl {
 
 func (r *Reconciler) ReconcileKind(ctx context.Context, revision *servingv1.Revision) reconciler.Event {
 	revision.Status.InitializeConditions()
-	spec, err := validateRevision(revision)
+	spec, err := validateRevisionWithConfig(revision, autoscalerConfigFromContext(ctx))
 	if err != nil {
 		revision.Status.MarkResourcesAvailableFalse("UnsupportedRevision", err.Error())
 		revision.Status.MarkContainerHealthyFalse("UnsupportedRevision", err.Error())
@@ -326,18 +370,57 @@ func deploymentRolledOut(deployment *appsv1.Deployment) bool {
 }
 
 type revisionSpec struct {
-	container      corev1.Container
-	containerImage string
-	template       name.Digest
-	protocol       networking.ProtocolType
-	concurrency    int64
-	maxFibers      int64
-	memory         string
-	execution      project.ExecutionPolicy
-	timeout        time.Duration
+	container         corev1.Container
+	containerImage    string
+	template          name.Digest
+	protocol          networking.ProtocolType
+	concurrency       int64
+	concurrencyTarget float64
+	maxFibers         int64
+	memory            string
+	execution         project.ExecutionPolicy
+	timeout           time.Duration
+}
+
+func resolveConcurrencyTarget(
+	annotations map[string]string,
+	concurrency int64,
+	config *autoscalerconfig.Config,
+) (float64, error) {
+	total := config.ContainerConcurrencyTargetDefault
+	if concurrency != 0 {
+		total = float64(concurrency)
+	}
+	if key, value, ok := autoscaling.TargetAnnotation.Get(annotations); ok {
+		target, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(target) || math.IsInf(target, 0) || target < autoscaling.TargetMin {
+			return 0, fmt.Errorf("%s must be at least %g", key, autoscaling.TargetMin)
+		}
+		total = target
+		if concurrency != 0 {
+			total = min(total, float64(concurrency))
+		}
+	}
+	utilization := config.ContainerConcurrencyTargetFraction
+	if key, value, ok := autoscaling.TargetUtilizationPercentageAnnotation.Get(annotations); ok {
+		percentage, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(percentage) || math.IsInf(percentage, 0) ||
+			percentage < 1 || percentage > 100 {
+			return 0, fmt.Errorf("%s must be in 1..100", key)
+		}
+		utilization = percentage / 100
+	}
+	return math.Max(autoscaling.TargetMin, total*utilization), nil
 }
 
 func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
+	return validateRevisionWithConfig(revision, defaultAutoscalerConfig)
+}
+
+func validateRevisionWithConfig(
+	revision *servingv1.Revision,
+	autoscalerConfig *autoscalerconfig.Config,
+) (revisionSpec, error) {
 	if revision.Namespace != "default" {
 		return revisionSpec{}, fmt.Errorf("Lampyr currently supports Knative Revisions only in namespace default")
 	}
@@ -396,7 +479,8 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 	if class := revision.Annotations[autoscaling.ClassAnnotationKey]; class != "" {
 		return revisionSpec{}, fmt.Errorf("autoscaler class %q is not supported", class)
 	}
-	if metric := revision.Annotations[autoscaling.MetricAnnotationKey]; metric != "" {
+	if metric := revision.Annotations[autoscaling.MetricAnnotationKey]; metric != "" &&
+		metric != autoscaling.Concurrency {
 		return revisionSpec{}, fmt.Errorf("autoscaling metric %q is not supported", metric)
 	}
 	minScale, _, err := scale(revision.Annotations, autoscaling.MinScaleAnnotation, 0)
@@ -435,8 +519,13 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 	if effective.Mode == project.ExecutionFresh && concurrency != 1 {
 		return revisionSpec{}, fmt.Errorf("containerConcurrency must be 1")
 	}
-	if concurrency > 32 {
-		return revisionSpec{}, fmt.Errorf("containerConcurrency must not exceed 32")
+	concurrencyTarget, err := resolveConcurrencyTarget(
+		revision.Annotations,
+		concurrency,
+		autoscalerConfig,
+	)
+	if err != nil {
+		return revisionSpec{}, err
 	}
 	timeoutSeconds := int64(300)
 	if revision.Spec.TimeoutSeconds != nil {
@@ -450,15 +539,16 @@ func validateRevision(revision *servingv1.Revision) (revisionSpec, error) {
 		memory = strconv.FormatInt(quantity.Value(), 10)
 	}
 	return revisionSpec{
-		container:      container,
-		containerImage: container.Image,
-		template:       template,
-		protocol:       revision.GetProtocol(),
-		concurrency:    concurrency,
-		maxFibers:      maxScale,
-		memory:         memory,
-		execution:      effective,
-		timeout:        time.Duration(timeoutSeconds) * time.Second,
+		container:         container,
+		containerImage:    container.Image,
+		template:          template,
+		protocol:          revision.GetProtocol(),
+		concurrency:       concurrency,
+		concurrencyTarget: concurrencyTarget,
+		maxFibers:         maxScale,
+		memory:            memory,
+		execution:         effective,
+		timeout:           time.Duration(timeoutSeconds) * time.Second,
 	}, nil
 }
 
@@ -908,11 +998,47 @@ func (r *Reconciler) publishRevision(
 	spec revisionSpec,
 ) (string, error) {
 	var concurrency *int64
+	var concurrencyTarget *float64
 	if spec.execution.Mode == project.ExecutionReuse && spec.concurrency != 1 {
 		c := spec.concurrency
 		concurrency = &c
+		target := spec.concurrencyTarget
+		if target < autoscaling.TargetMin {
+			var err error
+			target, err = resolveConcurrencyTarget(
+				revision.Annotations,
+				spec.concurrency,
+				defaultAutoscalerConfig,
+			)
+			if err != nil {
+				return "", err
+			}
+		}
+		concurrencyTarget = &target
 	}
 	document, err := json.Marshal(struct {
+		Kind                 string                  `json:"kind"`
+		Namespace            string                  `json:"namespace"`
+		Revision             string                  `json:"revision"`
+		Execution            project.ExecutionPolicy `json:"execution"`
+		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
+		Timeout              string                  `json:"timeout"`
+		Routed               bool                    `json:"routed"`
+	}{
+		Kind:                 "revision",
+		Namespace:            revision.Namespace,
+		Revision:             revision.Name,
+		Execution:            spec.execution,
+		ContainerConcurrency: concurrency,
+		TargetConcurrency:    concurrencyTarget,
+		Timeout:              spec.timeout.String(),
+		Routed:               revision.GetRoutingState() == servingv1.RoutingStateActive,
+	})
+	if err != nil {
+		return "", err
+	}
+	versionDocument, err := json.Marshal(struct {
 		Kind                 string                  `json:"kind"`
 		Namespace            string                  `json:"namespace"`
 		Revision             string                  `json:"revision"`
@@ -932,7 +1058,7 @@ func (r *Reconciler) publishRevision(
 	if err != nil {
 		return "", err
 	}
-	version := fmt.Sprintf("sha256:%x", sha256.Sum256(document))
+	version := fmt.Sprintf("sha256:%x", sha256.Sum256(versionDocument))
 	configMaps := r.kube.CoreV1().ConfigMaps(systemNamespace)
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		config, err := configMaps.Get(ctx, "lampyr-routes", metav1.GetOptions{})

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -71,11 +72,11 @@ func tokenDigest(token []byte) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(token))
 }
 
-// DefaultReuseSlotConcurrency is the concurrent HTTP request cap per warm
-// reuse Fiber when containerConcurrency is 0 (unlimited in Knative).
 const (
-	DefaultReuseSlotConcurrency = 8
-	MaxReuseSlotConcurrency     = 32
+	defaultReuseConcurrencyTarget = 70.0
+	defaultTargetUtilization      = 0.7
+	maxIdleConnectionsPerFiber    = 2048
+	minimumConcurrencyTarget      = 0.01
 )
 
 type RevisionRoute struct {
@@ -84,12 +85,15 @@ type RevisionRoute struct {
 	Revision             string                  `json:"revision"`
 	Execution            project.ExecutionPolicy `json:"execution"`
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+	TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
 	Timeout              string                  `json:"timeout"`
 	Routed               bool                    `json:"routed"`
 }
 
 func (revision RevisionRoute) Version() string {
-	data, _ := json.Marshal(revision)
+	compatible := revision
+	compatible.TargetConcurrency = nil
+	data, _ := json.Marshal(compatible)
 	return tokenDigest(data)
 }
 
@@ -105,11 +109,17 @@ func (revision RevisionRoute) Validate() error {
 	}
 	if revision.ContainerConcurrency != nil {
 		cc := *revision.ContainerConcurrency
-		if cc < 0 || cc > MaxReuseSlotConcurrency {
-			return fmt.Errorf("Revision route containerConcurrency must be in 0..%d", MaxReuseSlotConcurrency)
+		if cc < 0 {
+			return fmt.Errorf("Revision route containerConcurrency must be non-negative")
 		}
 		if effective.Mode == project.ExecutionFresh && cc != 1 {
 			return fmt.Errorf("Revision route containerConcurrency must be 1 for fresh execution")
+		}
+	}
+	if revision.TargetConcurrency != nil {
+		target := *revision.TargetConcurrency
+		if math.IsNaN(target) || math.IsInf(target, 0) || target < minimumConcurrencyTarget {
+			return fmt.Errorf("Revision route targetConcurrency must be at least %g", minimumConcurrencyTarget)
 		}
 	}
 	timeout, err := time.ParseDuration(revision.Timeout)
@@ -119,22 +129,34 @@ func (revision RevisionRoute) Validate() error {
 	return nil
 }
 
-// SlotConcurrency returns the maximum concurrent active requests per Fiber
-// slot for this Revision. Fresh execution always isolates 1 request per Fiber;
-// reuse defaults to 1 when ContainerConcurrency is unset,
-// DefaultReuseSlotConcurrency when 0, or min(ContainerConcurrency, 32).
-func (revision RevisionRoute) SlotConcurrency(execution project.ExecutionPolicy) int {
+// SlotConcurrency returns the hard per-Fiber request limit. Zero means
+// unlimited, matching Knative containerConcurrency.
+func (revision RevisionRoute) SlotConcurrency(execution project.ExecutionPolicy) int64 {
 	if execution.Mode != project.ExecutionReuse || revision.ContainerConcurrency == nil {
 		return 1
 	}
-	c := *revision.ContainerConcurrency
-	if c == 0 {
-		return DefaultReuseSlotConcurrency
-	}
-	if c < 1 {
+	return max(*revision.ContainerConcurrency, 0)
+}
+
+// SlotTarget returns the soft concurrency target at which another Fiber should
+// be started. New routes carry Knative's resolved target; older routes derive
+// its default 70% utilization from containerConcurrency.
+func (revision RevisionRoute) SlotTarget(execution project.ExecutionPolicy) float64 {
+	if execution.Mode != project.ExecutionReuse || revision.ContainerConcurrency == nil {
 		return 1
 	}
-	return int(min(c, MaxReuseSlotConcurrency))
+	hardLimit := *revision.ContainerConcurrency
+	if revision.TargetConcurrency != nil {
+		target := max(*revision.TargetConcurrency, minimumConcurrencyTarget)
+		if hardLimit != 0 {
+			target = min(target, float64(hardLimit))
+		}
+		return target
+	}
+	if hardLimit == 0 {
+		return defaultReuseConcurrencyTarget
+	}
+	return max(float64(hardLimit)*defaultTargetUtilization, minimumConcurrencyTarget)
 }
 
 type FiberClient interface {
@@ -225,10 +247,32 @@ type routerPool struct {
 	waiters             []*slotWaiter
 	minWatchSeq         map[watchSeqKey]uint64
 	busy                int
-	slotCap             int
+	slotCap             int64
+	slotTarget          float64
 	idle                time.Duration
 	limit               int
 	closed              bool
+}
+
+func slotHasCapacity(active int, limit int64) bool {
+	return limit == 0 || int64(active) < limit
+}
+
+func slotCanHandoff(active int, limit int64) bool {
+	return limit == 0 || int64(active) <= limit
+}
+
+func (pool *routerPool) wouldExceedTargetLocked(target float64) bool {
+	active := 1
+	slots := 0
+	for _, slot := range pool.slots {
+		if slot.dead {
+			continue
+		}
+		active += slot.active
+		slots++
+	}
+	return slots > 0 && float64(active) > target*float64(slots)
 }
 
 func (pool *routerPool) syncBusyLocked() int {
@@ -474,7 +518,7 @@ func newHTTP1Transport() http.RoundTripper {
 	transport.Proxy = nil
 	transport.DialContext = newCachedSafeDialer()
 	transport.MaxIdleConns = 2048
-	transport.MaxIdleConnsPerHost = MaxReuseSlotConcurrency
+	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerFiber
 	transport.IdleConnTimeout = 90 * time.Second
 	return transport
 }
@@ -598,7 +642,7 @@ func newH2CTransport() http.RoundTripper {
 	transport.Proxy = nil
 	transport.DialContext = newCachedSafeDialer()
 	transport.MaxIdleConns = 2048
-	transport.MaxIdleConnsPerHost = MaxReuseSlotConcurrency
+	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerFiber
 	transport.IdleConnTimeout = 90 * time.Second
 	transport.Protocols = new(http.Protocols)
 	transport.Protocols.SetUnencryptedHTTP2(true)
@@ -700,7 +744,8 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 	retain := map[string]bool{}
 	routed := map[string]bool{}
 	idle := map[string]time.Duration{}
-	slotCaps := map[string]int{}
+	slotCaps := map[string]int64{}
+	slotTargets := map[string]float64{}
 	for key, revision := range revisions {
 		if revision.Routed {
 			retain[key] = true
@@ -708,6 +753,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 			execution, _ := (project.Manifest{Execution: &revision.Execution}).EffectiveExecution()
 			idle[key], _ = time.ParseDuration(execution.IdleTimeout)
 			slotCaps[key] = revision.SlotConcurrency(execution)
+			slotTargets[key] = revision.SlotTarget(execution)
 		}
 	}
 	router.mu.Lock()
@@ -733,7 +779,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 				reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(0)
 				reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(0)
 				pool.mu.Lock()
-				wasConcurrent := pool.slotCap > 1
+				wasConcurrent := pool.slotCap != 1
 				pool.mu.Unlock()
 				if wasConcurrent {
 					fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(0)
@@ -745,6 +791,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		pool.mu.Lock()
 		pool.idle = idle[key]
 		pool.slotCap = slotCaps[key]
+		pool.slotTarget = slotTargets[key]
 		pool.mu.Unlock()
 	}
 	router.mu.Unlock()
@@ -1205,7 +1252,7 @@ func (router *Router) cloneReuseSlot(
 	deadline time.Time,
 	whole bool,
 	waited bool,
-	slotCap int,
+	slotCap int64,
 	namespace, revision string,
 	grant HomeGrant,
 	pool *routerPool,
@@ -1221,7 +1268,7 @@ func (router *Router) cloneReuseSlot(
 		}
 	}
 	cloneParent := request
-	if slotCap > 1 {
+	if slotCap != 1 {
 		// Shared reuse slots may have concurrent followers waiting on ready;
 		// prevent one early-disconnecting caller from canceling their shared Clone.
 		cloneParent = context.Background()
@@ -1273,7 +1320,7 @@ func (router *Router) completeFlight(
 	pool *routerPool,
 	selected *routerSlot,
 	fl *cloneFlight,
-	slotCap int,
+	slotCap int64,
 	fallbackPrefix string,
 	fiber consumer.Fiber,
 	keep bool,
@@ -1291,7 +1338,7 @@ func (router *Router) completeFlight(
 	if err == nil && !selected.dead && !pool.closed && fiber.Endpoint != "" {
 		selected.proxying += fl.waiting
 		fl.promoted = true
-		for selected.active < slotCap {
+		for slotHasCapacity(selected.active, slotCap) {
 			wasIdle := selected.active == 0
 			w := pool.popWaiterLocked(selected, !wasIdle)
 			if w == nil {
@@ -1376,13 +1423,21 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		}
 	}
 	router.mu.Lock()
-	slotCap := 1
+	slotCap := int64(1)
+	slotTarget := 1.0
 	if rev, ok := router.revisions[poolKey]; ok {
 		slotCap = rev.SlotConcurrency(execution)
+		slotTarget = rev.SlotTarget(execution)
 	}
 	pool := router.pools[poolKey]
 	if pool == nil {
-		pool = &routerPool{namespace: namespace, revision: revision, idle: idle, slotCap: slotCap}
+		pool = &routerPool{
+			namespace:  namespace,
+			revision:   revision,
+			idle:       idle,
+			slotCap:    slotCap,
+			slotTarget: slotTarget,
+		}
 		router.pools[poolKey] = pool
 	}
 	router.mu.Unlock()
@@ -1403,6 +1458,7 @@ selectSlot:
 		}
 		pool.limit = grant.MaxFibers
 		pool.slotCap = slotCap
+		pool.slotTarget = slotTarget
 		for !pool.closed && len(pool.waiters) > 0 && len(pool.slots) < grant.MaxFibers {
 			head := pool.waiters[0]
 			pool.waiters = pool.waiters[1:]
@@ -1415,7 +1471,7 @@ selectSlot:
 		}
 		selected = nil
 		for _, slot := range pool.slots {
-			if slot.dead || slot.active >= slotCap {
+			if slot.dead || !slotHasCapacity(slot.active, slotCap) {
 				continue
 			}
 			if (slot.active > 0 || slot.flight != nil) && slot.client != grant.Client {
@@ -1427,8 +1483,11 @@ selectSlot:
 			}
 		}
 		if selected != nil {
-			selected.active++
-			break selectSlot
+			wouldExceedTarget := pool.wouldExceedTargetLocked(slotTarget)
+			if !wouldExceedTarget || len(pool.waiters) > 0 || len(pool.slots) >= grant.MaxFibers {
+				selected.active++
+				break selectSlot
+			}
 		}
 		if len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers {
 			selected = &routerSlot{
@@ -1438,7 +1497,7 @@ selectSlot:
 			pool.slots = append(pool.slots, selected)
 			break selectSlot
 		}
-		maxWaiters := max(grant.MaxFibers*slotCap*16, 1024)
+		maxWaiters := max(grant.MaxFibers*16, 1024)
 		if len(pool.waiters) >= maxWaiters || !time.Now().Before(deadline) {
 			pool.syncBusyLocked()
 			pool.mu.Unlock()
@@ -1604,7 +1663,7 @@ selectSlot:
 			(outcome == slotUpstreamFailed && !wasCached) {
 			selected.dead = true
 		}
-		if !selected.dead && selected.active <= slotCap {
+		if !selected.dead && slotCanHandoff(selected.active, slotCap) {
 			if waiter := pool.popWaiterLocked(selected, false); waiter != nil {
 				waiter.ch <- selected
 				pool.mu.Unlock()
@@ -1793,7 +1852,7 @@ selectSlot:
 						if reqCtx.Err() != nil {
 							return consumer.Fiber{}, true, reqCtx.Err()
 						}
-						return consumer.Fiber{}, hasLiveFiber || slotCap > 1, context.DeadlineExceeded
+						return consumer.Fiber{}, hasLiveFiber || slotCap != 1, context.DeadlineExceeded
 					}
 				}
 				if fl.promoted {
@@ -2027,7 +2086,7 @@ func (router *Router) observeReusePool(pool *routerPool) {
 		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(busySlots))
 		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - busySlots))
 		reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(float64(pool.limit))
-		if pool.slotCap > 1 {
+		if pool.slotCap != 1 {
 			activeFibers := 0
 			for _, slot := range pool.slots {
 				if slot.proxying > 0 && slot.fiber.ID != "" {
@@ -2219,7 +2278,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	onRetry := func(reason string) {
 		metrics.record(func() { cloneRetriesTotal.WithLabelValues(namespace, revision.Revision, reason).Inc() })
 	}
-	allowConcurrent := revision.SlotConcurrency(execution) > 1
+	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
 	fiber, finish, reverify, err := router.acquireSlot(
 		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry,

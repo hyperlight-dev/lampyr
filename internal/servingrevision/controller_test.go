@@ -1391,7 +1391,7 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 		}
 	}
 
-	for _, okCC := range []int64{0, 1, 8, 32} {
+	for _, okCC := range []int64{0, 1, 8, 32, 10_000} {
 		spec, err := validateRevision(makeRev(project.ExecutionReuse, okCC))
 		if err != nil {
 			t.Fatalf("validateRevision(reuse, cc=%d) unexpected error: %v", okCC, err)
@@ -1400,7 +1400,7 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 			t.Fatalf("spec.concurrency = %d, want %d", spec.concurrency, okCC)
 		}
 	}
-	for _, badCC := range []int64{-1, 33} {
+	for _, badCC := range []int64{-1} {
 		if _, err := validateRevision(makeRev(project.ExecutionReuse, badCC)); err == nil {
 			t.Fatalf("validateRevision(reuse, cc=%d) succeeded, want error", badCC)
 		}
@@ -1409,6 +1409,77 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 		if _, err := validateRevision(makeRev(project.ExecutionFresh, badFreshCC)); err == nil {
 			t.Fatalf("validateRevision(fresh, cc=%d) succeeded, want error", badFreshCC)
 		}
+	}
+	for _, test := range []struct {
+		name        string
+		concurrency int64
+		target      string
+		utilization string
+		want        float64
+	}{
+		{name: "unlimited defaults", concurrency: 0, want: 70},
+		{name: "unlimited explicit target", concurrency: 0, target: "200", want: 140},
+		{name: "finite defaults", concurrency: 10, want: 7},
+		{name: "target below hard limit", concurrency: 10, target: "4", want: 2.8},
+		{name: "custom utilization", concurrency: 10, utilization: "50", want: 5},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			revision := makeRev(project.ExecutionReuse, test.concurrency)
+			if test.target != "" {
+				revision.Annotations[autoscaling.TargetAnnotationKey] = test.target
+			}
+			if test.utilization != "" {
+				revision.Annotations[autoscaling.TargetUtilizationPercentageKey] = test.utilization
+			}
+			spec, err := validateRevision(revision)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if spec.concurrencyTarget != test.want {
+				t.Fatalf("concurrencyTarget = %v, want %v", spec.concurrencyTarget, test.want)
+			}
+		})
+	}
+	customConfig := defaultAutoscalerConfig.DeepCopy()
+	customConfig.ContainerConcurrencyTargetDefault = 200
+	customConfig.ContainerConcurrencyTargetFraction = 0.5
+	for _, test := range []struct {
+		concurrency int64
+		want        float64
+	}{
+		{concurrency: 0, want: 100},
+		{concurrency: 10, want: 5},
+	} {
+		spec, err := validateRevisionWithConfig(
+			makeRev(project.ExecutionReuse, test.concurrency),
+			customConfig,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spec.concurrencyTarget != test.want {
+			t.Fatalf(
+				"custom config concurrencyTarget(cc=%d) = %v, want %v",
+				test.concurrency,
+				spec.concurrencyTarget,
+				test.want,
+			)
+		}
+	}
+	for key, value := range map[string]string{
+		autoscaling.TargetAnnotationKey:            "0",
+		autoscaling.TargetUtilizationPercentageKey: "101",
+	} {
+		revision := makeRev(project.ExecutionReuse, 0)
+		revision.Annotations[key] = value
+		if _, err := validateRevision(revision); err == nil {
+			t.Fatalf("validateRevision with %s=%q succeeded, want error", key, value)
+		}
+	}
+	concurrencyMetric := makeRev(project.ExecutionReuse, 0)
+	concurrencyMetric.Annotations[autoscaling.MetricAnnotationKey] = autoscaling.Concurrency
+	if _, err := validateRevision(concurrencyMetric); err != nil {
+		t.Fatalf("validateRevision with concurrency metric: %v", err)
 	}
 
 	ctx := context.Background()
@@ -1422,7 +1493,8 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reconciler.publishRevision(ctx, rev, spec); err != nil {
+	version, err := reconciler.publishRevision(ctx, rev, spec)
+	if err != nil {
 		t.Fatal(err)
 	}
 	cm, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
@@ -1436,8 +1508,17 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 	if route.ContainerConcurrency == nil || *route.ContainerConcurrency != 0 {
 		t.Fatalf("published ContainerConcurrency = %v, want 0", route.ContainerConcurrency)
 	}
-	if got := route.SlotConcurrency(spec.execution); got != fiberdintegration.DefaultReuseSlotConcurrency {
-		t.Fatalf("SlotConcurrency = %d, want %d", got, fiberdintegration.DefaultReuseSlotConcurrency)
+	if route.TargetConcurrency == nil || *route.TargetConcurrency != 70 {
+		t.Fatalf("published TargetConcurrency = %v, want 70", route.TargetConcurrency)
+	}
+	if got := route.SlotConcurrency(spec.execution); got != 0 {
+		t.Fatalf("SlotConcurrency = %d, want unlimited (0)", got)
+	}
+	if got := route.SlotTarget(spec.execution); got != 70 {
+		t.Fatalf("SlotTarget = %v, want 70", got)
+	}
+	if route.Version() != version {
+		t.Fatalf("route.Version() = %s, want compatibility version %s", route.Version(), version)
 	}
 
 	// Legacy reuse Revisions with containerConcurrency=1 must omit the field so
@@ -1460,6 +1541,9 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 	if strings.Contains(raw1, "containerConcurrency") {
 		t.Fatalf("containerConcurrency=1 should be omitted for rolling-upgrade compatibility, got %s", raw1)
 	}
+	if strings.Contains(raw1, "targetConcurrency") {
+		t.Fatalf("containerConcurrency=1 target should be omitted for rolling-upgrade compatibility, got %s", raw1)
+	}
 	var route1 fiberdintegration.RevisionRoute
 	if err := json.Unmarshal([]byte(raw1), &route1); err != nil {
 		t.Fatal(err)
@@ -1468,4 +1552,3 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 		t.Fatalf("route1.Version() = %s, want %s", route1.Version(), ver1)
 	}
 }
-
