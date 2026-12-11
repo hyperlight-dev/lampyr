@@ -308,6 +308,7 @@ type Router struct {
 	generations    map[string]uint64
 	nextGeneration uint64
 	pools          map[string]*routerPool
+	drainingPools  map[string]map[*routerPool]struct{}
 	// releases are the requests holding or acquiring a fiber and the slot
 	// releases running in the background, which Close waits for before
 	// closing the homes' connections, so every fiber is released. They join
@@ -526,10 +527,11 @@ func newHTTP1Transport() http.RoundTripper {
 func NewRouter(homes HomeResolver, routesDir string) (*Router, error) {
 	router := &Router{
 		homes: homes, routesDir: routesDir,
-		revisions:   make(map[string]RevisionRoute),
-		generations: make(map[string]uint64),
-		pools:       make(map[string]*routerPool),
-		transport:   tracedTransport(newHTTP1Transport()),
+		revisions:     make(map[string]RevisionRoute),
+		generations:   make(map[string]uint64),
+		pools:         make(map[string]*routerPool),
+		drainingPools: make(map[string]map[*routerPool]struct{}),
+		transport:     tracedTransport(newHTTP1Transport()),
 		h2cTransport: tracedTransport(
 			newH2CTransport(),
 			otelhttp.WithSpanNameFormatter(func(_ string, request *http.Request) string {
@@ -760,6 +762,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 	for key, previous := range router.revisions {
 		if _, kept := revisions[key]; !kept {
 			delete(router.generations, key)
+			delete(router.drainingPools, key)
 			forgetRevision(previous.Namespace, previous.Revision)
 		}
 	}
@@ -782,7 +785,10 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 				wasConcurrent := pool.slotCap != 1
 				pool.mu.Unlock()
 				if wasConcurrent {
-					fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(0)
+					if router.drainingPools[key] == nil {
+						router.drainingPools[key] = make(map[*routerPool]struct{})
+					}
+					router.drainingPools[key][pool] = struct{}{}
 				}
 			}
 			removed = append(removed, pool)
@@ -2075,24 +2081,68 @@ selectSlot:
 }
 
 func (router *Router) observeReusePool(pool *routerPool) {
-	metrics := router.metricsFor(pool.namespace, pool.revision)
+	key := pool.namespace + "/" + pool.revision
+	finalDrain := false
+	router.mu.Lock()
+	generation := router.generations[key]
+	if draining := router.drainingPools[key]; draining != nil {
+		if _, tracked := draining[pool]; tracked {
+			pool.mu.Lock()
+			drained := len(pool.slots) == 0
+			pool.mu.Unlock()
+			if drained {
+				delete(draining, pool)
+				if len(draining) == 0 {
+					delete(router.drainingPools, key)
+				}
+				finalDrain = true
+			}
+		}
+	}
+	router.mu.Unlock()
+
+	metrics := revisionMetrics{router: router, key: key, generation: generation}
 	metrics.record(func() {
-		if router.pools[pool.namespace+"/"+pool.revision] != pool {
+		current := router.pools[key]
+		draining := router.drainingPools[key]
+		_, detached := draining[pool]
+		if current != pool && !detached && !finalDrain {
 			return
 		}
-		pool.mu.Lock()
-		defer pool.mu.Unlock()
-		busySlots := pool.syncBusyLocked()
-		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(busySlots))
-		reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - busySlots))
-		reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(float64(pool.limit))
-		if pool.slotCap != 1 {
-			activeFibers := 0
-			for _, slot := range pool.slots {
+
+		if current == pool {
+			pool.mu.Lock()
+			busySlots := pool.syncBusyLocked()
+			reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(busySlots))
+			reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - busySlots))
+			reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(float64(pool.limit))
+			pool.mu.Unlock()
+		}
+
+		activeFibers := 0
+		concurrent := false
+		count := func(observed *routerPool) {
+			observed.mu.Lock()
+			defer observed.mu.Unlock()
+			if observed.slotCap == 1 {
+				return
+			}
+			concurrent = true
+			for _, slot := range observed.slots {
 				if slot.proxying > 0 && slot.fiber.ID != "" {
 					activeFibers++
 				}
 			}
+		}
+		if current != nil {
+			count(current)
+		}
+		for drainingPool := range draining {
+			if drainingPool != current {
+				count(drainingPool)
+			}
+		}
+		if concurrent || finalDrain {
 			fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(float64(activeFibers))
 		}
 	})

@@ -2127,11 +2127,15 @@ func TestFractionalSoftTargetUsesPoolAverage(t *testing.T) {
 			}
 			pool.mu.Unlock()
 		}
-		if active == 5 {
+		if active == 5 && entered.Load() >= 2 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("only %d/5 requests acquired seats", active)
+			t.Fatalf(
+				"fractional target did not settle: active=%d clone entries=%d",
+				active,
+				entered.Load(),
+			)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -2140,6 +2144,9 @@ func TestFractionalSoftTargetUsesPoolAverage(t *testing.T) {
 	}
 	release()
 	wg.Wait()
+	if got := entered.Load(); got != 2 {
+		t.Fatalf("five completed requests at target 2.8 started %d Fibers, want 2", got)
+	}
 }
 
 func TestMultiConcurrentReverifyAndLeaderCancelSingleFlight(t *testing.T) {
@@ -2954,7 +2961,7 @@ func TestSharedFlightBackpressureAfterInitiatorCancelsWakesCrossHomeWaiter(t *te
 				close(cloneEntered)
 				<-releaseShed
 			})
-			return &consumer.Shed{Reason: "memory pressure", RetryAfter: time.Second}
+			return &consumer.Deferred{Reason: busyReason}
 		},
 	}
 	clientB := &testFiberClient{
@@ -3029,7 +3036,7 @@ func TestSharedFlightBackpressureAfterInitiatorCancelsWakesCrossHomeWaiter(t *te
 		time.Sleep(time.Millisecond)
 	}
 
-	// 3. Let Home A's flight fail with keep=true (Shed). completeFlight must
+	// 3. Let Home A's flight fail with keep=true (restores-busy). completeFlight must
 	// hand the idle slot to queued Request B immediately instead of stranding it.
 	shedAt := time.Now()
 	close(releaseShed)
@@ -3039,10 +3046,10 @@ func TestSharedFlightBackpressureAfterInitiatorCancelsWakesCrossHomeWaiter(t *te
 			t.Fatalf("waiter B = %d %q, want 200 from-home-B", rec.Code, rec.Body.String())
 		}
 		if elapsed := time.Since(shedAt); elapsed > 500*time.Millisecond {
-			t.Fatalf("waiter B took %v after shed, want immediate wake", elapsed)
+			t.Fatalf("waiter B took %v after backpressure, want immediate wake", elapsed)
 		}
 	case <-time.After(700 * time.Millisecond):
-		t.Fatal("Home B waiter was stranded after initiator-canceled flight returned Shed")
+		t.Fatal("Home B waiter was stranded after initiator-canceled flight returned backpressure")
 	}
 	if err := router.Close(); err != nil {
 		t.Fatal(err)
