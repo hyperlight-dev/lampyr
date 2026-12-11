@@ -198,16 +198,21 @@ pub fn deploy(options: Options<'_>, host: &Host) -> Result<Deployed> {
     })
 }
 
-/// Knative fills in `timeoutSeconds` when it creates a Revision, and rejects a
-/// template that names an existing Revision but differs from it. Revisions
-/// created before `ly deploy` stopped writing 30 seconds keep that value, so
-/// reapplying one carries its timeout over, as the readiness probe default is.
+/// Knative fills in `timeoutSeconds` and `containerConcurrency` defaults when
+/// it creates a Revision, and rejects a template that names an existing
+/// Revision but differs from it. Carry existing values forward when reapplying.
 pub fn keep_existing_timeout(service: &mut Value, existing: Option<&Value>) {
     if let Some(timeout) = existing
         .and_then(|revision| revision.pointer("/spec/timeoutSeconds"))
         .and_then(Value::as_i64)
     {
         service["spec"]["template"]["spec"]["timeoutSeconds"] = timeout.into();
+    }
+    if let Some(concurrency) = existing
+        .and_then(|revision| revision.pointer("/spec/containerConcurrency"))
+        .and_then(Value::as_i64)
+    {
+        service["spec"]["template"]["spec"]["containerConcurrency"] = concurrency.into();
     }
 }
 
@@ -234,7 +239,7 @@ pub fn resources(
         service_labels[kube::VISIBILITY_LABEL] = json!("cluster-local");
     }
     let execution = project.effective_execution()?;
-    let container_concurrency = 1;
+    let container_concurrency = if execution.mode == "reuse" { 0 } else { 1 };
     let mut annotations = serde_json::Map::from_iter([
         ("lampyr.dev/snapshot-artifact".into(), image.into()),
         (

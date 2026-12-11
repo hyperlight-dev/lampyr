@@ -454,6 +454,69 @@ func TestRouterMetricsFinalizeProxyStageBeforeRelease(t *testing.T) {
 	}
 }
 
+func TestRouterMetricsKeepDrainingReuseFiberBusyAfterUnroute(t *testing.T) {
+	router, client, route, file := namedRouter(t, "draining-4448", "30s", project.ExecutionReuse)
+	zero := int64(0)
+	target := 70.0
+	route.ContainerConcurrency = &zero
+	route.TargetConcurrency = &target
+	data, err := json.Marshal(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Reload(); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	client.handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(entered)
+		<-release
+		_, _ = w.Write([]byte("ok"))
+	})
+	done := make(chan struct{})
+	go func() {
+		router.ServeHTTP(httptest.NewRecorder(), revisionRequest(http.MethodGet, "/", route))
+		close(done)
+	}()
+	<-entered
+	labels := []string{route.Namespace, route.Revision}
+	if got := testutil.ToFloat64(fibersBusy.WithLabelValues(labels...)); got != 1 {
+		close(release)
+		t.Fatalf("busy before unroute = %v, want 1", got)
+	}
+
+	unrouted := route
+	unrouted.Routed = false
+	data, err = json.Marshal(unrouted)
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if err := router.Reload(); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(fibersBusy.WithLabelValues(labels...)); got != 1 {
+		close(release)
+		t.Fatalf("busy while unrouted request drains = %v, want 1", got)
+	}
+
+	close(release)
+	<-done
+	if got := testutil.ToFloat64(fibersBusy.WithLabelValues(labels...)); got != 0 {
+		t.Fatalf("busy after unrouted request drained = %v, want 0", got)
+	}
+}
+
 // A WebSocket session that runs to the Revision timeout is not a request.
 func TestRouterMetricsSkipWebSocketAtRevisionTimeout(t *testing.T) {
 	router, client, route, _ := namedRouter(t, "ws-5555", "1s", project.ExecutionFresh)
