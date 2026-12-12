@@ -105,6 +105,48 @@ Pods run by default. From a checkout, which has none, add the
 `just preview-mirror-images destination=REGISTRY/lampyr` writes to
 `build/preview-azure.yaml`; see [Preview images](contributing.md#preview-images).
 
+## Choose ingress TLS
+
+The configuration above uses self-signed certificates. It needs no DNS setup
+and is suitable for testing.
+
+For publicly trusted HTTPS, use a domain in an existing public Azure DNS zone:
+
+```yaml
+domain: services.example.com
+ingress:
+  azureDnsZoneResourceId: /subscriptions/SUBSCRIPTION_ID/resourceGroups/DNS_RESOURCE_GROUP/providers/Microsoft.Network/dnszones/example.com
+  tls:
+    mode: acme
+    email: platform@example.com
+```
+
+Lampyr creates a stable public IP and wildcard A records beneath `domain`.
+The records route Service hostnames to Kourier. cert-manager validates each
+hostname through HTTP-01 and issues an exact certificate for that Service.
+Certificates contain exact Service hostnames, not wildcard names.
+Lampyr does not modify or delete the DNS zone, and cert-manager receives no
+Azure DNS credentials.
+
+To use an existing cert-manager `ClusterIssuer` instead:
+
+```yaml
+domain: services.example.com
+ingress:
+  azureDnsZoneResourceId: /subscriptions/SUBSCRIPTION_ID/resourceGroups/DNS_RESOURCE_GROUP/providers/Microsoft.Network/dnszones/example.com
+  tls:
+    mode: issuer
+    issuerRef:
+      name: corporate-ca
+      kind: ClusterIssuer
+      group: cert-manager.io
+```
+
+Omit `azureDnsZoneResourceId` only when the public ingress address and DNS
+records are managed outside the Azure provider. Namespaced cert-manager
+`Issuer` resources are not supported.
+See [Ingress TLS](ingress-tls.md) for the provider-neutral certificate flow.
+
 The default installation uses resource group and cluster name `lampyr`, region
 `westus3`, one `Standard_D4s_v5` node, Ubuntu 24.04, and Kubernetes context
 `aks-lampyr`. See [`ly cluster`](cli/cluster.md) for resource group, location,
@@ -253,13 +295,25 @@ INGRESS_IP=$(
 printf '%s\n' "$INGRESS_IP"
 ```
 
-Test the deployed route directly against the ingress address. Use the host
-name from the Service URL that `ly deploy` printed as the `Host` header:
+For the default self-signed issuer, read the exact Service certificate and
+use it to verify the route:
 
 ```bash
-curl --fail --insecure \
-  -H "Host: $SERVICE_HOST" \
-  "https://$INGRESS_IP/test"
+service_certificate=$(mktemp)
+certificate_secret=$(
+  kubectl --context aks-lampyr -n default \
+    get certificates.cert-manager.io --output json |
+    jq -r --arg host "$SERVICE_HOST" \
+      '.items[] | select((.spec.dnsNames // []) | index($host)) | .spec.secretName'
+)
+kubectl --context aks-lampyr -n default \
+  get secret "$certificate_secret" \
+  --output 'go-template={{index .data "tls.crt" | base64decode}}' \
+  > "$service_certificate"
+curl --fail --cacert "$service_certificate" \
+  --resolve "$SERVICE_HOST:443:$INGRESS_IP" \
+  "https://$SERVICE_HOST/test"
+rm "$service_certificate"
 ```
 
 The response is:
@@ -268,21 +322,12 @@ The response is:
 {"message":"hello from Hyperlight edge","path":"/test"}
 ```
 
-To use a real domain later, set `domain` in `azure.yaml`, then apply the updated
-platform configuration:
+With ACME or a trusted existing issuer, use the URL printed by `ly deploy`
+without bypassing certificate verification:
 
 ```bash
-ly cluster install --provider azure \
-  --provider-config azure.yaml \
-  --approve-provider-manifests
+curl --fail "$SERVICE_URL/test"
 ```
-
-After installation is ready, create a wildcard DNS record for
-`*.default.<domain>` pointing to the ingress address.
-
-The generated development certificate is self-signed, so this example uses
-`--insecure`. Replace it with production certificate management before serving
-real traffic.
 
 ## Observe and clean up
 
@@ -308,6 +353,10 @@ ly cluster uninstall \
 Omit `--delete-cluster` to retain AKS. The Azure resource group and external
 registry are retained in either case; inspect them for remaining billable
 resources and remove published images when they are no longer needed.
+
+Lampyr removes its ingress public-IP resource group, recorded DNS records,
+owned issuer, and generated Service TLS Secrets. It preserves the Azure DNS
+zone and user-managed issuers.
 
 Keep the Workspace after uninstall. The local provider installation records
 its generated infrastructure source there and needs it for reconciliation or
