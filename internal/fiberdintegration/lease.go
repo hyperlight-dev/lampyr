@@ -53,6 +53,8 @@ type Lease struct {
 	reverifyDone     chan struct{}
 	reverified       ReverifiedLease
 	reverifyFailure  *AcquireFailure
+	finishStatus     int
+	finishOutcome    LeaseOutcome
 	acquireRecorded  sync.Once
 	acquireSpan      trace.Span
 	received         time.Time
@@ -74,6 +76,37 @@ type Lease struct {
 	spanCtx          context.Context
 	acqTraceCtx      context.Context
 	serverSpan       trace.Span
+}
+
+func leaseCompletionSeverity(status int, outcome LeaseOutcome) int {
+	outcomeSeverity := 1
+	switch outcome {
+	case LeaseClientCanceled:
+		outcomeSeverity = 2
+	case LeaseUpstreamFailed:
+		outcomeSeverity = 3
+	case LeaseDestroySlot:
+		outcomeSeverity = 4
+	}
+	statusSeverity := 0
+	switch {
+	case status >= 500:
+		statusSeverity = 3
+	case status >= 400:
+		statusSeverity = 2
+	case status > 0:
+		statusSeverity = 1
+	}
+	return outcomeSeverity*10 + statusSeverity
+}
+
+func (lease *Lease) mergeFinishLocked(status int, outcome LeaseOutcome) {
+	if lease.finishStatus == 0 ||
+		leaseCompletionSeverity(status, outcome) >
+			leaseCompletionSeverity(lease.finishStatus, lease.finishOutcome) {
+		lease.finishStatus = status
+		lease.finishOutcome = outcome
+	}
 }
 
 // Context returns the request context carrying this Lease's server span and
@@ -239,6 +272,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 		lease.mu.Lock()
 		lease.reverifyFailure = failure
 		lease.metric.CloneDuration = totalAcquired
+		lease.mergeFinishLocked(recorded, outcome)
 		close(done)
 		lease.mu.Unlock()
 		lease.Finish(recorded, outcome)
@@ -257,6 +291,7 @@ func (lease *Lease) Reverify(ctx context.Context) (ReverifiedLease, *AcquireFail
 		lease.metric.CloneDuration = totalAcquired
 		lease.metric.FiberID = reverified.ID
 		lease.metric.FiberKind = reverified.Kind.String()
+		lease.mergeFinishLocked(http.StatusBadGateway, LeaseDestroySlot)
 		close(done)
 		lease.mu.Unlock()
 		lease.Finish(http.StatusBadGateway, LeaseDestroySlot)
@@ -312,6 +347,9 @@ func (lease *Lease) OnWebSocketSwitch() {
 // Finish releases or returns the Fiber slot and records request metrics.
 // Safe to call multiple times; only the first call has effect.
 func (lease *Lease) Finish(status int, outcome LeaseOutcome) {
+	lease.mu.Lock()
+	lease.mergeFinishLocked(status, outcome)
+	lease.mu.Unlock()
 	lease.once.Do(func() {
 		defer lease.router.requests.Done()
 		defer lease.router.releases.Done()
@@ -328,6 +366,8 @@ func (lease *Lease) Finish(status int, outcome LeaseOutcome) {
 		}
 
 		lease.mu.Lock()
+		status = lease.finishStatus
+		outcome = lease.finishOutcome
 		switched := lease.switched
 		wsStarted := lease.wsStarted
 		finalStage := lease.stage

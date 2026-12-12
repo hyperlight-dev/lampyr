@@ -23,6 +23,31 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+type invalidReverifyEndpointHome struct {
+	*watchedCountingHome
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (home *invalidReverifyEndpointHome) Clone(
+	ctx context.Context,
+	token, session string,
+	deadline time.Duration,
+	payload []byte,
+) (consumer.Fiber, error) {
+	fiber, err := home.watchedCountingHome.Clone(ctx, token, session, deadline, payload)
+	if err != nil {
+		return fiber, err
+	}
+	if home.calls.Add(1) == 2 {
+		close(home.entered)
+		<-home.release
+		fiber.Endpoint = "not-a-fiber-endpoint"
+	}
+	return fiber, nil
+}
+
 func TestLeaseLifecycleAndCachedReuseMetrics(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	router.CacheReuseEndpoints = true
@@ -197,6 +222,98 @@ func TestRevisionsReturnsIndependentConcurrencyPointers(t *testing.T) {
 			*live.ContainerConcurrency,
 			*live.TargetConcurrency,
 		)
+	}
+}
+
+func TestLeaseDestroyOutcomeWinsConcurrentFinishDuringReverify(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	home := &invalidReverifyEndpointHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: client},
+			status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+		entered: entered,
+		release: release,
+	}
+	router.homes = testHomeResolver{client: home}
+
+	warm, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/warm",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	lease, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	if !lease.Cached() {
+		t.Fatal("expected cached lease before reverify")
+	}
+
+	reverifyDone := make(chan *AcquireFailure, 1)
+	go func() {
+		_, failed := lease.Reverify(context.Background())
+		reverifyDone <- failed
+	}()
+	<-entered
+	finishDone := make(chan struct{})
+	go func() {
+		lease.Finish(http.StatusOK, LeaseOK)
+		close(finishDone)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		lease.mu.Lock()
+		finishing := lease.finished
+		lease.mu.Unlock()
+		if finishing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Finish did not claim the Lease before reverify completed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	unblock()
+
+	if failed := <-reverifyDone; failed == nil || failed.Status != http.StatusBadGateway {
+		t.Fatalf("reverify failure = %+v, want 502", failed)
+	}
+	<-finishDone
+
+	next, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/after-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer next.Finish(http.StatusOK, LeaseOK)
+	if next.CloneKind != consumer.Create.String() {
+		t.Fatalf("next CloneKind = %q, want CREATE after invalid slot destruction", next.CloneKind)
 	}
 }
 
