@@ -621,8 +621,8 @@ func (router *Router) beginAcquisition(
 	if rt, ok := clientCtx.Value(routeTimeoutKey{}).(time.Duration); ok && rt > 0 && (timeout <= 0 || rt < timeout) {
 		timeout = rt
 	}
-	deadline := time.Now().Add(timeout)
 	revCtx, cancel := context.WithTimeout(clientCtx, timeout)
+	deadline, _ := revCtx.Deadline()
 	defer func() {
 		if !transferred {
 			cancel()

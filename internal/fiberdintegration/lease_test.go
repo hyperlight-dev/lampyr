@@ -225,6 +225,36 @@ func TestRevisionsReturnsIndependentConcurrencyPointers(t *testing.T) {
 	}
 }
 
+func TestLeaseDeadlineMatchesEarlierClientDeadline(t *testing.T) {
+	router, _, revision := routerFixture(t, project.ExecutionFresh)
+	clientDeadline := time.Now().Add(2 * time.Second)
+	clientCtx, cancel := context.WithDeadline(context.Background(), clientDeadline)
+	defer cancel()
+
+	lease, failure := router.BeginAcquisition(
+		clientCtx,
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/short-client-deadline",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer lease.Finish(http.StatusOK, LeaseOK)
+
+	contextDeadline, ok := lease.Context().Deadline()
+	if !ok {
+		t.Fatal("Lease.Context has no deadline")
+	}
+	if delta := lease.Deadline.Sub(contextDeadline); delta < -time.Millisecond || delta > time.Millisecond {
+		t.Fatalf("Lease.Deadline differs from context deadline by %v", delta)
+	}
+	if delta := lease.Deadline.Sub(clientDeadline); delta < -time.Millisecond || delta > time.Millisecond {
+		t.Fatalf("Lease.Deadline differs from client deadline by %v", delta)
+	}
+}
+
 func TestLeaseDestroyOutcomeWinsConcurrentFinishDuringReverify(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	router.CacheReuseEndpoints = true
