@@ -30,6 +30,26 @@ type invalidReverifyEndpointHome struct {
 	release chan struct{}
 }
 
+type blockingValidReverifyHome struct {
+	*watchedCountingHome
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (home *blockingValidReverifyHome) Clone(
+	ctx context.Context,
+	token, session string,
+	deadline time.Duration,
+	payload []byte,
+) (consumer.Fiber, error) {
+	if home.calls.Add(1) == 2 {
+		close(home.entered)
+		<-home.release
+	}
+	return home.watchedCountingHome.Clone(ctx, token, session, deadline, payload)
+}
+
 func (home *invalidReverifyEndpointHome) Clone(
 	ctx context.Context,
 	token, session string,
@@ -344,6 +364,96 @@ func TestLeaseDestroyOutcomeWinsConcurrentFinishDuringReverify(t *testing.T) {
 	defer next.Finish(http.StatusOK, LeaseOK)
 	if next.CloneKind != consumer.Create.String() {
 		t.Fatalf("next CloneKind = %q, want CREATE after invalid slot destruction", next.CloneKind)
+	}
+}
+
+func TestLeaseZeroStatusDestroyCannotBeDowngradedWhileReverifyFinishes(t *testing.T) {
+	router, client, revision := routerFixture(t, project.ExecutionReuse)
+	router.CacheReuseEndpoints = true
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	home := &blockingValidReverifyHome{
+		watchedCountingHome: &watchedCountingHome{
+			countingCloneHome: &countingCloneHome{FiberClient: client},
+			status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+			live:              true,
+		},
+		entered: entered,
+		release: release,
+	}
+	router.homes = testHomeResolver{client: home}
+
+	warm, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/warm-zero-status",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	warm.Finish(http.StatusOK, LeaseOK)
+
+	lease, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/zero-status-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+
+	reverifyDone := make(chan struct{})
+	go func() {
+		_, _ = lease.Reverify(context.Background())
+		close(reverifyDone)
+	}()
+	<-entered
+
+	destroyDone := make(chan struct{})
+	go func() {
+		lease.Finish(0, LeaseDestroySlot)
+		close(destroyDone)
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		lease.mu.Lock()
+		finishing := lease.finished
+		lease.mu.Unlock()
+		if finishing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("destroy Finish did not claim the Lease")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// This is the completion merge performed before a later concurrent Finish
+	// blocks on the first call's sync.Once.
+	lease.mergeFinish(http.StatusOK, LeaseOK)
+	unblock()
+	<-reverifyDone
+	<-destroyDone
+
+	next, failure := router.BeginAcquisition(
+		context.Background(),
+		revision.Namespace,
+		revision.Revision,
+		http.MethodGet,
+		"/after-zero-status-race",
+	)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer next.Finish(http.StatusOK, LeaseOK)
+	if next.CloneKind != consumer.Create.String() {
+		t.Fatalf("next CloneKind = %q, want CREATE after zero-status destroy", next.CloneKind)
 	}
 }
 

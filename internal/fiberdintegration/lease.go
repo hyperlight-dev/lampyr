@@ -53,6 +53,7 @@ type Lease struct {
 	reverifyDone     chan struct{}
 	reverified       ReverifiedLease
 	reverifyFailure  *AcquireFailure
+	finishSet        bool
 	finishStatus     int
 	finishOutcome    LeaseOutcome
 	acquireRecorded  sync.Once
@@ -101,12 +102,19 @@ func leaseCompletionSeverity(status int, outcome LeaseOutcome) int {
 }
 
 func (lease *Lease) mergeFinishLocked(status int, outcome LeaseOutcome) {
-	if lease.finishStatus == 0 ||
+	if !lease.finishSet ||
 		leaseCompletionSeverity(status, outcome) >
 			leaseCompletionSeverity(lease.finishStatus, lease.finishOutcome) {
+		lease.finishSet = true
 		lease.finishStatus = status
 		lease.finishOutcome = outcome
 	}
+}
+
+func (lease *Lease) mergeFinish(status int, outcome LeaseOutcome) {
+	lease.mu.Lock()
+	lease.mergeFinishLocked(status, outcome)
+	lease.mu.Unlock()
 }
 
 // Context returns the request context carrying this Lease's server span and
@@ -347,9 +355,7 @@ func (lease *Lease) OnWebSocketSwitch() {
 // Finish releases or returns the Fiber slot and records request metrics.
 // Safe to call multiple times; only the first call has effect.
 func (lease *Lease) Finish(status int, outcome LeaseOutcome) {
-	lease.mu.Lock()
-	lease.mergeFinishLocked(status, outcome)
-	lease.mu.Unlock()
+	lease.mergeFinish(status, outcome)
 	lease.once.Do(func() {
 		defer lease.router.requests.Done()
 		defer lease.router.releases.Done()
