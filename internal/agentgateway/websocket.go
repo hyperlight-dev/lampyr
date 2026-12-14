@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -104,7 +105,7 @@ func (c *cancelBoundBody) CloseWrite() error {
 	if cw, ok := c.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
-	return nil
+	return errors.ErrUnsupported
 }
 
 func (c *cancelBoundBody) Close() error {
@@ -151,7 +152,7 @@ func (c *cancelBoundConn) CloseWrite() error {
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
-	return nil
+	return errors.ErrUnsupported
 }
 
 func (c *cancelBoundConn) Close() error {
@@ -410,8 +411,8 @@ func (h *WebSocketHandler) ServeHTTP(w http.ResponseWriter, request *http.Reques
 	netheader.RewriteHostOut(request)
 
 	var duplexBody *duplexSafeBody
-	isWSUpgrade := strings.EqualFold(request.Header.Get("Upgrade"), "websocket")
-	if !isWSUpgrade && request.ProtoMajor == 1 {
+	isWSUpgrade := websocket.IsWebSocketUpgrade(request)
+	if request.ProtoMajor == 1 {
 		rc := http.NewResponseController(w)
 		_ = rc.EnableFullDuplex()
 		if request.Body != nil && request.Body != http.NoBody {
@@ -803,4 +804,3 @@ func ruleHostMatchesRequest(hostnames []string, reqHost string) bool {
 	}
 	return false
 }
-

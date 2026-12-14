@@ -6,6 +6,7 @@ package agentgateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -452,6 +453,16 @@ func TestWebSocketHandlerHoldsFiberUntilSocketClose(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("fresh fiber was not released after WebSocket closed")
+}
+
+func TestCancelBoundBodyRejectsMissingCloseWrite(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	body := &cancelBoundBody{ReadWriteCloser: left}
+	if err := body.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CloseWrite without underlying support = %v, want errors.ErrUnsupported", err)
+	}
 }
 
 func TestExtProcAndWebSocketIgnoreSpoofedKnativeRevisionHeaders(t *testing.T) {
@@ -1773,7 +1784,7 @@ func TestWave5PrecedenceOverflowStreamingUploadAndFiberWSBaseCtx(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer postConn.Close()
-	_, _ = io.WriteString(postConn, "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nX-Lampyr-Route-Id: upload-timeout\r\n\r\n4\r\ndata\r\n")
+	_, _ = io.WriteString(postConn, "POST /upload HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nTransfer-Encoding: chunked\r\nX-Lampyr-Route-Id: upload-timeout\r\n\r\n4\r\ndata\r\n")
 
 	uploadRelDeadline := time.Now().Add(600 * time.Millisecond)
 	uploadReleased := false
