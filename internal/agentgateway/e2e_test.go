@@ -100,6 +100,9 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	holdStreamDone := make(chan struct{})
+	grpcBodySent := make(chan struct{})
+	grpcUpstreamProtocol := make(chan int, 1)
+	releaseGRPCTrailers := make(chan struct{})
 	upstreamSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/disconnect":
@@ -150,11 +153,25 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 				flusher.Flush()
 				time.Sleep(30 * time.Millisecond)
 			}
+		case "/pkg.Service/Trailers":
+			grpcUpstreamProtocol <- r.ProtoMajor
+			w.Header().Set("Content-Type", "application/grpc")
+			w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0, 0, 0, 0, 2, 'o', 'k'})
+			w.(http.Flusher).Flush()
+			close(grpcBodySent)
+			<-releaseGRPCTrailers
+			w.Header().Set("Grpc-Status", "7")
+			w.Header().Set("Grpc-Message", "permission denied")
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"path":%q,"remote":%q}`, r.URL.Path, r.RemoteAddr)
 		}
 	})}
+	upstreamSrv.Protocols = new(http.Protocols)
+	upstreamSrv.Protocols.SetHTTP1(true)
+	upstreamSrv.Protocols.SetUnencryptedHTTP2(true)
 	go func() { _ = upstreamSrv.Serve(upstreamLis) }()
 	t.Cleanup(func() { _ = upstreamSrv.Close() })
 	fc.endpoint = upstreamLis.Addr().String()
@@ -419,7 +436,89 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 3. WebSocket upgrade
+	// 3. gRPC response trailers complete the lease only after a non-final body
+	// frame, and agentgateway preserves grpc-status/grpc-message unchanged.
+	fc.mu.Lock()
+	releasedBeforeGRPC := len(fc.released)
+	grpcFiberID := fmt.Sprintf("fiber-%d", fc.clones+1)
+	fc.mu.Unlock()
+	h2cProtocols := new(http.Protocols)
+	h2cProtocols.SetUnencryptedHTTP2(true)
+	h2cClient := &http.Client{
+		Transport: &http.Transport{Protocols: h2cProtocols},
+		Timeout:   5 * time.Second,
+	}
+	grpcReq, _ := http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("http://127.0.0.1:%d/pkg.Service/Trailers", internalPort),
+		http.NoBody,
+	)
+	grpcReq.Host = "grpc.default.svc.cluster.local"
+	grpcReq.Header.Set("Content-Type", "application/grpc")
+	grpcResp, err := h2cClient.Do(grpcReq)
+	if err != nil {
+		close(releaseGRPCTrailers)
+		t.Fatalf("gRPC request through agentgateway: %v", err)
+	}
+	frame := make([]byte, 7)
+	if _, err := io.ReadFull(grpcResp.Body, frame); err != nil {
+		close(releaseGRPCTrailers)
+		_ = grpcResp.Body.Close()
+		t.Fatalf("read streamed gRPC body frame: %v", err)
+	}
+	<-grpcBodySent
+	if proto := <-grpcUpstreamProtocol; proto != 2 {
+		close(releaseGRPCTrailers)
+		_ = grpcResp.Body.Close()
+		t.Fatalf("gRPC upstream protocol = HTTP/%d, want HTTP/2", proto)
+	}
+	noEarlyReleaseUntil := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(noEarlyReleaseUntil) {
+		fc.mu.Lock()
+		releasedBeforeTrailers := len(fc.released)
+		fc.mu.Unlock()
+		if releasedBeforeTrailers != releasedBeforeGRPC {
+			close(releaseGRPCTrailers)
+			_ = grpcResp.Body.Close()
+			t.Fatalf("gRPC Fiber released before trailers: %v", fc.released)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(releaseGRPCTrailers)
+	_, _ = io.ReadAll(grpcResp.Body)
+	_ = grpcResp.Body.Close()
+	if got := grpcResp.Trailer.Get("Grpc-Status"); got != "7" {
+		t.Fatalf("grpc-status trailer = %q, want 7", got)
+	}
+	if got := grpcResp.Trailer.Get("Grpc-Message"); got != "permission denied" {
+		t.Fatalf("grpc-message trailer = %q, want permission denied", got)
+	}
+	grpcReleaseDeadline := time.Now().Add(time.Second)
+	for {
+		fc.mu.Lock()
+		released := len(fc.released)
+		fc.mu.Unlock()
+		if released == releasedBeforeGRPC+1 {
+			break
+		}
+		if time.Now().After(grpcReleaseDeadline) {
+			t.Fatalf("gRPC Fiber release count = %d, want %d", released, releasedBeforeGRPC+1)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	fc.mu.Lock()
+	if released := len(fc.released); released != releasedBeforeGRPC+1 {
+		fc.mu.Unlock()
+		t.Fatalf("gRPC Fiber released %d times, want exactly one new release", released-releasedBeforeGRPC)
+	}
+	if got := fc.released[len(fc.released)-1]; got != grpcFiberID {
+		fc.mu.Unlock()
+		t.Fatalf("gRPC released Fiber = %q, want %q", got, grpcFiberID)
+	}
+	fc.mu.Unlock()
+
+	// 4. WebSocket upgrade
 	wsHeaders := http.Header{"Host": []string{"hello.default.localhost"}}
 	dialer := websocket.Dialer{}
 	wsConn, wsResp, err := dialer.Dial(fmt.Sprintf("ws://127.0.0.1:%d/ws", httpPort), wsHeaders)
@@ -435,7 +534,7 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 	}
 	_ = wsConn.Close()
 
-	// 4. Upstream premature disconnect (before response headers)
+	// 5. Upstream premature disconnect (before response headers)
 	discReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/disconnect", httpPort), nil)
 	discReq.Host = "hello.default.localhost"
 	discResp, err := http.DefaultClient.Do(discReq)
@@ -454,14 +553,14 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		fc.mu.Lock()
 		n := len(fc.released)
 		fc.mu.Unlock()
-		if n == 17 {
+		if n == 18 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	t.Fatalf("released %d fibers, want all 17", len(fc.released))
+	t.Fatalf("released %d fibers, want all 18", len(fc.released))
 }
 
 func writeSelfSignedCert(t *testing.T, dir, prefix, dnsName string) (string, string) {
@@ -750,4 +849,3 @@ func TestAgentgatewayInternalHTTPSE2E(t *testing.T) {
 		t.Fatal("external HTTPS leaked private SNI certificate")
 	}
 }
-

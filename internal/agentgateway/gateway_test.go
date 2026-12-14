@@ -230,8 +230,8 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 		t.Fatalf("missing x-fiberd-clone response header in %+v", respResp)
 	}
 
-	// While ResponseHeaders had EndOfStream=false, the fresh Fiber must NOT
-	// be released until ResponseBody{EndOfStream: true} arrives.
+	// ResponseHeaders and a non-final gRPC body chunk must keep the lease
+	// active until response trailers complete the stream.
 	fc.mu.Lock()
 	releasedMidBody := len(fc.released)
 	fc.mu.Unlock()
@@ -242,15 +242,50 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 	if err := stream.Send(&extprocv3.ProcessingRequest{
 		Request: &extprocv3.ProcessingRequest_ResponseBody{
 			ResponseBody: &extprocv3.HttpBody{
-				Body:        []byte("ok"),
-				EndOfStream: true,
+				Body:        []byte{0, 0, 0, 0, 2, 'o', 'k'},
+				EndOfStream: false,
 			},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stream.Recv(); err != nil {
+	bodyResp, err := stream.Recv()
+	if err != nil {
 		t.Fatal(err)
+	}
+	streamed := bodyResp.GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+	if streamed == nil || streamed.GetEndOfStream() {
+		t.Fatalf("non-final gRPC body response = %+v", bodyResp)
+	}
+	noEarlyReleaseUntil := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(noEarlyReleaseUntil) {
+		fc.mu.Lock()
+		releasedBeforeTrailers := len(fc.released)
+		fc.mu.Unlock()
+		if releasedBeforeTrailers != 0 {
+			t.Fatalf("fresh fiber was released before gRPC trailers: %v", fc.released)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if err := stream.Send(&extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_ResponseTrailers{
+			ResponseTrailers: &extprocv3.HttpTrailers{
+				Trailers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: "grpc-status", RawValue: []byte("0")},
+					{Key: "grpc-message", RawValue: []byte("ok")},
+				}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	trailerResp, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trailers := trailerResp.GetResponseTrailers(); trailers == nil || trailers.GetHeaderMutation() != nil {
+		t.Fatalf("gRPC trailers were not preserved unchanged: %+v", trailerResp)
 	}
 	_ = stream.CloseSend()
 	_, _ = stream.Recv()
@@ -266,9 +301,16 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	fc.mu.Lock()
-	defer fc.mu.Unlock()
 	if len(fc.released) != 1 || fc.released[0] != "fiber-1" {
+		fc.mu.Unlock()
 		t.Fatalf("fresh fiber released = %v, want [fiber-1]", fc.released)
+	}
+	fc.mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if len(fc.released) != 1 {
+		t.Fatalf("fresh fiber released more than once: %v", fc.released)
 	}
 }
 
