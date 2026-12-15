@@ -862,7 +862,7 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 				pool.mu.Lock()
 				wasConcurrent := pool.slotCap != 1
 				pool.mu.Unlock()
-				if wasConcurrent {
+				if wasConcurrent && !replacedSet[key] {
 					if router.drainingPools[key] == nil {
 						router.drainingPools[key] = make(map[*routerPool]struct{})
 					}
