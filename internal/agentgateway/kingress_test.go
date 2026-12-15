@@ -875,6 +875,80 @@ func TestControllerBootstrapVersionUnackedGenerationsAndPortH2C(t *testing.T) {
 	}
 }
 
+func TestControllerUsesAutoscalerConfigForReuseTarget(t *testing.T) {
+	zero := int64(0)
+	revision := &servingv1.Revision{
+		TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "reuse-target-00001",
+			Namespace: "default",
+			UID:       "reuse-target-uid",
+			Annotations: map[string]string{
+				"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("c", 64),
+				"lampyr.dev/execution-mode":  project.ExecutionReuse,
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &zero,
+			PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "user-container",
+			}}},
+		},
+	}
+	config := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "config-autoscaler",
+			Namespace: "knative-serving",
+		},
+		Data: map[string]string{
+			"container-concurrency-target-default":    "200",
+			"container-concurrency-target-percentage": "50",
+		},
+	}
+	toU := func(obj any) *unstructured.Unstructured {
+		m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+	configMapGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: "configmaps"}
+	api := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR:  "RevisionList",
+			configMapGVR: "ConfigMapList",
+		},
+		toU(revision),
+		toU(config),
+	)
+	controller := &Controller{API: api}
+	snapshot, err := controller.buildClusterRevisions(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	route := snapshot.routes["default/reuse-target-00001"]
+	if route.TargetConcurrency == nil || *route.TargetConcurrency != 100 {
+		t.Fatalf("TargetConcurrency = %v, want 100 from config-autoscaler", route.TargetConcurrency)
+	}
+
+	manifest, err := os.ReadFile("../../k8s/fiber-router.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"kind: Role\nmetadata:\n  name: lampyr-gateway-autoscaler-config\n  namespace: knative-serving",
+		"resources: [configmaps]\n    resourceNames: [config-autoscaler]\n    verbs: [get]",
+		"kind: RoleBinding\nmetadata:\n  name: lampyr-gateway-autoscaler-config\n  namespace: knative-serving",
+		"name: fiber-router\n    namespace: lampyr-system",
+	} {
+		if !strings.Contains(string(manifest), required) {
+			t.Fatalf("fiber-router manifest lacks autoscaler RBAC %q", required)
+		}
+	}
+}
+
 func TestControllerFollowUpReviewFixes(t *testing.T) {
 	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
 	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
@@ -2482,6 +2556,21 @@ func TestWave12DefaultCertRotationAndBareACMEPrefixRedirect(t *testing.T) {
 }
 
 func generateTimedTestCert(t *testing.T, sans []string, notBefore, notAfter time.Time) ([]byte, []byte) {
+	return generateTimedTestCertWithEKU(
+		t,
+		sans,
+		notBefore,
+		notAfter,
+		[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	)
+}
+
+func generateTimedTestCertWithEKU(
+	t *testing.T,
+	sans []string,
+	notBefore, notAfter time.Time,
+	extKeyUsage []x509.ExtKeyUsage,
+) ([]byte, []byte) {
 	t.Helper()
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -2493,7 +2582,7 @@ func generateTimedTestCert(t *testing.T, sans []string, notBefore, notAfter time
 		NotBefore:    notBefore,
 		NotAfter:     notAfter,
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  extKeyUsage,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {
@@ -2506,6 +2595,41 @@ func generateTimedTestCert(t *testing.T, sans []string, notBefore, notAfter time
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	return certPEM, keyPEM
+}
+
+func TestParseAndCheckCertChainRequiresServerAuthentication(t *testing.T) {
+	now := time.Now()
+	for _, test := range []struct {
+		name    string
+		usage   []x509.ExtKeyUsage
+		wantErr bool
+	}{
+		{name: "absent EKU"},
+		{name: "any EKU", usage: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}},
+		{name: "server auth", usage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}},
+		{name: "client auth only", usage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			certPEM, _ := generateTimedTestCertWithEKU(
+				t,
+				[]string{"app.example.com"},
+				now.Add(-time.Minute),
+				now.Add(time.Hour),
+				test.usage,
+			)
+			block, _ := pem.Decode(certPEM)
+			if block == nil {
+				t.Fatal("decode test certificate")
+			}
+			_, err, valid := parseAndCheckCertChain([][]byte{block.Bytes}, now)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("parseAndCheckCertChain error = %v, wantErr %v", err, test.wantErr)
+			}
+			if test.wantErr && valid {
+				t.Fatal("certificate with incompatible EKU reported valid")
+			}
+		})
+	}
 }
 
 func TestWave13CatchAllMultiSANTLSAndExpiredOrFutureCerts(t *testing.T) {
@@ -2671,6 +2795,19 @@ func TestWave13CatchAllMultiSANTLSAndExpiredOrFutureCerts(t *testing.T) {
 	}
 	if !sawA || !sawB {
 		t.Fatalf("expected external-https SNI listeners for both a.example.com (%v) and b.example.com (%v):\n%s", sawA, sawB, cfgBytes)
+	}
+
+	for _, host := range []string{"expired.example.com", "future.example.com"} {
+		var rejecting bool
+		for _, rule := range ctrl.liveRules {
+			if slices.Contains(rule.Hostnames, host) && len(rule.Splits) == 0 && !rule.HTTPRedirect {
+				rejecting = true
+				break
+			}
+		}
+		if !rejecting {
+			t.Fatalf("TLS-unavailable host %s has no fail-closed rejecting rule: %+v", host, ctrl.liveRules)
+		}
 	}
 
 	for _, ingName := range []string{"expired-ing", "future-ing", "redir-def-expired"} {

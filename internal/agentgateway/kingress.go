@@ -24,6 +24,7 @@ import (
 
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
+	"github.com/hyperlight-dev/lampyr/internal/servingrevision"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,6 +38,8 @@ import (
 	netv1alpha1 "knative.dev/networking/pkg/apis/networking/v1alpha1"
 	knativeingress "knative.dev/networking/pkg/ingress"
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
+	asconfig "knative.dev/serving/pkg/autoscaler/config"
+	"knative.dev/serving/pkg/autoscaler/config/autoscalerconfig"
 )
 
 var (
@@ -59,6 +62,11 @@ var (
 		Group:    "",
 		Version:  "v1",
 		Resource: "services",
+	}
+	configMapGVR = schema.GroupVersionResource{
+		Group:    "",
+		Version:  "v1",
+		Resource: "configmaps",
 	}
 )
 
@@ -154,10 +162,41 @@ type clusterRevisionSnapshot struct {
 	nonLampyr map[string]bool
 }
 
+func (c *Controller) loadAutoscalerConfig(ctx context.Context) (*autoscalerconfig.Config, error) {
+	defaults := servingrevision.DefaultAutoscalerConfig()
+	if c.API == nil {
+		return defaults, nil
+	}
+	raw, err := c.API.Resource(configMapGVR).Namespace("knative-serving").Get(
+		ctx,
+		asconfig.ConfigName,
+		metav1.GetOptions{},
+	)
+	if apierrors.IsNotFound(err) {
+		return defaults, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get Knative autoscaler configuration: %w", err)
+	}
+	var configMap corev1.ConfigMap
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, &configMap); err != nil {
+		return nil, fmt.Errorf("decode Knative autoscaler configuration: %w", err)
+	}
+	config, err := asconfig.NewConfigFromMap(configMap.Data)
+	if err != nil {
+		return nil, fmt.Errorf("parse Knative autoscaler configuration: %w", err)
+	}
+	return config, nil
+}
+
 func (c *Controller) buildClusterRevisions(
 	ctx context.Context,
 	referenced map[string]bool,
 ) (clusterRevisionSnapshot, error) {
+	autoscalerConfig, err := c.loadAutoscalerConfig(ctx)
+	if err != nil {
+		return clusterRevisionSnapshot{}, err
+	}
 	list, err := c.API.Resource(revisionGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return clusterRevisionSnapshot{}, fmt.Errorf("list Knative Revisions: %w", err)
@@ -214,13 +253,23 @@ func (c *Controller) buildClusterRevisions(
 			timeoutSeconds = *rev.Spec.TimeoutSeconds
 		}
 		cc := rev.Spec.GetContainerConcurrency()
-		if cc < 0 || cc > fiberdintegration.MaxReuseSlotConcurrency || (effective.Mode == project.ExecutionFresh && cc != 1) {
+		if cc < 0 || (effective.Mode == project.ExecutionFresh && cc != 1) {
 			continue
 		}
 		var ccPtr *int64
+		var targetPtr *float64
 		if effective.Mode == project.ExecutionReuse && cc != 1 {
 			val := cc
 			ccPtr = &val
+			target, err := servingrevision.ResolveConcurrencyTarget(
+				rev.Annotations,
+				cc,
+				autoscalerConfig,
+			)
+			if err != nil {
+				continue
+			}
+			targetPtr = &target
 		}
 		isActive := rev.GetRoutingState() == servingv1.RoutingStateActive
 		if isActive {
@@ -234,6 +283,7 @@ func (c *Controller) buildClusterRevisions(
 			UID:                  string(rev.UID),
 			Execution:            effective,
 			ContainerConcurrency: ccPtr,
+			TargetConcurrency:    targetPtr,
 			H2C:                  rev.GetProtocol() == networking.ProtocolH2C,
 			Unready:              !readyNow,
 			ActiveState:          &activeCopy,
@@ -425,6 +475,23 @@ func (c *Controller) Sync(ctx context.Context) error {
 		}
 		if tlsErr != nil {
 			log.Printf("sync Knative Ingress TLS %s/%s: %v", ing.Namespace, ing.Name, tlsErr)
+			rejectingRules, transientErr, _ := c.extractIngressRules(
+				ctx,
+				&ing,
+				revisions,
+				revSnap.ready,
+				revSnap.lampyr,
+				revSnap.nonLampyr,
+			)
+			if transientErr != nil {
+				return transientErr
+			}
+			for _, rule := range rejectingRules {
+				rule.HTTPRedirect = false
+				rule.Splits = nil
+				rule.ID = StableRouteID("ing", ing.Namespace, ing.Name, rule)
+				addRule(rule)
+			}
 			toMarkPending = append(toMarkPending, pendingIngress{
 				ing:     &ing,
 				reason:  "TLSNotReady",
@@ -774,6 +841,12 @@ func parseAndCheckCertChain(rawCerts [][]byte, now time.Time) (*x509.Certificate
 		}
 		if i == 0 {
 			leaf = cert
+			hasEKUExtension := len(cert.ExtKeyUsage) > 0 || len(cert.UnknownExtKeyUsage) > 0
+			allowsServerAuth := slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageAny) ||
+				slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+			if hasEKUExtension && !allowsServerAuth {
+				return nil, errors.New("certificate extended key usage does not permit TLS server authentication"), false
+			}
 		}
 		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
 			timeValid = false
