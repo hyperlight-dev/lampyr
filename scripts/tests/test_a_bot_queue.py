@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -27,8 +28,6 @@ const github = {
   rest: {
     issues: {
       listForRepo: method("issues.listForRepo"),
-      listEvents: method("issues.listEvents"),
-      listComments: method("issues.listComments"),
       get: async params => {
         calls.push({ endpoint: "issues.get", ...params });
         if (data.error === "issues.get") throw new Error("API unavailable");
@@ -61,8 +60,6 @@ const github = {
           (!params.head ||
             params.head === `${pr.head.repo.owner.login}:${pr.head.ref}`));
       case "issues.listForRepo": return data.issues;
-      case "issues.listEvents": return data.events[params.issue_number] ?? [];
-      case "issues.listComments": return data.comments[params.issue_number] ?? [];
       default: throw new Error("Unexpected API");
     }
   }
@@ -73,8 +70,8 @@ const core = {
   warning: message => warnings.push(message)
 };
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-new AsyncFunction("github", "context", "core", input.script)(
-  github, input.context, core
+new AsyncFunction("github", "context", "core", "require", input.script)(
+  github, input.context, core, require
 ).then(
   () => console.log(JSON.stringify({ outputs, notices, warnings, calls })),
   error => { console.error(error.message); process.exitCode = 1; }
@@ -86,13 +83,6 @@ def issue(number=7, labels=("a-bot",), **kwargs):
     return {
         "number": number, "state": "open",
         "labels": [{"name": label} for label in labels], **kwargs,
-    }
-
-
-def event(label="a-bot", action="labeled", actor="jsturtevant", day=1):
-    return {
-        "event": action, "label": {"name": label}, "actor": {"login": actor},
-        "created_at": f"2026-01-{day:02d}T12:00:00Z",
     }
 
 
@@ -116,8 +106,7 @@ class QueueTests(unittest.TestCase):
 
     def setUp(self):
         self.data = {
-            "issues": [issue()], "events": {"7": [event()]},
-            "comments": {}, "pulls": [],
+            "issues": [issue()], "pulls": [],
         }
         self.context = {
             "repo": {"owner": "hyperlight-dev", "repo": "lampyr"},
@@ -125,15 +114,21 @@ class QueueTests(unittest.TestCase):
         }
 
     def run_queue(self, phase="select", selected="7", error=None):
-        result = subprocess.run(
-            ["node", "-e", RUNNER],
-            input=json.dumps({
-                "script": self.publisher if phase == "publish" else self.script,
-                "data": self.data, "context": self.context,
-            }),
-            env={**os.environ, "QUEUE_PHASE": phase, "QUEUE_ISSUE": selected},
-            capture_output=True, text=True,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "agent_output.json"
+            output.write_text(json.dumps(self.data.get("output", {"items": []})))
+            result = subprocess.run(
+                ["node", "-e", RUNNER],
+                input=json.dumps({
+                    "script": self.publisher if phase == "publish" else self.script,
+                    "data": self.data, "context": self.context,
+                }),
+                env={
+                    **os.environ, "QUEUE_PHASE": phase, "QUEUE_ISSUE": selected,
+                    "GH_AW_AGENT_OUTPUT": "" if self.data.get("missing_output") else str(output),
+                },
+                capture_output=True, text=True,
+            )
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
@@ -148,26 +143,20 @@ class QueueTests(unittest.TestCase):
 
     def test_schedule_selects_oldest_eligible_issue(self):
         self.data["issues"] = [
-            issue(1, ("a-bot", "needs-info")), issue(2), issue(3), issue(),
+            issue(1, ("a-bot", "needs-info")), issue(2, ()), issue(3), issue(),
         ]
-        self.data["events"].update({
-            "2": [event(actor="someone-else")], "3": [event()],
-        })
         self.data["pulls"] = [pull("a-bot/issue-3", state="closed")]
         self.selected("7")
 
-    def test_label_events_require_owner_and_the_right_change(self):
+    def test_label_events_require_the_right_change(self):
         self.context.update(eventName="issues", payload={
             "action": "labeled", "label": {"name": "a-bot"}, "issue": issue(),
         })
         self.selected("7")
-        for actor, action, label in (
-            ("someone-else", "labeled", "a-bot"),
-            ("jsturtevant", "unlabeled", "a-bot"),
-            ("jsturtevant", "labeled", "needs-info"),
+        for action, label in (
+            ("unlabeled", "a-bot"), ("labeled", "needs-info"),
         ):
-            with self.subTest(actor=actor, action=action, label=label):
-                self.context["actor"] = actor
+            with self.subTest(action=action, label=label):
                 self.context["payload"].update(action=action, label={"name": label})
                 self.assertEqual(self.selected("")["calls"], [])
 
@@ -182,8 +171,8 @@ class QueueTests(unittest.TestCase):
                 self.run_queue(error="Expected a positive, safe issue number")
         self.context["payload"]["inputs"]["issue_number"] = ""
         self.selected("7")
-        self.context["actor"] = "someone-else"
-        self.assertEqual(self.selected("")["calls"], [])
+        self.data["issues"][0] = issue(labels=())
+        self.selected("")
 
     def test_cap_counts_labels_and_branch_prefix_and_gates_publication(self):
         self.data["pulls"] = [
@@ -235,7 +224,6 @@ class QueueTests(unittest.TestCase):
     def test_partial_publication_reserves_branch_without_starving_next_issue(self):
         self.data["branches"] = ["a-bot/issue-7"]
         self.data["issues"].append(issue(8))
-        self.data["events"]["8"] = [event()]
         result = self.selected("8")
         self.assertTrue(any("a-bot/issue-7" in warning for warning in result["warnings"]))
         self.run_queue(phase="publish", error="No eligible")
@@ -251,47 +239,16 @@ class QueueTests(unittest.TestCase):
                 self.selected("")
                 self.run_queue(phase="publish", error="No eligible")
 
-    def test_latest_a_bot_label_must_be_authorized(self):
-        for events in (
-            [], [event(), event(action="unlabeled")],
-            [event(), event(actor="someone-else", day=2)],
-        ):
-            with self.subTest(events=events):
-                self.data["events"]["7"] = events
-                self.selected("")
-                self.run_queue(phase="publish", error="No eligible")
-        self.data["events"]["7"].append(event(day=3))
-        self.selected("7")
-
-    def test_resume_needs_owner_unpause_and_new_owner_direction(self):
-        self.data["events"]["7"] += [
-            event("needs-info", actor="github-actions[bot]", day=2),
-            event("needs-info", "unlabeled", day=4),
-        ]
-        comment = {
-            "user": {"login": "jsturtevant"}, "created_at": "2026-01-03T12:00:00Z",
-            "body": "Use the first option, keeping the current API.",
-        }
-        self.data["comments"]["7"] = [comment]
-        self.context.update(eventName="issues", payload={
+    def test_maintainer_unpause_returns_issue_to_queue(self):
+        self.context.update(actor="another-maintainer", eventName="issues", payload={
             "action": "unlabeled", "label": {"name": "needs-info"}, "issue": issue(),
         })
-        result = self.selected("7")
-        self.assertEqual(result["outputs"]["resume_after"], "2026-01-02T12:00:00Z")
-        self.selected("7", phase="publish")
-        for changed in (
-            {**comment, "user": {"login": "someone-else"}},
-            {**comment, "created_at": "2026-01-01T12:00:00Z"},
-            {**comment, "body": "   "},
-        ):
-            with self.subTest(comment=changed):
-                self.data["comments"]["7"] = [changed]
-                self.selected("")
-                self.run_queue(phase="publish", error="No eligible")
-        self.data["comments"]["7"] = [comment]
-        self.data["events"]["7"][-1]["actor"]["login"] = "someone-else"
+        self.data["issues"][0] = issue(labels=("a-bot", "needs-info"))
         self.selected("")
         self.run_queue(phase="publish", error="No eligible")
+        self.data["issues"][0] = issue()
+        self.selected("7")
+        self.selected("7", phase="publish")
 
     def test_previous_open_closed_or_merged_proposal_is_not_recreated(self):
         for state in ("open", "closed"):
@@ -313,7 +270,6 @@ class QueueTests(unittest.TestCase):
 
     def test_publisher_requires_a_pinned_issue_and_never_switches_to_another(self):
         self.data["issues"].append(issue(8))
-        self.data["events"]["8"] = [event()]
         self.data["issues"][0] = issue(labels=("a-bot", "needs-info"))
         self.selected("8")
         self.run_queue(phase="publish", error="No eligible")
@@ -322,16 +278,70 @@ class QueueTests(unittest.TestCase):
     def test_api_errors_fail_instead_of_appearing_as_an_empty_queue(self):
         for endpoint in (
             "pulls.list", "issues.listForRepo", "issues.get",
-            "issues.listEvents", "repos.getBranch",
+            "repos.getBranch",
         ):
             with self.subTest(endpoint=endpoint):
                 self.data["error"] = endpoint
                 self.run_queue(error="API unavailable")
-        self.data["events"]["7"] += [
-            event("needs-info", day=2), event("needs-info", "unlabeled", day=3),
+
+    def test_publisher_rejects_artifact_branch_for_another_issue(self):
+        for kind in ("create_pull_request", "create-pull-request"):
+            for branch in ("a-bot/issue-8", "a-bot/issue-7-extra", None):
+                with self.subTest(kind=kind, branch=branch):
+                    self.data["output"] = {"items": [{"type": kind, "branch": branch}]}
+                    self.run_queue(phase="publish", error="does not match selected issue")
+            self.data["output"] = {
+                "items": [{"type": kind, "branch": "a-bot/issue-7"}],
+            }
+            self.selected("7", phase="publish")
+
+    def test_publisher_fails_explicitly_when_agent_artifact_is_missing(self):
+        self.data["missing_output"] = True
+        self.run_queue(phase="publish", error="Missing agent output; refusing publication")
+
+    def test_maintenance_cannot_replay_around_queue_checks(self):
+        maintenance = yaml.safe_load(
+            (ROOT / ".github/workflows/agentics-maintenance.yml").read_text()
+        )
+        self.assertNotIn("apply_safe_outputs", maintenance["jobs"].keys())
+        self.assertNotIn("label_apply_safe_outputs", maintenance["jobs"].keys())
+        self.assertNotIn("apply_safe_outputs_replay.cjs", yaml.safe_dump(maintenance))
+
+    def test_publisher_validates_the_same_artifact_the_handler_reads(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-issues.lock.yml").read_text()
+        )
+        steps = lock["jobs"]["safe_outputs"]["steps"]
+        setup = next(s for s in steps if s.get("id") == "setup-agent-output-env")
+        gate = next(s for s in steps if s.get("name") == "Recheck queue before publishing")
+        handler = next(s for s in steps if s.get("id") == "process_safe_outputs")
+        self.assertLess(steps.index(setup), steps.index(gate))
+        self.assertLess(steps.index(gate), steps.index(handler))
+        self.assertEqual(gate["env"]["GH_AW_AGENT_OUTPUT"],
+                         handler["env"]["GH_AW_AGENT_OUTPUT"])
+        self.assertEqual(gate["with"]["script"], self.publisher)
+
+    def test_other_maintainers_can_enqueue_issues(self):
+        self.context.update(actor="another-maintainer", eventName="issues", payload={
+            "action": "labeled", "label": {"name": "a-bot"}, "issue": issue(),
+        })
+        self.selected("7")
+        self.selected("7", phase="publish")
+        self.context.update(eventName="schedule", payload={})
+        self.selected("7")
+
+    def test_native_activation_does_not_reject_triage_labelers(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-issues.lock.yml").read_text()
+        )
+        membership = [
+            s["env"]["GH_AW_REQUIRED_ROLES"]
+            for s in lock["jobs"]["pre_activation"]["steps"]
+            if "GH_AW_REQUIRED_ROLES" in s.get("env", {})
         ]
-        self.data["error"] = "issues.listComments"
-        self.run_queue(error="API unavailable")
+        self.assertTrue(membership)
+        for roles in membership:
+            self.assertIn("triage", roles.split(","))
 
 
 if __name__ == "__main__":
