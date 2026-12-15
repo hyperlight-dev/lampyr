@@ -949,6 +949,107 @@ func TestControllerUsesAutoscalerConfigForReuseTarget(t *testing.T) {
 	}
 }
 
+func TestControllerNeverRestoresSupersededRevisionUID(t *testing.T) {
+	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
+	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	one := int64(1)
+	revisionA := &servingv1.Revision{
+		TypeMeta: metav1.TypeMeta{APIVersion: "serving.knative.dev/v1", Kind: "Revision"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "recreated-00001",
+			Namespace: "default",
+			UID:       "uid-a",
+			Labels:    map[string]string{"serving.knative.dev/routingState": "active"},
+			Annotations: map[string]string{
+				"lampyr.dev/fiberd-template": "reg.example/app@sha256:" + strings.Repeat("d", 64),
+				"lampyr.dev/execution-mode":  project.ExecutionFresh,
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &one,
+			PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name: "user-container",
+			}}},
+		},
+	}
+	revisionA.Status.InitializeConditions()
+	revisionA.Status.MarkResourcesAvailableTrue()
+	revisionA.Status.MarkContainerHealthyTrue()
+	revisionA.Status.MarkActiveTrue()
+	toU := func(obj any) *unstructured.Unstructured {
+		m, convErr := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+		if convErr != nil {
+			t.Fatal(convErr)
+		}
+		return &unstructured.Unstructured{Object: m}
+	}
+	api := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			revisionGVR: "RevisionList",
+			kingressGVR: "IngressList",
+		},
+		toU(revisionA),
+	)
+	var rejectProbe bool
+	probe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if rejectProbe {
+			http.Error(w, "hold", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(probe.Close)
+	controller := &Controller{
+		API:                api,
+		Router:             router,
+		Table:              NewTable(),
+		SyncRevisions:      true,
+		ConfigPath:         filepath.Join(t.TempDir(), "config.yaml"),
+		CertsDir:           filepath.Join(t.TempDir(), "certs"),
+		GenerationProbeURL: probe.URL,
+		ProbeWaitTimeout:   30 * time.Millisecond,
+	}
+	if err := controller.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	revisionB := revisionA.DeepCopy()
+	revisionB.UID = "uid-b"
+	revisionB.Status = servingv1.RevisionStatus{}
+	revisionB.Status.InitializeConditions()
+	if _, err := api.Resource(revisionGVR).Namespace("default").Update(
+		context.Background(),
+		toU(revisionB),
+		metav1.UpdateOptions{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	rejectProbe = true
+	controller.lastReadyGen = "force-replacement-probe"
+	if err := controller.Sync(context.Background()); err == nil {
+		t.Fatal("replacement generation unexpectedly acknowledged")
+	}
+	if err := api.Resource(revisionGVR).Namespace("default").Delete(
+		context.Background(),
+		"recreated-00001",
+		metav1.DeleteOptions{},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Sync(context.Background()); err == nil {
+		t.Fatal("delete generation unexpectedly acknowledged")
+	}
+	if restored, ok := router.Revisions()["default/recreated-00001"]; ok && restored.UID == "uid-a" {
+		t.Fatalf("superseded UID A was restored after UID B disappeared: %+v", restored)
+	}
+}
+
 func TestControllerFollowUpReviewFixes(t *testing.T) {
 	fc := &fakeFiberClient{endpoint: "10.244.0.10:30001"}
 	router, err := fiberdintegration.NewRouter(fakeHomeResolver{client: fc}, "")

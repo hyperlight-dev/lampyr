@@ -136,17 +136,18 @@ type Controller struct {
 	HTTPClient         *http.Client
 	Now                func() time.Time
 
-	syncMu          sync.Mutex
-	hasConfirmedGen bool
-	lastReadyGen    string
-	readyUIDs       map[string]string
-	kourierGenSeen  map[string]time.Time
-	liveRules       []RouteRule
-	liveCertDirs    map[string]bool
-	liveDefaultTLS  defaultTLSState
-	liveReferenced  map[string]bool
-	liveRevisions   map[string]fiberdintegration.RevisionRoute
-	pendingGens     []stagedGeneration
+	syncMu             sync.Mutex
+	hasConfirmedGen    bool
+	lastReadyGen       string
+	readyUIDs          map[string]string
+	kourierGenSeen     map[string]time.Time
+	liveRules          []RouteRule
+	liveCertDirs       map[string]bool
+	liveDefaultTLS     defaultTLSState
+	liveReferenced     map[string]bool
+	liveRevisions      map[string]fiberdintegration.RevisionRoute
+	latestRevisionUIDs map[string]string
+	pendingGens        []stagedGeneration
 }
 
 func acceptsIngressClass(annotations map[string]string) bool {
@@ -160,6 +161,7 @@ type clusterRevisionSnapshot struct {
 	active    map[string]bool
 	lampyr    map[string]bool
 	nonLampyr map[string]bool
+	uids      map[string]string
 }
 
 func (c *Controller) loadAutoscalerConfig(ctx context.Context) (*autoscalerconfig.Config, error) {
@@ -208,6 +210,7 @@ func (c *Controller) buildClusterRevisions(
 		active:    make(map[string]bool, len(list.Items)),
 		lampyr:    make(map[string]bool, len(list.Items)),
 		nonLampyr: make(map[string]bool),
+		uids:      make(map[string]string, len(list.Items)),
 	}
 	for i := range list.Items {
 		item := &list.Items[i]
@@ -220,6 +223,7 @@ func (c *Controller) buildClusterRevisions(
 			continue
 		}
 		snap.lampyr[key] = true
+		snap.uids[key] = string(item.GetUID())
 		var rev servingv1.Revision
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(item.Object, &rev); err != nil {
 			log.Printf("decode Knative Revision %s: %v", key, err)
@@ -380,8 +384,19 @@ func (c *Controller) Sync(ctx context.Context) error {
 		}
 		revisions = revSnap.routes
 		stagedRevisions = cloneRevisionMap(revSnap.routes)
+		if c.latestRevisionUIDs == nil {
+			c.latestRevisionUIDs = make(map[string]string)
+		}
+		for key, uid := range revSnap.uids {
+			if uid != "" {
+				c.latestRevisionUIDs[key] = uid
+			}
+		}
 		retainOldRev := func(k string, old fiberdintegration.RevisionRoute) {
 			if old.Unready || !old.Routed {
+				return
+			}
+			if latestUID := c.latestRevisionUIDs[k]; old.UID != "" && latestUID != "" && old.UID != latestUID {
 				return
 			}
 			// Never overwrite an existing Revision or rebind to a recreated UID.
