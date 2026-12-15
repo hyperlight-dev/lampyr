@@ -1133,6 +1133,8 @@ func (router *Router) Close() error {
 // retried, if set, is told of each retry.
 type reverifyFunc func(context.Context, func(string)) (consumer.Fiber, bool, error)
 
+var errRevisionChanged = errors.New("Revision changed during Fiber acquisition")
+
 func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(LeaseOutcome), error) {
 	fiber, finish, _, err := router.acquireSlot(ctx, request, namespace, revision, execution, retried, nil)
 	return fiber, finish, err
@@ -1185,6 +1187,26 @@ func (router *Router) nextRetryGrant(
 }
 
 func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+	return router.acquireSlotAtGeneration(
+		ctx,
+		request,
+		namespace,
+		revision,
+		0,
+		execution,
+		retried,
+		onCache,
+	)
+}
+
+func (router *Router) acquireSlotAtGeneration(
+	ctx, request context.Context,
+	namespace, revision string,
+	revisionGeneration uint64,
+	execution project.ExecutionPolicy,
+	retried func(reason string),
+	onCache func(result string),
+) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
@@ -1194,7 +1216,17 @@ func (router *Router) acquireSlot(ctx, request context.Context, namespace, revis
 	}
 	deadline := time.Now().Add(router.AcquireTimeout)
 	for attempt := 0; ; attempt++ {
-		fiber, finish, reverify, err := router.clone(request, deadline, attempt == 0, namespace, revision, execution, grant, onCache)
+		fiber, finish, reverify, err := router.clone(
+			request,
+			deadline,
+			attempt == 0,
+			namespace,
+			revision,
+			revisionGeneration,
+			execution,
+			grant,
+			onCache,
+		)
 		if err == nil {
 			return fiber, finish, reverify, nil
 		}
@@ -1516,9 +1548,25 @@ func (router *Router) completeFlight(
 	}
 }
 
-func (router *Router) clone(request context.Context, deadline time.Time, whole bool, namespace, revision string, execution project.ExecutionPolicy, grant HomeGrant, onCache func(string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+func (router *Router) clone(
+	request context.Context,
+	deadline time.Time,
+	whole bool,
+	namespace, revision string,
+	revisionGeneration uint64,
+	execution project.ExecutionPolicy,
+	grant HomeGrant,
+	onCache func(string),
+) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
+		router.mu.RLock()
+		currentGeneration := router.generations[poolKey]
+		router.mu.RUnlock()
+		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+			drop(grant.Client)
+			return consumer.Fiber{}, nil, nil, errRevisionChanged
+		}
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
 		fiber, err := grant.Client.Clone(cloneCtx, grant.Token, "", time.Until(deadline), nil)
 		cut := !whole && cloneCtx.Err() != nil
@@ -1529,6 +1577,13 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 				router.forgetHome(request, namespace, revision, grant.UID, err)
 			}
 			return consumer.Fiber{}, nil, nil, err
+		}
+		router.mu.RLock()
+		currentGeneration = router.generations[poolKey]
+		router.mu.RUnlock()
+		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
+			return consumer.Fiber{}, nil, nil, errRevisionChanged
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
@@ -1543,6 +1598,11 @@ func (router *Router) clone(request context.Context, deadline time.Time, whole b
 		}
 	}
 	router.mu.Lock()
+	if revisionGeneration != 0 && router.generations[poolKey] != revisionGeneration {
+		router.mu.Unlock()
+		drop(grant.Client)
+		return consumer.Fiber{}, nil, nil, errRevisionChanged
+	}
 	slotCap := int64(1)
 	slotTarget := 1.0
 	if rev, ok := router.revisions[poolKey]; ok {
@@ -2333,8 +2393,10 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		http.Error(w, "invalid Knative Revision selection", http.StatusBadRequest)
 		return
 	}
+	revisionKey := namespace + "/" + revisionName
 	router.mu.RLock()
-	revision, known := router.revisions[namespace+"/"+revisionName]
+	revision, known := router.revisions[revisionKey]
+	revisionGeneration := router.generations[revisionKey]
 	router.mu.RUnlock()
 	if !known || revision.Unready {
 		http.Error(w, "Knative Revision is not ready", http.StatusServiceUnavailable)
@@ -2350,7 +2412,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	netheader.RewriteHostOut(request)
 	// Labels come only from Revisions the router has a route for, and are
 	// recorded only while that route still exists.
-	metrics := router.metricsFor(namespace, revision.Revision)
+	metrics := revisionMetrics{router: router, key: revisionKey, generation: revisionGeneration}
 	recorder := &statusRecorder{ResponseWriter: w}
 	w = recorder
 	clientCtx := request.Context()
@@ -2444,8 +2506,8 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	}
 	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
-	fiber, finish, reverify, err := router.acquireSlot(
-		acquireCtx, acquireTraceCtx, namespace, revision.Revision, execution, onRetry,
+	fiber, finish, reverify, err := router.acquireSlotAtGeneration(
+		acquireCtx, acquireTraceCtx, namespace, revision.Revision, revisionGeneration, execution, onRetry,
 		recordReuseCache,
 	)
 	stopAcquire()
