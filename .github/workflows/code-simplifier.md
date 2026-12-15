@@ -2,9 +2,7 @@
 name: Code Simplifier
 description: Proposes one tested, behavior-preserving simplification to Lampyr in a draft pull request
 on:
-  slash_command:
-    name: simplify
-    events: [pull_request_comment]
+  schedule: daily
   workflow_dispatch:
   skip-if-match: 'is:pr is:open in:title "[code-simplifier]"'
 
@@ -34,12 +32,22 @@ steps:
       go-version-file: go.mod
       cache: false
   - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-  - name: Prepare portable test dependencies
-    run: |
-      python3 -m pip install --require-hashes -r providers/test-requirements.txt
-      for project in cli helper; do
-        (cd "$project" && rustc --version)
-      done
+  - name: Set up CLI Rust toolchain
+    uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+    with:
+      rust-src-dir: cli
+      cache: "false"
+      matcher: "false"
+      build-warnings: ""
+  - name: Set up helper Rust toolchain
+    uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+    with:
+      rust-src-dir: helper
+      cache: "false"
+      matcher: "false"
+      build-warnings: ""
+  - name: Install Python test dependencies
+    run: python3 -m pip install --require-hashes -r providers/test-requirements.txt
 
 tools:
   github:
@@ -90,9 +98,7 @@ Prefer explicit, readable code over fewer lines.
 Read `CONTRIBUTING.md`, applicable repository instructions, nearby code and tests,
 and the relevant Justfile before editing. Start from the checked-out `main`.
 
-Do not follow the standard PR-context checkout claim: this workflow disables PR
-checkout, so the workspace must contain `main`, not the triggering PR. Before
-branching, run `git rev-parse HEAD`, `git rev-parse origin/main`, and
+Before branching, run `git rev-parse HEAD`, `git rev-parse origin/main`, and
 `git status --porcelain`. The commit IDs must match and the working tree must be
 clean. Otherwise, use `noop`; do not switch to or fetch the PR branch.
 
@@ -100,13 +106,6 @@ Use GitHub and git history to inspect code changed in the last 24 hours. Focus o
 Go in `cmd/` and `internal/`, Rust in `cli/` and `helper/`, and Python in
 `providers/` and `scripts/`. Look for needless branching, duplication, or a
 confusing local abstraction. Check existing PRs to avoid duplicating work.
-
-{{#if ${{ github.event.issue.number }}}}
-This was requested from PR #${{ github.event.issue.number }}. Use its changed
-files to narrow the search, but improve only their versions already on `main`.
-Do not check out or copy unmerged PR code. Create a separate PR against `main`,
-not an update to the triggering PR.
-{{/if}}
 
 Preserve public APIs, CLI output and exit codes, provider contracts, concurrency
 semantics, permission checks, and Fiber isolation. Do not add features, upgrade
