@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  GOPROXY: "https://proxy.golang.org|direct"
+
 concurrency:
   # A pull request's runs share a group, so a newer push replaces the older
   # run; every other run (each commit on main) gets a group of its own.

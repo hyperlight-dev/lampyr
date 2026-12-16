@@ -20,6 +20,7 @@ concurrency:
 env:
   IMAGE_PREFIX: ghcr.io/hyperlight-dev/lampyr
   PREVIEW_TAG: preview-release
+  GOPROXY: "https://proxy.golang.org|direct"
 
 jobs:
   version:

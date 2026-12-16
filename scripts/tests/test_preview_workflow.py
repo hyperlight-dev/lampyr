@@ -259,6 +259,16 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertIn('[[ "$conclusion" != "success" ]]', wait["run"])
         self.assertIn("Timed out waiting for CI on $GITHUB_SHA", wait["run"])
 
+    def test_go_module_downloads_fall_back_on_proxy_transport_errors(self):
+        self.assertEqual(
+            self.ci["env"]["GOPROXY"],
+            "https://proxy.golang.org|direct",
+        )
+        self.assertEqual(
+            self.workflow["env"]["GOPROXY"],
+            "https://proxy.golang.org|direct",
+        )
+
     def test_actions_are_pinned_and_checkouts_drop_credentials(self):
         counts = Counter()
         for job in self.jobs.values():
