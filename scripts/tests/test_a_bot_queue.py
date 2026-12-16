@@ -124,7 +124,11 @@ class QueueTests(unittest.TestCase):
                     "data": self.data, "context": self.context,
                 }),
                 env={
-                    **os.environ, "QUEUE_PHASE": phase, "QUEUE_ISSUE": selected,
+                    **os.environ, "QUEUE_PHASE": phase,
+                    "QUEUE_ISSUE": selected if phase == "publish" else str(
+                        self.context["payload"].get("issue", {}).get("number") or
+                        self.context["payload"].get("inputs", {}).get("issue_number", "")
+                    ),
                     "GH_AW_AGENT_OUTPUT": "" if self.data.get("missing_output") else str(output),
                 },
                 capture_output=True, text=True,
@@ -149,16 +153,20 @@ class QueueTests(unittest.TestCase):
         self.selected("7")
 
     def test_label_events_require_the_right_change(self):
+        condition = (
+            "github.event_name != 'issues' || "
+            "(github.event.action == 'labeled' && github.event.label.name == 'a-bot') || "
+            "(github.event.action == 'unlabeled' && github.event.label.name == 'needs-info')"
+        )
+        self.assertEqual(self.workflow["jobs"]["issue_queue"]["if"], condition)
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-issues.lock.yml").read_text()
+        )
+        self.assertIn(condition, lock["jobs"]["issue_queue"]["if"])
         self.context.update(eventName="issues", payload={
             "action": "labeled", "label": {"name": "a-bot"}, "issue": issue(),
         })
         self.selected("7")
-        for action, label in (
-            ("unlabeled", "a-bot"), ("labeled", "needs-info"),
-        ):
-            with self.subTest(action=action, label=label):
-                self.context["payload"].update(action=action, label={"name": label})
-                self.assertEqual(self.selected("")["calls"], [])
 
     def test_dispatch_validates_input_and_cannot_bypass_authorization(self):
         self.context.update(eventName="workflow_dispatch", payload={
@@ -294,6 +302,26 @@ class QueueTests(unittest.TestCase):
                 "items": [{"type": kind, "branch": "a-bot/issue-7"}],
             }
             self.selected("7", phase="publish")
+
+    def test_publisher_rejects_unconfigured_output_types(self):
+        for kind in (
+            "create_report_incomplete_issue", "create-report-incomplete-issue",
+            "report_missing_data", "create_issue", None,
+        ):
+            with self.subTest(kind=kind):
+                self.data["output"] = {"items": [{"type": kind}]}
+                self.run_queue(phase="publish", error="Unsupported safe-output type")
+
+    def test_publisher_accepts_only_the_intended_actions(self):
+        for separator in ("_", "-"):
+            with self.subTest(separator=separator):
+                self.data["output"] = {
+                    "items": [
+                        {"type": kind.replace("_", separator), "branch": "a-bot/issue-7"}
+                        for kind in ("create_pull_request", "add_labels", "add_comment", "noop")
+                    ],
+                }
+                self.selected("7", phase="publish")
 
     def test_publisher_fails_explicitly_when_agent_artifact_is_missing(self):
         self.data["missing_output"] = True

@@ -7,6 +7,7 @@ on:
   report-blocked-version: false
   issues:
     types: [labeled, unlabeled]
+    names: [a-bot, needs-info]
   schedule: daily
   workflow_dispatch:
     inputs:
@@ -38,6 +39,10 @@ network:
 
 jobs:
   issue_queue:
+    if: >-
+      github.event_name != 'issues' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'a-bot') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'needs-info')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,6 +56,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           QUEUE_PHASE: select
+          QUEUE_ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
         with:
           script: &select_issue |
             const repo = context.repo;
@@ -77,25 +83,8 @@ jobs:
             if (!["select", "publish"].includes(process.env.QUEUE_PHASE)) {
               throw new Error("Unknown queue phase");
             }
-            if (context.eventName === "issues") {
-              const { action, label, issue } = context.payload;
-              if (issue.pull_request ||
-                  !((action === "labeled" && label.name === "a-bot") ||
-                    (action === "unlabeled" && label.name === "needs-info"))) {
-                return skip("Not a queue label event");
-              }
-            } else if (!["workflow_dispatch", "schedule"].includes(context.eventName)) {
-              return skip("Not a queue trigger");
-            }
-            let requested;
-            if (publishing) {
-              requested = number(process.env.QUEUE_ISSUE);
-            } else if (context.eventName === "issues") {
-              requested = number(context.payload.issue.number);
-            } else if (context.eventName === "workflow_dispatch" &&
-                       context.payload.inputs?.issue_number) {
-              requested = number(context.payload.inputs.issue_number);
-            }
+            const requested = publishing || process.env.QUEUE_ISSUE ?
+              number(process.env.QUEUE_ISSUE) : undefined;
             if (publishing) {
               if (!process.env.GH_AW_AGENT_OUTPUT) {
                 throw new Error("Missing agent output; refusing publication");
@@ -104,16 +93,19 @@ jobs:
                 process.env.GH_AW_AGENT_OUTPUT, "utf8"));
               if (!Array.isArray(output.items)) throw new Error("Missing safe-output items");
               for (const item of output.items) {
-                if (["create_pull_request", "create-pull-request"].includes(item.type) &&
-                    item.branch !== `a-bot/issue-${requested}`) {
+                const type = typeof item?.type === "string" ? item.type.replaceAll("-", "_") : "";
+                if (!["create_pull_request", "add_labels", "add_comment", "noop"].includes(type)) {
+                  throw new Error(`Unsupported safe-output type: ${item?.type}`);
+                }
+                if (type === "create_pull_request" && item.branch !== `a-bot/issue-${requested}`) {
                   throw new Error("PR branch does not match selected issue");
                 }
               }
             }
-            const open = await list(github.rest.pulls.list, { state: "open" });
-            if (open.filter(pr => has(pr, "a-bot-fix") ||
-                (pr.head.repo?.full_name === `${repo.owner}/${repo.repo}` &&
-                 pr.head.ref.startsWith("a-bot/"))).length >= 3) {
+            const local = pr => pr.head.repo?.full_name === `${repo.owner}/${repo.repo}`;
+            const proposals = await list(github.rest.pulls.list, { state: "all" });
+            if (proposals.filter(pr => pr.state === "open" &&
+                (has(pr, "a-bot-fix") || (local(pr) && pr.head.ref.startsWith("a-bot/")))).length >= 3) {
               return skip("The three-PR queue is full");
             }
             const candidates = requested ? [{ number: requested }] :
@@ -125,11 +117,8 @@ jobs:
               const params = { issue_number };
               const issue = (await github.rest.issues.get({ ...repo, ...params })).data;
               if (!eligible(issue)) continue;
-              const previous = await list(github.rest.pulls.list, {
-                state: "all", head: `${repo.owner}:a-bot/issue-${issue_number}`
-              });
-              if (previous.length) continue;
               const branch = `a-bot/issue-${issue_number}`;
+              if (proposals.some(pr => local(pr) && pr.head.ref === branch)) continue;
               let reserved = false;
               try {
                 await github.rest.repos.getBranch({ ...repo, branch });
@@ -153,6 +142,9 @@ jobs:
 
 safe-outputs:
   report-issues: false
+  report-incomplete: false
+  report-missing-tool: false
+  report-missing-data: false
   steps:
     - name: Recheck queue before publishing
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -194,10 +186,9 @@ source-sha: "139fa09ef17cde4135e696ff8e7af09bc5ddfa6e"
 # Lampyr A-Bot Issue Queue
 
 Work on ONLY issue #${{ needs.issue_queue.outputs.issue_number }} in this
-repository. As in the upstream Issue Monster queue, the `a-bot` label marks
-maintainer-approved work; GitHub controls who can apply it. The read-only selector
-pins one eligible issue, excludes previous proposals, and enforces the
-three-open-PR cap. Never select a different issue.
+repository. The `a-bot` label marks approved work; GitHub controls who can apply it.
+The trusted selector and publisher enforce eligibility, duplicate protection,
+and the three-open-PR cap. Never select a different issue.
 Finding no safe useful change is a successful result: use `noop`. You do not
 have to find a fix or invent an issue.
 

@@ -1,5 +1,5 @@
-# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"623a272cfb1565cec4a584ee8896d698f1950a63f68a09b246bde83c92674aae","body_hash":"773dd1137012581857e73bba538101cb9ad10aeb944ddcc0fd44f89a564d84fc","compiler_version":"v1.4.8","strict":true,"agent_id":"copilot","engine_versions":{"copilot":"1.0.115"}}
-# gh-aw-manifest: {"version":1,"secrets":["GH_AW_CI_TRIGGER_TOKEN","GH_AW_DEFAULT_OTLP_ENDPOINT","GH_AW_DEFAULT_OTLP_HEADERS","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN"],"actions":[{"repo":"actions-rust-lang/setup-rust-toolchain","sha":"a188e68d0fd2bd36ad51dccb2b07ba6e75105f30","version":"v2.0.1"},{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"v7.0.1"},{"repo":"actions/download-artifact","sha":"9000827ccba6bdab643e8b6fd33ac0654aef8333","version":"v8.0.2"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"v9.0.0"},{"repo":"actions/setup-go","sha":"d8cbb8045d7f43706b9177cceb36c1f91a6644d5","version":"v7.1.0"},{"repo":"actions/setup-node","sha":"8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce","version":"v7.2.0"},{"repo":"actions/setup-python","sha":"6d4fd22b20465ccc0f7354476588e8df7c9ca0e0","version":"v7.1.0"},{"repo":"actions/upload-artifact","sha":"cf430e030ddbb5b0abf93d22962f4752f3646cd9","version":"v7.0.2"},{"repo":"extractions/setup-just","sha":"53165ef7e734c5c07cb06b3c8e7b647c5aa16db3","version":"v4.0.0"},{"repo":"github/gh-aw-actions/setup","sha":"77d9990c6365a3aec005be071518ac236abafce5","version":"v1.4.8"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.29.23@sha256:eadd6294db82f613ec5be5a5c281c7ca9860aed389b4ce9cd61a7e635d156709"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.23@sha256:d108c634a496c11cc62f579b0e05ef47295e91ae97cfeec9ae6b9798dfdc0347"},{"image":"ghcr.io/github/gh-aw-firewall/router:0.29.23@sha256:a606beb60fca03f05594911f3ada916f7ca4fd0342707c192b94710383dd5b66"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.29.23@sha256:b19f240211cbdeee913165252b91078a5dd1118c25292365ef5dea343adcc6f2"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.5.17","digest":"sha256:729e3f7660f5111f89141e4f1797b3a96020cbcd581978482fb072e78e69a343","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.5.17@sha256:729e3f7660f5111f89141e4f1797b3a96020cbcd581978482fb072e78e69a343"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:1ee08ba84b321ff231ca905b73e6e7da8f5fd177bcc6433a56631fce2b5a0f2f","pinned_image":"ghcr.io/github/gh-aw-node@sha256:1ee08ba84b321ff231ca905b73e6e7da8f5fd177bcc6433a56631fce2b5a0f2f"},{"image":"ghcr.io/github/github-mcp-server:v2.3.0","digest":"sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6","pinned_image":"ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6"}],"mcp_servers":[{"name":"github","tools":["get_commit","get_file_contents","get_latest_release","get_me","get_pull_request","get_pull_request_comments","get_pull_request_diff","get_pull_request_files","get_pull_request_review_comments","get_pull_request_reviews","get_pull_request_status","get_release_by_tag","get_tag","issue_read","list_branches","list_commits","list_issue_types","list_issues","list_pull_requests","list_releases","list_starred_repositories","list_tags","pull_request_read","search_code","search_issues","search_pull_requests","search_repositories"]},{"name":"safeoutputs","tools":["add_comment","add_labels","create_pull_request","noop","report_incomplete","report_missing_data","report_missing_tool"]}],"threat_detection":{"mode":"enabled"},"admission":false,"agent_metadata":{}}
+# gh-aw-metadata: {"schema_version":"v4","frontmatter_hash":"d09fdfc63a5ca70ec0359e68c7c734e26718b9d237ca6b60acd3c0a1ee7c20c9","body_hash":"9408671b892764212d72e35b45ea40612c252563fbc46c3f9bd06eb21e257568","compiler_version":"v1.4.8","strict":true,"agent_id":"copilot","engine_versions":{"copilot":"1.0.115"}}
+# gh-aw-manifest: {"version":1,"secrets":["GH_AW_CI_TRIGGER_TOKEN","GH_AW_DEFAULT_OTLP_ENDPOINT","GH_AW_DEFAULT_OTLP_HEADERS","GH_AW_GITHUB_MCP_SERVER_TOKEN","GH_AW_GITHUB_TOKEN","GITHUB_TOKEN"],"actions":[{"repo":"actions-rust-lang/setup-rust-toolchain","sha":"a188e68d0fd2bd36ad51dccb2b07ba6e75105f30","version":"v2.0.1"},{"repo":"actions/checkout","sha":"3d3c42e5aac5ba805825da76410c181273ba90b1","version":"v7.0.1"},{"repo":"actions/download-artifact","sha":"9000827ccba6bdab643e8b6fd33ac0654aef8333","version":"v8.0.2"},{"repo":"actions/github-script","sha":"3a2844b7e9c422d3c10d287c895573f7108da1b3","version":"v9.0.0"},{"repo":"actions/setup-go","sha":"d8cbb8045d7f43706b9177cceb36c1f91a6644d5","version":"v7.1.0"},{"repo":"actions/setup-node","sha":"8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce","version":"v7.2.0"},{"repo":"actions/setup-python","sha":"6d4fd22b20465ccc0f7354476588e8df7c9ca0e0","version":"v7.1.0"},{"repo":"actions/upload-artifact","sha":"cf430e030ddbb5b0abf93d22962f4752f3646cd9","version":"v7.0.2"},{"repo":"extractions/setup-just","sha":"53165ef7e734c5c07cb06b3c8e7b647c5aa16db3","version":"v4.0.0"},{"repo":"github/gh-aw-actions/setup","sha":"77d9990c6365a3aec005be071518ac236abafce5","version":"v1.4.8"}],"containers":[{"image":"ghcr.io/github/gh-aw-firewall/agent:0.29.23@sha256:eadd6294db82f613ec5be5a5c281c7ca9860aed389b4ce9cd61a7e635d156709"},{"image":"ghcr.io/github/gh-aw-firewall/api-proxy:0.29.23@sha256:d108c634a496c11cc62f579b0e05ef47295e91ae97cfeec9ae6b9798dfdc0347"},{"image":"ghcr.io/github/gh-aw-firewall/router:0.29.23@sha256:a606beb60fca03f05594911f3ada916f7ca4fd0342707c192b94710383dd5b66"},{"image":"ghcr.io/github/gh-aw-firewall/squid:0.29.23@sha256:b19f240211cbdeee913165252b91078a5dd1118c25292365ef5dea343adcc6f2"},{"image":"ghcr.io/github/gh-aw-mcpg:v0.5.17","digest":"sha256:729e3f7660f5111f89141e4f1797b3a96020cbcd581978482fb072e78e69a343","pinned_image":"ghcr.io/github/gh-aw-mcpg:v0.5.17@sha256:729e3f7660f5111f89141e4f1797b3a96020cbcd581978482fb072e78e69a343"},{"image":"ghcr.io/github/gh-aw-node","digest":"sha256:1ee08ba84b321ff231ca905b73e6e7da8f5fd177bcc6433a56631fce2b5a0f2f","pinned_image":"ghcr.io/github/gh-aw-node@sha256:1ee08ba84b321ff231ca905b73e6e7da8f5fd177bcc6433a56631fce2b5a0f2f"},{"image":"ghcr.io/github/github-mcp-server:v2.3.0","digest":"sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6","pinned_image":"ghcr.io/github/github-mcp-server:v2.3.0@sha256:f8ee4dedc7d5c8cb32854ab91cc92a31c55a8a5510708cf8742e9f9427588ca6"}],"mcp_servers":[{"name":"github","tools":["get_commit","get_file_contents","get_latest_release","get_me","get_pull_request","get_pull_request_comments","get_pull_request_diff","get_pull_request_files","get_pull_request_review_comments","get_pull_request_reviews","get_pull_request_status","get_release_by_tag","get_tag","issue_read","list_branches","list_commits","list_issue_types","list_issues","list_pull_requests","list_releases","list_starred_repositories","list_tags","pull_request_read","search_code","search_issues","search_pull_requests","search_repositories"]},{"name":"safeoutputs","tools":["add_comment","add_labels","create_pull_request","noop"]}],"threat_detection":{"mode":"enabled"},"admission":false,"agent_metadata":{}}
 # This file was automatically generated by gh-aw (v1.4.8). DO NOT EDIT. To debug this workflow, load the skill at https://github.com/github/gh-aw/blob/main/debug.md
 #
 #    ___                   _   _
@@ -63,6 +63,9 @@
 name: "A-Bot Issue Queue"
 on:
   issues:
+    # names: # Label filtering applied via job conditions
+    # - a-bot # Label filtering applied via job conditions
+    # - needs-info # Label filtering applied via job conditions
     types:
       - labeled
       - unlabeled
@@ -114,7 +117,10 @@ jobs:
     needs:
       - issue_queue
       - pre_activation
-    if: needs.pre_activation.outputs.activated == 'true' && (needs.issue_queue.outputs.issue_number != '')
+    if: >
+      needs.pre_activation.outputs.activated == 'true' && ((needs.issue_queue.outputs.issue_number != '') &&
+      (github.event_name != 'issues' || github.event.action != 'labeled' && github.event.action != 'unlabeled' ||
+      github.event.label.name == 'a-bot' || github.event.label.name == 'needs-info'))
     runs-on: ubuntu-slim
     # Permissions for the activation job (workflow permissions default to none).
     permissions:
@@ -361,7 +367,7 @@ jobs:
             <system>
           GH_AW_PROMPT_CONTENT_0001: |
             <safe-output-tools>
-            Tools: add_comment, create_pull_request, add_labels, report_missing_tool, report_missing_data, report_incomplete, noop(max:2)
+            Tools: add_comment, create_pull_request, add_labels, noop(max:2)
           GH_AW_PROMPT_CONTENT_0002: |
             </safe-output-tools>
           GH_AW_PROMPT_CONTENT_0003: "<github-context>\n{{#if __GH_AW_GITHUB_ACTOR__ }}\n- **actor**: __GH_AW_GITHUB_ACTOR__\n{{/if}}\n{{#if __GH_AW_GITHUB_REPOSITORY__ }}\n- **repository**: __GH_AW_GITHUB_REPOSITORY__\n{{/if}}\n{{#if __GH_AW_GITHUB_WORKSPACE__ }}\n- **workspace**: __GH_AW_GITHUB_WORKSPACE__\n{{/if}}\n{{#if __GH_AW_EXPR_7C248226__ }}\n- **issue-number**: #__GH_AW_EXPR_7C248226__\n{{/if}}\n{{#if __GH_AW_EXPR_0FB38B2A__ }}\n- Issue planning status context is available from the triggering event or inherited workflow context.\n- Status events may be repeated, stale, or out of order. Fetch the issue before acting on its latest status; do not infer deduplication from this context.\n- Issue search supports status qualifiers but may omit status details. Hydrate matches with `issue_read` (`get`) when status details are needed; never infer returned status from the search qualifier.\n{{/if}}\n{{#if __GH_AW_EXPR_C19C384F__ }}\n- **discussion-number**: #__GH_AW_EXPR_C19C384F__\n{{/if}}\n{{#if __GH_AW_EXPR_76DF9333__ }}\n- **pull-request-number**: #__GH_AW_EXPR_76DF9333__\n{{/if}}\n{{#if __GH_AW_EXPR_77C1A4D2__ }}\n- **comment-id**: __GH_AW_EXPR_77C1A4D2__\n{{/if}}\n{{#if __GH_AW_GITHUB_RUN_ID__ }}\n- **workflow-run-id**: __GH_AW_GITHUB_RUN_ID__\n{{/if}}\n- **checkouts**: The following repositories have been checked out and are available in the workspace:\n  - repo `__GH_AW_GITHUB_REPOSITORY__` → `__GH_AW_GITHUB_WORKSPACE__` (cwd) [full history, all branches available as remote-tracking refs]\n  - **Note**: The workspace path reported above may contain a separate shallow, credential-free checkout of the host repository. Use the exact checkout path shown for the repository you need. Before concluding that a branch is unavailable, confirm your working directory matches that path and inspect refs there. If the branch is not present in that checkout and is not listed as an additional fetched ref, it has NOT been checked out. For private repositories you cannot fetch it. If the branch is required and not available, exit with an error and ask the user to add it to the `fetch:` option of the `checkout:` configuration (e.g., `fetch: [\"refs/pulls/open/*\"]` for all open PR refs, or `fetch: [\"main\", \"feature/my-branch\"]` for specific branches).\n  - **Warning: No git credentials are available to the agent.** Credentials are\n    intentionally removed after the checkout step for security. This means any git\n    operation that needs to authenticate to the remote will fail. In private repositories, that includes:\n    - `git fetch`, `git pull`, `git clone`, and `git push` (direct push, not via safe-output tools)\n    - Checking out or switching to a remote branch that is not already fetched\n    - Deepening a shallow clone (`git fetch --unshallow`)\n    - On-demand blob fetches in partial/blobless clones (operations on files not in the initial checkout)\n    Do NOT attempt to configure credentials, run `git credential fill`, or modify `.gitconfig` —\n    authentication will not succeed. If you encounter credential prompts or authentication errors,\n    stop immediately and report the limitation rather than spending turns trying to work around it.\n</github-context>\n\n"
@@ -558,8 +564,9 @@ jobs:
       - activation
       - issue_queue
     if: >
-      (needs.issue_queue.outputs.issue_number != '') && (needs.activation.outputs.daily_ai_credits_exceeded != 'true' &&
-      needs.activation.outputs.daily_ai_credits_guardrail_status != 'quota_blocked')
+      ((needs.issue_queue.outputs.issue_number != '') && (github.event_name != 'issues' || github.event.action != 'labeled' &&
+      github.event.action != 'unlabeled' || github.event.label.name == 'a-bot' || github.event.label.name == 'needs-info')) &&
+      (needs.activation.outputs.daily_ai_credits_exceeded != 'true' && needs.activation.outputs.daily_ai_credits_guardrail_status != 'quota_blocked')
     runs-on: ubuntu-latest
     # Permissions for the agent job (workflow permissions default to none).
     permissions:
@@ -743,7 +750,7 @@ jobs:
         env:
           GH_AW_FILE_ROOT: "${{ runner.temp }}/gh-aw"
           GH_AW_FILE_CONFIG: "{\"files\":[{\"path\":\"safeoutputs/config.json\",\"content_env\":\"GH_AW_SAFE_OUTPUTS_CONFIG\"}]}"
-          GH_AW_SAFE_OUTPUTS_CONFIG: "{\"add_comment\":{\"footer\":false,\"max\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"add_labels\":{\"allowed\":[\"needs-info\"],\"create_if_missing\":true,\"max\":1,\"max_labels\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"create_pull_request\":{\"allowed_branches\":[\"a-bot/issue-${{ needs.issue_queue.outputs.issue_number }}\"],\"auto_close_issue\":false,\"base_branch\":\"main\",\"draft\":true,\"fallback_as_issue\":false,\"labels\":[\"a-bot-fix\",\"automation\"],\"max\":1,\"max_patch_files\":100,\"max_patch_size\":4096,\"preserve_branch_name\":true,\"protect_top_level_dot_folders\":true,\"protected_files\":[\"package.json\",\"bun.lockb\",\"bunfig.toml\",\"deno.json\",\"deno.jsonc\",\"deno.lock\",\"global.json\",\"NuGet.Config\",\"Directory.Packages.props\",\"mix.exs\",\"mix.lock\",\"go.mod\",\"go.sum\",\"stack.yaml\",\"stack.yaml.lock\",\"pom.xml\",\"build.gradle\",\"build.gradle.kts\",\"settings.gradle\",\"settings.gradle.kts\",\"gradle.properties\",\"package-lock.json\",\"yarn.lock\",\"pnpm-lock.yaml\",\"npm-shrinkwrap.json\",\"requirements.txt\",\"Pipfile\",\"Pipfile.lock\",\"pyproject.toml\",\"setup.py\",\"setup.cfg\",\"Gemfile\",\"Gemfile.lock\",\"uv.lock\",\"CODEOWNERS\",\"DESIGN.md\",\"README.md\",\"CONTRIBUTING.md\",\"SECURITY.md\",\"CODE_OF_CONDUCT.md\",\"AGENTS.md\"],\"protected_files_policy\":\"request-review\",\"title_prefix\":\"[a-bot] \"},\"create_report_incomplete_issue\":{},\"noop\":{\"max\":2,\"report-as-issue\":\"false\"},\"report_incomplete\":{},\"report_missing_data\":{},\"report_missing_tool\":{}}"
+          GH_AW_SAFE_OUTPUTS_CONFIG: "{\"add_comment\":{\"footer\":false,\"max\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"add_labels\":{\"allowed\":[\"needs-info\"],\"create_if_missing\":true,\"max\":1,\"max_labels\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"create_pull_request\":{\"allowed_branches\":[\"a-bot/issue-${{ needs.issue_queue.outputs.issue_number }}\"],\"auto_close_issue\":false,\"base_branch\":\"main\",\"draft\":true,\"fallback_as_issue\":false,\"labels\":[\"a-bot-fix\",\"automation\"],\"max\":1,\"max_patch_files\":100,\"max_patch_size\":4096,\"preserve_branch_name\":true,\"protect_top_level_dot_folders\":true,\"protected_files\":[\"package.json\",\"bun.lockb\",\"bunfig.toml\",\"deno.json\",\"deno.jsonc\",\"deno.lock\",\"global.json\",\"NuGet.Config\",\"Directory.Packages.props\",\"mix.exs\",\"mix.lock\",\"go.mod\",\"go.sum\",\"stack.yaml\",\"stack.yaml.lock\",\"pom.xml\",\"build.gradle\",\"build.gradle.kts\",\"settings.gradle\",\"settings.gradle.kts\",\"gradle.properties\",\"package-lock.json\",\"yarn.lock\",\"pnpm-lock.yaml\",\"npm-shrinkwrap.json\",\"requirements.txt\",\"Pipfile\",\"Pipfile.lock\",\"pyproject.toml\",\"setup.py\",\"setup.cfg\",\"Gemfile\",\"Gemfile.lock\",\"uv.lock\",\"CODEOWNERS\",\"DESIGN.md\",\"README.md\",\"CONTRIBUTING.md\",\"SECURITY.md\",\"CODE_OF_CONDUCT.md\",\"AGENTS.md\"],\"protected_files_policy\":\"request-review\",\"title_prefix\":\"[a-bot] \"},\"noop\":{\"max\":2,\"report-as-issue\":\"false\"}}"
         with:
           script: |
             const path = require('path');
@@ -890,68 +897,6 @@ jobs:
                     "type": "string",
                     "sanitize": true,
                     "maxLength": 65000
-                  }
-                }
-              },
-              "report_incomplete": {
-                "defaultMax": 5,
-                "fields": {
-                  "details": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 65000
-                  },
-                  "reason": {
-                    "required": true,
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 1024
-                  }
-                }
-              },
-              "report_missing_data": {
-                "defaultMax": 20,
-                "fields": {
-                  "alternatives": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 256
-                  },
-                  "context": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 256
-                  },
-                  "data_type": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 128
-                  },
-                  "reason": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 256
-                  }
-                }
-              },
-              "report_missing_tool": {
-                "defaultMax": 20,
-                "fields": {
-                  "alternatives": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 512
-                  },
-                  "reason": {
-                    "required": true,
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 256
-                  },
-                  "tool": {
-                    "type": "string",
-                    "sanitize": true,
-                    "maxLength": 128
                   }
                 }
               }
@@ -1617,11 +1562,8 @@ jobs:
       GH_AW_JOB_TIMING_ELIGIBLE: "{\"activation\":true,\"agent\":true,\"conclusion\":true,\"detection\":true,\"issue_queue\":true,\"pre_activation\":true,\"safe_outputs\":true}"
       GH_AW_RUNTIME_FEATURES: ${{ vars.GH_AW_RUNTIME_FEATURES }}
     outputs:
-      incomplete_count: ${{ steps.report_incomplete.outputs.incomplete_count }}
       noop_comment_body: ${{ steps.noop.outputs.noop_comment_body }}
       noop_message: ${{ steps.noop.outputs.noop_message }}
-      tools_reported: ${{ steps.missing_tool.outputs.tools_reported }}
-      total_count: ${{ steps.missing_tool.outputs.total_count }}
     steps:
       - name: Setup Scripts
         id: setup
@@ -1731,50 +1673,6 @@ jobs:
             const { setupGlobals } = require(path.join(actionsDir, 'setup_globals.cjs'));
             setupGlobals(core, github, context, exec, io, getOctokit);
             const { main } = require(path.join(actionsDir, 'handle_noop_message.cjs'));
-            await main();
-      - name: Record missing tool
-        id: missing_tool
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}
-          GH_AW_MISSING_TOOL_CREATE_ISSUE: "false"
-          GH_AW_WORKFLOW_NAME: "A-Bot Issue Queue"
-          GH_AW_WORKFLOW_SOURCE: "githubnext/agentics/workflows/repo-assist.md@139fa09ef17cde4135e696ff8e7af09bc5ddfa6e"
-          GH_AW_WORKFLOW_SOURCE_URL: "${{ github.server_url }}/githubnext/agentics/blob/139fa09ef17cde4135e696ff8e7af09bc5ddfa6e/workflows/repo-assist.md"
-          GH_AW_ENGINE_ID: "copilot"
-          GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}
-          GH_AW_ENGINE_MODEL_EFFORT: ${{ needs.agent.outputs.model_effort }}
-          GH_AW_MODEL_ROUTING_STATUS: ${{ needs.agent.outputs.model_routing_status }}
-        with:
-          github-token: ${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          script: |
-            const path = require('path');
-            const actionsDir = path.join(process.env.RUNNER_TEMP, 'gh-aw', 'actions');
-            const { setupGlobals } = require(path.join(actionsDir, 'setup_globals.cjs'));
-            setupGlobals(core, github, context, exec, io, getOctokit);
-            const { main } = require(path.join(actionsDir, 'missing_tool.cjs'));
-            await main();
-      - name: Record incomplete
-        id: report_incomplete
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          GH_AW_AGENT_OUTPUT: ${{ steps.setup-agent-output-env.outputs.GH_AW_AGENT_OUTPUT }}
-          GH_AW_REPORT_INCOMPLETE_CREATE_ISSUE: "false"
-          GH_AW_WORKFLOW_NAME: "A-Bot Issue Queue"
-          GH_AW_WORKFLOW_SOURCE: "githubnext/agentics/workflows/repo-assist.md@139fa09ef17cde4135e696ff8e7af09bc5ddfa6e"
-          GH_AW_WORKFLOW_SOURCE_URL: "${{ github.server_url }}/githubnext/agentics/blob/139fa09ef17cde4135e696ff8e7af09bc5ddfa6e/workflows/repo-assist.md"
-          GH_AW_ENGINE_ID: "copilot"
-          GH_AW_ENGINE_MODEL: ${{ needs.agent.outputs.model }}
-          GH_AW_ENGINE_MODEL_EFFORT: ${{ needs.agent.outputs.model_effort }}
-          GH_AW_MODEL_ROUTING_STATUS: ${{ needs.agent.outputs.model_routing_status }}
-        with:
-          github-token: ${{ secrets.GH_AW_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          script: |
-            const path = require('path');
-            const actionsDir = path.join(process.env.RUNNER_TEMP, 'gh-aw', 'actions');
-            const { setupGlobals } = require(path.join(actionsDir, 'setup_globals.cjs'));
-            setupGlobals(core, github, context, exec, io, getOctokit);
-            const { main } = require(path.join(actionsDir, 'report_incomplete_handler.cjs'));
             await main();
       - name: Handle agent failure
         id: handle_agent_failure
@@ -2291,6 +2189,9 @@ jobs:
 
   issue_queue:
     name: issue_queue
+    if: >
+      github.event_name != 'issues' || (github.event.action == 'labeled' && github.event.label.name == 'a-bot') ||
+      (github.event.action == 'unlabeled' && github.event.label.name == 'needs-info')
     runs-on: ubuntu-latest
     # Permissions for the issue_queue job (workflow permissions default to none).
     permissions:
@@ -2313,6 +2214,7 @@ jobs:
         id: select
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
+          QUEUE_ISSUE: ${{ github.event.issue.number || inputs.issue_number }}
           QUEUE_PHASE: select
         with:
           script: |
@@ -2340,25 +2242,8 @@ jobs:
             if (!["select", "publish"].includes(process.env.QUEUE_PHASE)) {
               throw new Error("Unknown queue phase");
             }
-            if (context.eventName === "issues") {
-              const { action, label, issue } = context.payload;
-              if (issue.pull_request ||
-                  !((action === "labeled" && label.name === "a-bot") ||
-                    (action === "unlabeled" && label.name === "needs-info"))) {
-                return skip("Not a queue label event");
-              }
-            } else if (!["workflow_dispatch", "schedule"].includes(context.eventName)) {
-              return skip("Not a queue trigger");
-            }
-            let requested;
-            if (publishing) {
-              requested = number(process.env.QUEUE_ISSUE);
-            } else if (context.eventName === "issues") {
-              requested = number(context.payload.issue.number);
-            } else if (context.eventName === "workflow_dispatch" &&
-                       context.payload.inputs?.issue_number) {
-              requested = number(context.payload.inputs.issue_number);
-            }
+            const requested = publishing || process.env.QUEUE_ISSUE ?
+              number(process.env.QUEUE_ISSUE) : undefined;
             if (publishing) {
               if (!process.env.GH_AW_AGENT_OUTPUT) {
                 throw new Error("Missing agent output; refusing publication");
@@ -2367,16 +2252,19 @@ jobs:
                 process.env.GH_AW_AGENT_OUTPUT, "utf8"));
               if (!Array.isArray(output.items)) throw new Error("Missing safe-output items");
               for (const item of output.items) {
-                if (["create_pull_request", "create-pull-request"].includes(item.type) &&
-                    item.branch !== `a-bot/issue-${requested}`) {
+                const type = typeof item?.type === "string" ? item.type.replaceAll("-", "_") : "";
+                if (!["create_pull_request", "add_labels", "add_comment", "noop"].includes(type)) {
+                  throw new Error(`Unsupported safe-output type: ${item?.type}`);
+                }
+                if (type === "create_pull_request" && item.branch !== `a-bot/issue-${requested}`) {
                   throw new Error("PR branch does not match selected issue");
                 }
               }
             }
-            const open = await list(github.rest.pulls.list, { state: "open" });
-            if (open.filter(pr => has(pr, "a-bot-fix") ||
-                (pr.head.repo?.full_name === `${repo.owner}/${repo.repo}` &&
-                 pr.head.ref.startsWith("a-bot/"))).length >= 3) {
+            const local = pr => pr.head.repo?.full_name === `${repo.owner}/${repo.repo}`;
+            const proposals = await list(github.rest.pulls.list, { state: "all" });
+            if (proposals.filter(pr => pr.state === "open" &&
+                (has(pr, "a-bot-fix") || (local(pr) && pr.head.ref.startsWith("a-bot/")))).length >= 3) {
               return skip("The three-PR queue is full");
             }
             const candidates = requested ? [{ number: requested }] :
@@ -2388,11 +2276,8 @@ jobs:
               const params = { issue_number };
               const issue = (await github.rest.issues.get({ ...repo, ...params })).data;
               if (!eligible(issue)) continue;
-              const previous = await list(github.rest.pulls.list, {
-                state: "all", head: `${repo.owner}:a-bot/issue-${issue_number}`
-              });
-              if (previous.length) continue;
               const branch = `a-bot/issue-${issue_number}`;
+              if (proposals.some(pr => local(pr) && pr.head.ref === branch)) continue;
               let reserved = false;
               try {
                 await github.rest.repos.getBranch({ ...repo, branch });
@@ -2611,25 +2496,8 @@ jobs:
             if (!["select", "publish"].includes(process.env.QUEUE_PHASE)) {
               throw new Error("Unknown queue phase");
             }
-            if (context.eventName === "issues") {
-              const { action, label, issue } = context.payload;
-              if (issue.pull_request ||
-                  !((action === "labeled" && label.name === "a-bot") ||
-                    (action === "unlabeled" && label.name === "needs-info"))) {
-                return skip("Not a queue label event");
-              }
-            } else if (!["workflow_dispatch", "schedule"].includes(context.eventName)) {
-              return skip("Not a queue trigger");
-            }
-            let requested;
-            if (publishing) {
-              requested = number(process.env.QUEUE_ISSUE);
-            } else if (context.eventName === "issues") {
-              requested = number(context.payload.issue.number);
-            } else if (context.eventName === "workflow_dispatch" &&
-                       context.payload.inputs?.issue_number) {
-              requested = number(context.payload.inputs.issue_number);
-            }
+            const requested = publishing || process.env.QUEUE_ISSUE ?
+              number(process.env.QUEUE_ISSUE) : undefined;
             if (publishing) {
               if (!process.env.GH_AW_AGENT_OUTPUT) {
                 throw new Error("Missing agent output; refusing publication");
@@ -2638,16 +2506,19 @@ jobs:
                 process.env.GH_AW_AGENT_OUTPUT, "utf8"));
               if (!Array.isArray(output.items)) throw new Error("Missing safe-output items");
               for (const item of output.items) {
-                if (["create_pull_request", "create-pull-request"].includes(item.type) &&
-                    item.branch !== `a-bot/issue-${requested}`) {
+                const type = typeof item?.type === "string" ? item.type.replaceAll("-", "_") : "";
+                if (!["create_pull_request", "add_labels", "add_comment", "noop"].includes(type)) {
+                  throw new Error(`Unsupported safe-output type: ${item?.type}`);
+                }
+                if (type === "create_pull_request" && item.branch !== `a-bot/issue-${requested}`) {
                   throw new Error("PR branch does not match selected issue");
                 }
               }
             }
-            const open = await list(github.rest.pulls.list, { state: "open" });
-            if (open.filter(pr => has(pr, "a-bot-fix") ||
-                (pr.head.repo?.full_name === `${repo.owner}/${repo.repo}` &&
-                 pr.head.ref.startsWith("a-bot/"))).length >= 3) {
+            const local = pr => pr.head.repo?.full_name === `${repo.owner}/${repo.repo}`;
+            const proposals = await list(github.rest.pulls.list, { state: "all" });
+            if (proposals.filter(pr => pr.state === "open" &&
+                (has(pr, "a-bot-fix") || (local(pr) && pr.head.ref.startsWith("a-bot/")))).length >= 3) {
               return skip("The three-PR queue is full");
             }
             const candidates = requested ? [{ number: requested }] :
@@ -2659,11 +2530,8 @@ jobs:
               const params = { issue_number };
               const issue = (await github.rest.issues.get({ ...repo, ...params })).data;
               if (!eligible(issue)) continue;
-              const previous = await list(github.rest.pulls.list, {
-                state: "all", head: `${repo.owner}:a-bot/issue-${issue_number}`
-              });
-              if (previous.length) continue;
               const branch = `a-bot/issue-${issue_number}`;
+              if (proposals.some(pr => local(pr) && pr.head.ref === branch)) continue;
               let reserved = false;
               try {
                 await github.rest.repos.getBranch({ ...repo, branch });
@@ -2693,7 +2561,7 @@ jobs:
           GH_AW_ALLOWED_DOMAINS: "*.githubusercontent.com,*.pythonhosted.org,127.0.0.1,::1,anaconda.org,archive.ubuntu.com,azure.archive.ubuntu.com,binstar.org,bootstrap.pypa.io,codeload.github.com,conda.anaconda.org,conda.binstar.org,crates.io,crl.geotrust.com,crl.globalsign.com,crl.identrust.com,crl.sectigo.com,crl.thawte.com,crl.usertrust.com,crl.verisign.com,crl3.digicert.com,crl4.digicert.com,crls.ssl.com,docs.github.com,files.pythonhosted.org,github-cloud.githubusercontent.com,github-cloud.s3.amazonaws.com,github.blog,github.com,github.githubassets.com,go.dev,golang.org,goproxy.io,index.crates.io,json-schema.org,json.schemastore.org,keyserver.ubuntu.com,kubernetes.io,learn.microsoft.com,lfs.github.com,localhost,objects.githubusercontent.com,ocsp.digicert.com,ocsp.geotrust.com,ocsp.globalsign.com,ocsp.identrust.com,ocsp.sectigo.com,ocsp.ssl.com,ocsp.thawte.com,ocsp.usertrust.com,ocsp.verisign.com,patch-diff.githubusercontent.com,patchdiff.githubusercontent.com,pip.pypa.io,pkg.go.dev,proxy.golang.org,pypi.org,pypi.python.org,raw.githubusercontent.com,repo.anaconda.com,repo.continuum.io,s.symcb.com,s.symcd.com,security.ubuntu.com,sh.rustup.rs,static.crates.io,static.rust-lang.org,storage.googleapis.com,sum.golang.org,ts-crl.ws.symantec.com,ts-ocsp.ws.symantec.com"
           GITHUB_SERVER_URL: ${{ github.server_url }}
           GITHUB_API_URL: ${{ github.api_url }}
-          GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: "{\"add_comment\":{\"footer\":false,\"max\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"add_labels\":{\"allowed\":[\"needs-info\"],\"create_if_missing\":true,\"max\":1,\"max_labels\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"create_pull_request\":{\"allowed_branches\":[\"a-bot/issue-${{ needs.issue_queue.outputs.issue_number }}\"],\"auto_close_issue\":false,\"base_branch\":\"main\",\"draft\":true,\"fallback_as_issue\":false,\"labels\":[\"a-bot-fix\",\"automation\"],\"max\":1,\"max_patch_files\":100,\"max_patch_size\":4096,\"preserve_branch_name\":true,\"protect_top_level_dot_folders\":true,\"protected_files\":[\"package.json\",\"bun.lockb\",\"bunfig.toml\",\"deno.json\",\"deno.jsonc\",\"deno.lock\",\"global.json\",\"NuGet.Config\",\"Directory.Packages.props\",\"mix.exs\",\"mix.lock\",\"go.mod\",\"go.sum\",\"stack.yaml\",\"stack.yaml.lock\",\"pom.xml\",\"build.gradle\",\"build.gradle.kts\",\"settings.gradle\",\"settings.gradle.kts\",\"gradle.properties\",\"package-lock.json\",\"yarn.lock\",\"pnpm-lock.yaml\",\"npm-shrinkwrap.json\",\"requirements.txt\",\"Pipfile\",\"Pipfile.lock\",\"pyproject.toml\",\"setup.py\",\"setup.cfg\",\"Gemfile\",\"Gemfile.lock\",\"uv.lock\",\"CODEOWNERS\",\"DESIGN.md\",\"README.md\",\"CONTRIBUTING.md\",\"SECURITY.md\",\"CODE_OF_CONDUCT.md\",\"AGENTS.md\"],\"protected_files_policy\":\"request-review\",\"title_prefix\":\"[a-bot] \"},\"create_report_incomplete_issue\":{},\"noop\":{\"max\":2,\"report-as-issue\":\"false\"},\"report_incomplete\":{},\"report_missing_data\":{},\"report_missing_tool\":{}}"
+          GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG: "{\"add_comment\":{\"footer\":false,\"max\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"add_labels\":{\"allowed\":[\"needs-info\"],\"create_if_missing\":true,\"max\":1,\"max_labels\":1,\"required_labels\":[\"a-bot\"],\"target\":\"${{ needs.issue_queue.outputs.issue_number }}\"},\"create_pull_request\":{\"allowed_branches\":[\"a-bot/issue-${{ needs.issue_queue.outputs.issue_number }}\"],\"auto_close_issue\":false,\"base_branch\":\"main\",\"draft\":true,\"fallback_as_issue\":false,\"labels\":[\"a-bot-fix\",\"automation\"],\"max\":1,\"max_patch_files\":100,\"max_patch_size\":4096,\"preserve_branch_name\":true,\"protect_top_level_dot_folders\":true,\"protected_files\":[\"package.json\",\"bun.lockb\",\"bunfig.toml\",\"deno.json\",\"deno.jsonc\",\"deno.lock\",\"global.json\",\"NuGet.Config\",\"Directory.Packages.props\",\"mix.exs\",\"mix.lock\",\"go.mod\",\"go.sum\",\"stack.yaml\",\"stack.yaml.lock\",\"pom.xml\",\"build.gradle\",\"build.gradle.kts\",\"settings.gradle\",\"settings.gradle.kts\",\"gradle.properties\",\"package-lock.json\",\"yarn.lock\",\"pnpm-lock.yaml\",\"npm-shrinkwrap.json\",\"requirements.txt\",\"Pipfile\",\"Pipfile.lock\",\"pyproject.toml\",\"setup.py\",\"setup.cfg\",\"Gemfile\",\"Gemfile.lock\",\"uv.lock\",\"CODEOWNERS\",\"DESIGN.md\",\"README.md\",\"CONTRIBUTING.md\",\"SECURITY.md\",\"CODE_OF_CONDUCT.md\",\"AGENTS.md\"],\"protected_files_policy\":\"request-review\",\"title_prefix\":\"[a-bot] \"},\"noop\":{\"max\":2,\"report-as-issue\":\"false\"}}"
           GH_AW_CI_TRIGGER_TOKEN: ${{ secrets.GH_AW_CI_TRIGGER_TOKEN }}
           GH_AW_GITHUB_TOKEN_SOURCE: ${{ secrets.GH_AW_GITHUB_TOKEN != '' && 'pat' || 'github_actions' }}
         with:
