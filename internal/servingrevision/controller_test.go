@@ -12,15 +12,12 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
-	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,16 +25,17 @@ import (
 
 	"github.com/Azure/fiberd/pkg/tlsconf"
 	"github.com/google/go-containerregistry/pkg/name"
-	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/validation"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
@@ -375,7 +373,7 @@ func TestCapacityGrantReadinessNeedsCurrentRolledOutSpec(t *testing.T) {
 		{"Deployment conflict", grant(2, 2, "False:DeploymentConflict", "Unknown", "DeploymentConflict"), false, true},
 		{"Service conflict", grant(2, 2, "False:ServiceConflict", "Unknown", "ServiceConflict"), false, true},
 	} {
-		ready, failed, message := capacityGrantReadiness(test.grant, rolledOut())
+		ready, failed, _, message := capacityGrantReadiness(test.grant, rolledOut())
 		if ready != test.ready || failed != test.failed || (!ready && message == "") {
 			t.Errorf("%s: ready=%v failed=%v message=%q", test.name, ready, failed, message)
 		}
@@ -402,7 +400,7 @@ func TestCapacityGrantReadinessNeedsCurrentRolledOutSpec(t *testing.T) {
 		{"old Pod stopped, new one not available", recreating},
 		{"old Pod still running beside the new one", surging},
 	} {
-		ready, failed, message := capacityGrantReadiness(stale, test.deployment)
+		ready, failed, _, message := capacityGrantReadiness(stale, test.deployment)
 		if ready || failed || !strings.Contains(message, "Deployment") {
 			t.Errorf("%s: ready=%v failed=%v message=%q", test.name, ready, failed, message)
 		}
@@ -637,11 +635,8 @@ func TestReconcileWaitsForTheGrantDeploymentRollout(t *testing.T) {
 	if err := reconciler.ReconcileKind(ctx, revision); err != nil {
 		t.Fatal(err)
 	}
-	// Past the grant, the Revision waits on the router, which this test
-	// doesn't run.
-	condition = revision.Status.GetCondition(servingv1.RevisionConditionResourcesAvailable)
-	if condition == nil || condition.Reason != "RouterMetadataPending" {
-		t.Fatalf("ResourcesAvailable = %+v, want the grant ready", condition)
+	if !revision.IsReady() {
+		t.Fatalf("Revision Ready = false after CapacityGrant Deployment rollout: %+v", revision.Status)
 	}
 }
 
@@ -805,197 +800,6 @@ func TestValidateRevisionRequiresFiberdTemplate(t *testing.T) {
 	}
 	if _, err := validateRevision(revision); err == nil {
 		t.Fatal("Revision without a fiberd template was accepted")
-	}
-}
-
-func TestRevisionRouterMetadataKeepsCompoundIdentitiesDistinct(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	revisions := []*servingv1.Revision{
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "a--b", Name: "c"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "b--c"}},
-	}
-	spec := revisionSpec{execution: project.ExecutionPolicy{Mode: project.ExecutionFresh}, timeout: time.Second}
-	for _, revision := range revisions {
-		if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-			t.Fatal(err)
-		}
-		key := revisionMetadataKey(revision)
-		if errors := validation.IsConfigMapKey(key); len(errors) != 0 {
-			t.Errorf("route filename %q is not a valid ConfigMap key: %v", key, errors)
-		}
-	}
-	config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(config.Data) != 2 {
-		t.Fatalf("published %d route files, want 2 independent Revisions: %v", len(config.Data), config.Data)
-	}
-	if err := reconciler.FinalizeKind(ctx, revisions[0]); err != nil {
-		t.Fatal(err)
-	}
-	config, err = client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := config.Data[revisionMetadataKey(revisions[1])]; !exists {
-		t.Fatal("finalizing one Revision removed the other Revision's metadata")
-	}
-}
-
-func TestRevisionRouterMetadataMigratesLegacyFilename(t *testing.T) {
-	const legacyKey = "revision-a--b--c.json"
-	for _, operation := range []string{"publish", "republish", "finalize"} {
-		for _, legacy := range []struct {
-			name, document string
-			owned          bool
-		}{
-			{"matching", `{"kind":"revision","namespace":"a--b","revision":"c"}`, true},
-			{"colliding", `{"kind":"revision","namespace":"a","revision":"b--c"}`, false},
-			{"invalid", `not-json`, false},
-		} {
-			t.Run(operation+"/"+legacy.name, func(t *testing.T) {
-				ctx := context.Background()
-				client := fake.NewSimpleClientset(&corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-					Data:       map[string]string{legacyKey: legacy.document},
-				})
-				reconciler := &Reconciler{kube: client}
-				revision := &servingv1.Revision{ObjectMeta: metav1.ObjectMeta{Namespace: "a--b", Name: "c"}}
-				spec := revisionSpec{execution: project.ExecutionPolicy{Mode: project.ExecutionFresh}, timeout: time.Second}
-				if operation == "republish" {
-					if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-						t.Fatal(err)
-					}
-					config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					config.Data[legacyKey] = legacy.document
-					if _, err := client.CoreV1().ConfigMaps(systemNamespace).Update(ctx, config, metav1.UpdateOptions{}); err != nil {
-						t.Fatal(err)
-					}
-				}
-				if operation != "finalize" {
-					if _, err := reconciler.publishRevision(ctx, revision, spec); err != nil {
-						t.Fatal(err)
-					}
-				} else if err := reconciler.FinalizeKind(ctx, revision); err != nil {
-					t.Fatal(err)
-				}
-				config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				document, exists := config.Data[legacyKey]
-				if legacy.owned && exists {
-					t.Error("owned legacy filename survived migration")
-				}
-				if !legacy.owned && (!exists || document != legacy.document) {
-					t.Error("legacy metadata without a matching identity was changed")
-				}
-			})
-		}
-	}
-}
-
-func TestRevisionRouterMetadataLifecycle(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	revision := &servingv1.Revision{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "demo-00001",
-			Namespace: "default",
-			Labels: map[string]string{
-				"serving.knative.dev/routingState": "active",
-			},
-		},
-	}
-	spec := revisionSpec{
-		execution: project.ExecutionPolicy{
-			Mode:        project.ExecutionReuse,
-			IdleTimeout: "30s",
-		},
-		timeout: 15 * time.Second,
-	}
-	version, err := reconciler.publishRevision(ctx, revision, spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	config, err := client.CoreV1().ConfigMaps(systemNamespace).Get(
-		ctx,
-		"lampyr-routes",
-		metav1.GetOptions{},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var document struct {
-		Kind      string                  `json:"kind"`
-		Namespace string                  `json:"namespace"`
-		Revision  string                  `json:"revision"`
-		Execution project.ExecutionPolicy `json:"execution"`
-		Timeout   string                  `json:"timeout"`
-		Routed    bool                    `json:"routed"`
-	}
-	key := revisionMetadataKey(revision)
-	if err := json.Unmarshal([]byte(config.Data[key]), &document); err != nil {
-		t.Fatal(err)
-	}
-	if document.Kind != "revision" ||
-		document.Namespace != revision.Namespace ||
-		document.Revision != revision.Name ||
-		document.Execution != spec.execution ||
-		document.Timeout != spec.timeout.String() ||
-		!document.Routed {
-		t.Fatalf("router metadata = %#v", document)
-	}
-	routes := t.TempDir()
-	legacyFile := filepath.Join(routes, "revision-default--demo-00001.json")
-	if err := os.WriteFile(legacyFile, []byte(config.Data[key]), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	consumer, err := fiberdintegration.NewRouter(&fiberdintegration.CallerGrants{}, routes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer consumer.Close()
-	router := httptest.NewServer(consumer)
-	defer router.Close()
-	reconciler.http = router.Client()
-	reconciler.router = router.URL + "/readyz"
-	if err := reconciler.waitForRouter(ctx, revision, version); err != nil {
-		t.Fatalf("legacy projection is not ready: %v", err)
-	}
-	if err := os.Rename(legacyFile, filepath.Join(routes, key)); err != nil {
-		t.Fatal(err)
-	}
-	if err := consumer.Reload(); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconciler.waitForRouter(ctx, revision, version); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconciler.FinalizeKind(ctx, revision); err != nil {
-		t.Fatal(err)
-	}
-	config, err = client.CoreV1().ConfigMaps(systemNamespace).Get(
-		ctx,
-		"lampyr-routes",
-		metav1.GetOptions{},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := config.Data[key]; exists {
-		t.Fatal("router metadata survived Revision finalization")
 	}
 }
 
@@ -1284,14 +1088,6 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 		Data:       map[string]string{"grantImage": "fiberd", "helperImage": "helper"},
 	}
 	certificate := routerCertificate(t, newKey(t))
-	replicas := int32(1)
-	rolledOut := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: "fiberd-demo-00001", Namespace: "default", Generation: 1},
-		Spec:       appsv1.DeploymentSpec{Replicas: &replicas},
-		Status: appsv1.DeploymentStatus{
-			ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 1,
-		},
-	}
 	// The grant as the Reconciler would write it, with `status`, or with a
 	// stale spec for a nil one.
 	grant := func(status map[string]any) *unstructured.Unstructured {
@@ -1345,12 +1141,6 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 			name: "grant pending", kube: []runtime.Object{install, certificate},
 			grants: []runtime.Object{grant(conditions("False", "Admitting"))}, reason: "CapacityGrantPending",
 		},
-		// Past the grant, the Revision waits on the router, which this test
-		// doesn't run.
-		{
-			name: "router pending", kube: []runtime.Object{install, certificate, rolledOut},
-			grants: []runtime.Object{grant(conditions("True", "Available"))}, reason: "RouterMetadataPending",
-		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reconciler := &Reconciler{
@@ -1369,7 +1159,7 @@ func TestEveryRequeuePathToleratesANilController(t *testing.T) {
 	}
 }
 
-func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
+func TestReuseContainerConcurrencyValidation(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	makeRev := func(mode string, cc int64) *servingv1.Revision {
 		return &servingv1.Revision{
@@ -1481,74 +1271,387 @@ func TestReuseContainerConcurrencyValidationAndPublish(t *testing.T) {
 	if _, err := validateRevision(concurrencyMetric); err != nil {
 		t.Fatalf("validateRevision with concurrency metric: %v", err)
 	}
+}
 
+func TestReconcileRecoversGrantPodsWedgedBeforeInitialJWKSLoad(t *testing.T) {
 	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-routes", Namespace: systemNamespace},
-	})
-	reconciler := &Reconciler{kube: client}
-	rev := makeRev(project.ExecutionReuse, 0)
-	rev.Labels = map[string]string{"serving.knative.dev/routingState": "active"}
-	spec, err := validateRevision(rev)
+	now := time.Date(2026, 12, 16, 6, 50, 0, 0, time.UTC)
+	concurrency := int64(1)
+	revision := &servingv1.Revision{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo-00001",
+			Namespace: "default",
+			UID:       "revision-uid",
+			Labels: map[string]string{
+				"serving.knative.dev/service":       "demo",
+				"serving.knative.dev/configuration": "demo",
+			},
+			Annotations: map[string]string{
+				templateAnnotation: "registry.example/app@sha256:" + digest,
+			},
+		},
+		Spec: servingv1.RevisionSpec{
+			ContainerConcurrency: &concurrency,
+			PodSpec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "user-container",
+				Image: "registry.example/app@sha256:" + digest,
+			}}},
+		},
+	}
+	install := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "lampyr-install", Namespace: "kube-system"},
+		Data:       map[string]string{"grantImage": "fiberd", "helperImage": "helper"},
+	}
+	cert := routerCertificate(t, newKey(t))
+	spec, err := validateRevision(revision)
 	if err != nil {
 		t.Fatal(err)
 	}
-	version, err := reconciler.publishRevision(ctx, rev, spec)
+	baseReconciler := &Reconciler{kube: fake.NewSimpleClientset(install, cert)}
+	home, err := baseReconciler.homeConfiguration(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cm, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
+	grant, err := desiredCapacityGrant(revision, spec, home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var route fiberdintegration.RevisionRoute
-	if err := json.Unmarshal([]byte(cm.Data[revisionMetadataKey(rev)]), &route); err != nil {
-		t.Fatal(err)
+	grant.SetUID("grant-uid-1")
+	grant.SetGeneration(1)
+	grant.Object["status"] = map[string]any{
+		"observedGeneration": int64(1),
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "Unavailable", "message": "The Deployment has no available Pod."},
+			map[string]any{"type": "Progressing", "status": "True", "reason": "ReplicaSetUpdated"},
+		},
 	}
-	if route.ContainerConcurrency == nil || *route.ContainerConcurrency != 0 {
-		t.Fatalf("published ContainerConcurrency = %v, want 0", route.ContainerConcurrency)
+	isController := true
+	replicas := int32(1)
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fiberd-demo-00001", Namespace: "default", UID: "deploy-uid-1", Generation: 1,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "fiberd.io/v1alpha1",
+				Kind:       "CapacityGrant",
+				Name:       "demo-00001",
+				UID:        "grant-uid-1",
+				Controller: &isController,
+			}},
+		},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{
+				"fiberd.io/grant":     "demo-00001",
+				"fiberd.io/grant-uid": "grant-uid-1",
+			}},
+		},
+		Status: appsv1.DeploymentStatus{
+			ObservedGeneration: 1, Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: 0,
+		},
 	}
-	if route.TargetConcurrency == nil || *route.TargetConcurrency != 70 {
-		t.Fatalf("published TargetConcurrency = %v, want 70", route.TargetConcurrency)
-	}
-	if got := route.SlotConcurrency(spec.execution); got != 0 {
-		t.Fatalf("SlotConcurrency = %d, want unlimited (0)", got)
-	}
-	if got := route.SlotTarget(spec.execution); got != 70 {
-		t.Fatalf("SlotTarget = %v, want 70", got)
-	}
-	if route.Version() != version {
-		t.Fatalf("route.Version() = %s, want compatibility version %s", route.Version(), version)
+	replicaSet := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fiberd-demo-00001-rs", Namespace: "default", UID: "rs-uid-1",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "Deployment",
+				Name:       deployment.Name,
+				UID:        deployment.UID,
+				Controller: &isController,
+			}},
+		},
 	}
 
-	// Legacy reuse Revisions with containerConcurrency=1 must omit the field so
-	// rolling upgrades keep the exact Version() digest against an older router.
-	rev1 := makeRev(project.ExecutionReuse, 1)
-	rev1.Labels = map[string]string{"serving.knative.dev/routingState": "active"}
-	spec1, err := validateRevision(rev1)
-	if err != nil {
+	makePod := func(name string, startedAgo time.Duration, conditions ...corev1.PodCondition) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       "default",
+				UID:             types.UID("uid-" + name),
+				ResourceVersion: "rv-" + name,
+				Labels: map[string]string{
+					"app.kubernetes.io/managed-by": "fiberd-k8s-controller",
+					"fiberd.io/grant":              "demo-00001",
+					"fiberd.io/grant-uid":          "grant-uid-1",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       replicaSet.Name,
+					UID:        replicaSet.UID,
+					Controller: &isController,
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: conditions,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "fiberd",
+					ContainerID:  "containerd://cid-1",
+					RestartCount: 0,
+					State: corev1.ContainerState{
+						Running: &corev1.ContainerStateRunning{
+							StartedAt: metav1.NewTime(now.Add(-startedAgo)),
+						},
+					},
+				}},
+			},
+		}
+	}
+
+	rateLimitedLog := "I1216 06:49:37.345221 14 home.go:89] \"home kubernetes: a delivered grant did not verify: fiberd: cannot verify offline; key material unavailable: grant: key set never loaded: issuer not reached yet, next attempt is rate-limited\"\n"
+	discoveryTimeoutLog := "I1216 06:49:37.345221 14 home.go:89] \"home kubernetes: a delivered grant did not verify: fiberd: cannot verify offline; key material unavailable: grant: key set never loaded: grant: discovery https://fiberd-k8s-controller.fiberd-system.svc:8443/.well-known/openid-configuration: context deadline exceeded\"\n"
+
+	for _, test := range []struct {
+		name        string
+		pod         *corev1.Pod
+		logs        string
+		duringRead  func(*fake.Clientset, *corev1.Pod)
+		wantDeleted bool
+		wantLogRead bool
+	}{
+		{
+			name:        "wedged after background JWKS refresh failed",
+			pod:         makePod("wedged-rate-limited", 10*time.Second),
+			logs:        rateLimitedLog,
+			wantDeleted: true,
+			wantLogRead: true,
+		},
+		{
+			name:        "wedged after direct discovery timeout",
+			pod:         makePod("wedged-discovery", 10*time.Second),
+			logs:        discoveryTimeoutLog,
+			wantDeleted: true,
+			wantLogRead: true,
+		},
+		{
+			name:        "freshly started pod is not inspected yet",
+			pod:         makePod("just-started", 2*time.Second),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+		{
+			name:        "pod pulling template is preserved",
+			pod:         makePod("pulling", 20*time.Second),
+			logs:        rateLimitedLog + "I1216 06:49:38.000000 14 host_linux.go:1168] \"host: pulling template sha256:abc\"\n",
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name:        "truncated log stream is treated as inconclusive",
+			pod:         makePod("truncated", 20*time.Second),
+			logs:        rateLimitedLog + strings.Repeat("x", int(unverifiedGrantLogBytes)),
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name:        "unterminated log line is treated as inconclusive",
+			pod:         makePod("partial-line", 20*time.Second),
+			logs:        strings.TrimSuffix(rateLimitedLog, "\n"),
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "pod becoming zygote-ready during log read is preserved",
+			pod:  makePod("recovered-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, pod *corev1.Pod) {
+				updated := pod.DeepCopy()
+				updated.ResourceVersion = "rv-2"
+				updated.Status.Conditions = append(updated.Status.Conditions, corev1.PodCondition{
+					Type:   fiberdPodConditionZygoteReady,
+					Status: corev1.ConditionTrue,
+				})
+				if _, err := kube.CoreV1().Pods("default").UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "container restarting during log read is preserved",
+			pod:  makePod("restarted-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, pod *corev1.Pod) {
+				updated := pod.DeepCopy()
+				updated.ResourceVersion = "rv-2"
+				updated.Status.ContainerStatuses[0].RestartCount = 1
+				updated.Status.ContainerStatuses[0].ContainerID = "containerd://cid-2"
+				if _, err := kube.CoreV1().Pods("default").UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "ReplicaSet ownership lost during log read prevents deletion",
+			pod:  makePod("orphaned-mid-read", 20*time.Second),
+			logs: rateLimitedLog,
+			duringRead: func(kube *fake.Clientset, _ *corev1.Pod) {
+				orphaned := replicaSet.DeepCopy()
+				orphaned.OwnerReferences = nil
+				if _, err := kube.AppsV1().ReplicaSets("default").Update(ctx, orphaned, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantDeleted: false,
+			wantLogRead: true,
+		},
+		{
+			name: "pod with matching labels but unowned ReplicaSet is preserved",
+			pod: func() *corev1.Pod {
+				p := makePod("unowned-pod", 20*time.Second)
+				p.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: "apps/v1",
+					Kind:       "ReplicaSet",
+					Name:       "foreign-rs",
+					UID:        "foreign-rs-uid",
+					Controller: &isController,
+				}}
+				return p
+			}(),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+		{
+			name: "pod with revoked grant condition is preserved",
+			pod: makePod("revoked", 20*time.Second, corev1.PodCondition{
+				Type:   "fiberd.io/zygote-ready",
+				Status: corev1.ConditionFalse,
+				Reason: "NoWarmTemplate",
+			}),
+			logs:        rateLimitedLog,
+			wantDeleted: false,
+			wantLogRead: false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), test.pod.DeepCopy())
+			var deletePreconditions *metav1.Preconditions
+			kube.PrependReactor("delete", "pods", func(action clienttesting.Action) (bool, runtime.Object, error) {
+				deleteAction := action.(clienttesting.DeleteActionImpl)
+				deletePreconditions = deleteAction.DeleteOptions.Preconditions
+				return false, nil, nil
+			})
+			logReads := 0
+			reconciler := &Reconciler{
+				kube:    kube,
+				dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), grant.DeepCopy()),
+				now:     func() time.Time { return now },
+				podLogs: func(_ context.Context, namespace, name string) (string, error) {
+					logReads++
+					if namespace != "default" || name != test.pod.Name {
+						t.Fatalf("unexpected log read for %s/%s", namespace, name)
+					}
+					if test.duringRead != nil {
+						test.duringRead(kube, test.pod)
+					}
+					return test.logs, nil
+				},
+			}
+			if err := reconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+			if (logReads > 0) != test.wantLogRead {
+				t.Fatalf("logReads = %d, want read = %t", logReads, test.wantLogRead)
+			}
+			_, err := kube.CoreV1().Pods("default").Get(ctx, test.pod.Name, metav1.GetOptions{})
+			deleted := err != nil
+			if deleted != test.wantDeleted {
+				t.Fatalf("pod deleted = %t (err=%v), want %t", deleted, err, test.wantDeleted)
+			}
+			if test.wantDeleted {
+				if deletePreconditions == nil || deletePreconditions.UID == nil || *deletePreconditions.UID != test.pod.UID ||
+					deletePreconditions.ResourceVersion == nil || *deletePreconditions.ResourceVersion != test.pod.ResourceVersion {
+					t.Fatalf("delete preconditions = %+v, want UID %s and RV %s", deletePreconditions, test.pod.UID, test.pod.ResourceVersion)
+				}
+			}
+		})
+	}
+
+	// Missing pods/log RBAC surfaces an explicit error from recoverUnverifiedGrantPods.
+	forbiddenPod := makePod("forbidden-logs", 10*time.Second)
+	forbiddenReconciler := &Reconciler{
+		kube: fake.NewSimpleClientset(deployment.DeepCopy(), replicaSet.DeepCopy(), forbiddenPod),
+		now:  func() time.Time { return now },
+		podLogs: func(logCtx context.Context, _, _ string) (string, error) {
+			if _, hasDeadline := logCtx.Deadline(); !hasDeadline {
+				t.Fatal("log read context has no deadline")
+			}
+			return "", apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, forbiddenPod.Name, errors.New("logs forbidden"))
+		},
+	}
+	if err := forbiddenReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); !apierrors.IsForbidden(err) {
+		t.Fatalf("recoverUnverifiedGrantPods Forbidden err = %v, want Forbidden", err)
+	}
+
+	// Recovery backs off between attempts and caps automatic Pod deletions per CapacityGrant.
+	currentNow := now
+	cooldownReconciler := &Reconciler{
+		now:     func() time.Time { return currentNow },
+		podLogs: func(context.Context, string, string) (string, error) { return rateLimitedLog, nil },
+	}
+	for attempt := 1; attempt <= maxUnverifiedGrantRecoveries+1; attempt++ {
+		pod := makePod(fmt.Sprintf("churn-%d", attempt), 10*time.Second)
+		cooldownKube := fake.NewSimpleClientset(deployment.DeepCopy(), replicaSet.DeepCopy(), pod)
+		cooldownReconciler.kube = cooldownKube
+		if attempt > 1 {
+			// Immediately retrying before cooldown expires does not delete the replacement Pod.
+			if err := cooldownReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cooldownKube.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+				t.Fatalf("attempt %d deleted Pod before cooldown elapsed", attempt)
+			}
+			currentNow = currentNow.Add(unverifiedGrantRecoveryCooldown)
+		}
+		if err := cooldownReconciler.recoverUnverifiedGrantPods(ctx, grant, deployment); err != nil {
+			t.Fatal(err)
+		}
+		_, err := cooldownKube.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{})
+		wantDeleted := attempt <= maxUnverifiedGrantRecoveries
+		if (err != nil) != wantDeleted {
+			t.Fatalf("attempt %d deleted = %t (err=%v), want %t", attempt, err != nil, err, wantDeleted)
+		}
+	}
+
+	// ProgressDeadlineExceeded still recovers a Pod wedged before initial JWKS load.
+	exceededGrant := grant.DeepCopy()
+	exceededGrant.Object["status"] = map[string]any{
+		"observedGeneration": int64(1),
+		"conditions": []any{
+			map[string]any{"type": "Ready", "status": "False", "reason": "Unavailable"},
+			map[string]any{"type": "Progressing", "status": "False", "reason": "ProgressDeadlineExceeded"},
+		},
+	}
+	exceededPod := makePod("exceeded-wedged", 20*time.Second)
+	exceededKube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), exceededPod)
+	exceededReconciler := &Reconciler{
+		kube:    exceededKube,
+		dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), exceededGrant),
+		now:     func() time.Time { return now },
+		podLogs: func(context.Context, string, string) (string, error) { return rateLimitedLog, nil },
+	}
+	if err := exceededReconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
 		t.Fatal(err)
 	}
-	ver1, err := reconciler.publishRevision(ctx, rev1, spec1)
-	if err != nil {
+	if _, err := exceededKube.CoreV1().Pods("default").Get(ctx, exceededPod.Name, metav1.GetOptions{}); err == nil {
+		t.Fatal("ProgressDeadlineExceeded did not recover wedged grant Pod")
+	}
+
+	// Default log reader (podLogs == nil) safely queries the Kubernetes client without panicking.
+	defaultPod := makePod("default-reader", 10*time.Second)
+	defaultKube := fake.NewSimpleClientset(install, cert, deployment.DeepCopy(), replicaSet.DeepCopy(), defaultPod)
+	defaultReconciler := &Reconciler{
+		kube:    defaultKube,
+		dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), grant.DeepCopy()),
+		now:     func() time.Time { return now },
+	}
+	if err := defaultReconciler.ReconcileKind(ctx, revision.DeepCopy()); err != nil {
 		t.Fatal(err)
-	}
-	cm1, err := client.CoreV1().ConfigMaps(systemNamespace).Get(ctx, "lampyr-routes", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw1 := cm1.Data[revisionMetadataKey(rev1)]
-	if strings.Contains(raw1, "containerConcurrency") {
-		t.Fatalf("containerConcurrency=1 should be omitted for rolling-upgrade compatibility, got %s", raw1)
-	}
-	if strings.Contains(raw1, "targetConcurrency") {
-		t.Fatalf("containerConcurrency=1 target should be omitted for rolling-upgrade compatibility, got %s", raw1)
-	}
-	var route1 fiberdintegration.RevisionRoute
-	if err := json.Unmarshal([]byte(raw1), &route1); err != nil {
-		t.Fatal(err)
-	}
-	if route1.Version() != ver1 {
-		t.Fatalf("route1.Version() = %s, want %s", route1.Version(), ver1)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -22,11 +23,9 @@ import (
 )
 
 // IngressClass is the Knative ingress.class value handled by Lampyr's
-// agentgateway control plane. KourierIngressClass is also accepted so
-// existing Knative configurations and tests continue to reconcile cleanly.
+// agentgateway control plane.
 const (
-	IngressClass        = "lampyr.ingress.networking.knative.dev"
-	KourierIngressClass = "kourier.ingress.networking.knative.dev"
+	IngressClass = "lampyr.ingress.networking.knative.dev"
 
 	PublicServiceDomain  = "lampyr-gateway.lampyr-system.svc.cluster.local"
 	PrivateServiceDomain = "lampyr-gateway-internal.lampyr-system.svc.cluster.local"
@@ -98,31 +97,13 @@ func (rule *RouteRule) SelectSplit() (WeightedSplit, bool) {
 
 func cloneRouteRule(rule RouteRule) RouteRule {
 	rule.Hostnames = slices.Clone(rule.Hostnames)
-	if rule.Headers != nil {
-		hdrs := make(map[string]string, len(rule.Headers))
-		for k, v := range rule.Headers {
-			hdrs[k] = v
-		}
-		rule.Headers = hdrs
-	}
-	if rule.Append != nil {
-		app := make(map[string]string, len(rule.Append))
-		for k, v := range rule.Append {
-			app[k] = v
-		}
-		rule.Append = app
-	}
+	rule.Headers = maps.Clone(rule.Headers)
+	rule.Append = maps.Clone(rule.Append)
 	if rule.Splits != nil {
 		splits := make([]WeightedSplit, len(rule.Splits))
-		for i, sp := range rule.Splits {
-			if sp.AppendHeaders != nil {
-				sa := make(map[string]string, len(sp.AppendHeaders))
-				for k, v := range sp.AppendHeaders {
-					sa[k] = v
-				}
-				sp.AppendHeaders = sa
-			}
-			splits[i] = sp
+		for i, split := range rule.Splits {
+			split.AppendHeaders = maps.Clone(split.AppendHeaders)
+			splits[i] = split
 		}
 		rule.Splits = splits
 	}
