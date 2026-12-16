@@ -90,6 +90,11 @@ func TestTrafficResponses(t *testing.T) {
 		{"unexpected-status", "fault", valid, 500, true, true},
 		{"no-fiber", "fault", "no Fiber is available for this Revision\n", 503, true, false},
 		{"inexact-no-fiber", "fault", "no Fiber is available for this Revision", 503, true, true},
+		{"revision-not-ready", "fault", "Knative Revision is not ready\n", 503, true, false},
+		{"recovering-revision", "recovery", "Knative Revision is not ready\n", 503, true, false},
+		{"inexact-not-ready", "fault", "Knative Revision is not ready", 503, true, true},
+		{"warm-not-ready", "warm", "Knative Revision is not ready\n", 503, true, true},
+		{"strict-not-ready", "fault", "Knative Revision is not ready\n", 503, false, true},
 		{"other-503", "blocked", "unavailable\n", 503, true, true},
 		{"blocked-502", "blocked", "bad gateway", 502, true, false},
 		{"recovery-502", "recovery", "", 502, true, false},
@@ -115,6 +120,9 @@ func TestTrafficResponses(t *testing.T) {
 			}
 			if sample.Phase != tt.phase || sample.ID != "request" || sample.Status != tt.status {
 				t.Fatalf("missing sample context: %+v", sample)
+			}
+			if !tt.fail && tt.status == 503 && sample.Error != strings.TrimSuffix(tt.body, "\n") {
+				t.Fatalf("unavailability reason changed: %+v", sample)
 			}
 			if tt.fail || tt.status != 200 {
 				if sample.Error == "" {

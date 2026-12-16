@@ -505,10 +505,11 @@ func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase
 	}
 	switch res.StatusCode {
 	case http.StatusServiceUnavailable:
-		if string(data) != "no Fiber is available for this Revision\n" {
+		if string(data) != "no Fiber is available for this Revision\n" &&
+			string(data) != "Knative Revision is not ready\n" {
 			return sample, fmt.Errorf("unexpected HTTP 503 body: %q", data)
 		}
-		sample.Error = "no Fiber is available for this Revision"
+		sample.Error = strings.TrimSuffix(string(data), "\n")
 	case http.StatusBadGateway:
 		sample.Error = "HTTP 502 Bad Gateway"
 	default:
@@ -593,7 +594,7 @@ func main() {
 	address := flag.String("address", "", "control TCP address to probe")
 	phaseFile := flag.String("phase-file", "", "traffic phase file: warm, fault, blocked, or recovery")
 	stopFile := flag.String("stop-file", "", "stop traffic when this file exists")
-	allowUnavailable := flag.Bool("allow-unavailable", false, "permit no-Fiber 503, HTTP 502, and timeout/EOF/reset outside the warm traffic phase")
+	allowUnavailable := flag.Bool("allow-unavailable", false, "permit expected Revision-unavailable 503s, HTTP 502, and timeout/EOF/reset outside the warm traffic phase")
 	flag.Parse()
 	var err error
 	switch *mode {

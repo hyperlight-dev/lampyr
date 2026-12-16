@@ -187,12 +187,27 @@ def open_websocket(url):
             if not chunk:
                 raise RuntimeError("WebSocket connection closed before the upgrade")
             response += chunk
+        if response.startswith(b"HTTP/1.1 503 "):
+            raise urllib.error.HTTPError(
+                url, 503, f"WebSocket upgrade failed: {response!r}", None, None,
+            )
         if not response.startswith(b"HTTP/1.1 101 "):
             raise RuntimeError(f"WebSocket upgrade failed: {response!r}")
         return connection
     except Exception:
         connection.close()
         raise
+
+
+def wait_websocket(url, timeout=120):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return open_websocket(url)
+        except urllib.error.HTTPError as error:
+            if error.code != 503 or time.monotonic() >= deadline:
+                raise
+        time.sleep(1)
 
 
 def active_revision(service):
@@ -241,7 +256,7 @@ def main():
     home = fiberd_grants.home_pod(args.context, grant_resource)
 
     # Keep a real request active through the supported consumer during restart.
-    connection = open_websocket(args.url)
+    connection = wait_websocket(args.url)
     try:
         deadline = time.monotonic() + 10
         fibers_before_restart = active_fibers(args.context, revision)
