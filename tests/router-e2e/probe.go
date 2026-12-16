@@ -57,8 +57,7 @@ func request(client *http.Client, base, namespace, revision, path string) (*http
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Knative-Serving-Namespace", namespace)
-	req.Header.Set("Knative-Serving-Revision", revision)
+	req.Host = revision + "." + namespace + ".svc.cluster.local"
 	return client.Do(req)
 }
 
@@ -160,8 +159,7 @@ func held(base, namespace, revision, marker, mode string) (func(), <-chan error,
 		req.Header.Set("Upgrade", "websocket")
 		req.Header.Set("Sec-WebSocket-Version", "13")
 		req.Header.Set("Sec-WebSocket-Key", key)
-		req.Header.Set("Knative-Serving-Namespace", namespace)
-		req.Header.Set("Knative-Serving-Revision", revision)
+		req.Host = revision + "." + namespace + ".svc.cluster.local"
 		if err := req.Write(conn); err != nil {
 			closeClient()
 			return nil, nil, err
@@ -476,7 +474,7 @@ func unavailableNetwork(err error) bool {
 		errors.Is(err, syscall.ECONNRESET)
 }
 
-func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase, id string, allowUnavailable bool) (sample trafficSample, err error) {
+func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase, id string, allowUnavailable, allowRevisionUnready bool) (sample trafficSample, err error) {
 	sample = trafficSample{Phase: phase, ID: id}
 	defer func() {
 		if err != nil {
@@ -507,10 +505,12 @@ func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase
 	}
 	switch res.StatusCode {
 	case http.StatusServiceUnavailable:
-		if string(data) != "no Fiber is available for this Revision\n" {
+		revisionUnreadyOK := allowRevisionUnready && (phase == "fault" || phase == "recovery")
+		if string(data) != "no Fiber is available for this Revision\n" &&
+			!(revisionUnreadyOK && string(data) == "Knative Revision is not ready\n") {
 			return sample, fmt.Errorf("unexpected HTTP 503 body: %q", data)
 		}
-		sample.Error = "no Fiber is available for this Revision"
+		sample.Error = strings.TrimSuffix(string(data), "\n")
 	case http.StatusBadGateway:
 		sample.Error = "HTTP 502 Bad Gateway"
 	default:
@@ -526,7 +526,7 @@ func sampleTraffic(client *http.Client, base, namespace, revision, marker, phase
 	return sample, nil
 }
 
-func traffic(base, namespace, revision, marker, phaseFile, stopFile string, allowUnavailable bool) error {
+func traffic(base, namespace, revision, marker, phaseFile, stopFile string, allowUnavailable, allowRevisionUnready bool) error {
 	if base == "" || namespace == "" || revision == "" || marker == "" || phaseFile == "" || stopFile == "" {
 		return fmt.Errorf("traffic requires -router, -namespace, -revision, -marker, -phase-file and -stop-file")
 	}
@@ -554,7 +554,7 @@ func traffic(base, namespace, revision, marker, phaseFile, stopFile string, allo
 		default:
 			return fmt.Errorf("invalid traffic phase %q", phase)
 		}
-		sample, err := sampleTraffic(client, base, namespace, revision, marker, phase, fmt.Sprintf("%s-%d", prefix, i), allowUnavailable)
+		sample, err := sampleTraffic(client, base, namespace, revision, marker, phase, fmt.Sprintf("%s-%d", prefix, i), allowUnavailable, allowRevisionUnready)
 		event("sample", sample)
 		if err != nil {
 			return err
@@ -596,6 +596,7 @@ func main() {
 	phaseFile := flag.String("phase-file", "", "traffic phase file: warm, fault, blocked, or recovery")
 	stopFile := flag.String("stop-file", "", "stop traffic when this file exists")
 	allowUnavailable := flag.Bool("allow-unavailable", false, "permit no-Fiber 503, HTTP 502, and timeout/EOF/reset outside the warm traffic phase")
+	allowRevisionUnready := flag.Bool("allow-revision-unready", false, "permit Knative Revision not-ready 503s during fault and recovery phases")
 	flag.Parse()
 	var err error
 	switch *mode {
@@ -604,7 +605,7 @@ func main() {
 	case "proxy":
 		err = proxy(*listen, *upstream)
 	case "traffic":
-		err = traffic(*base, *namespace, *revision, *marker, *phaseFile, *stopFile, *allowUnavailable)
+		err = traffic(*base, *namespace, *revision, *marker, *phaseFile, *stopFile, *allowUnavailable, *allowRevisionUnready)
 	case "revoke":
 		err = revoke(*root, nil)
 	case "control", "control-blocked":

@@ -303,7 +303,7 @@ index and manifest schema versions must be the integer `2`, not `2.0`.
 Publication validates the source graph once and revalidates its staged copy.
 Enclosing provider metadata is checked against the loader's required fields,
 types, identity, runtime, memory, capability and environment/source constraints.
-Prepared release artifacts must also use runtime version `0.21.0`, as required
+Prepared release artifacts must also use runtime version `0.22.1`, as required
 by the current CLI.
 Different runtimes, provider versions, programs or logical provider metadata
 cannot be combined. Repeated compatibility tuples, unsafe paths/symlinks, oversized inputs
@@ -460,9 +460,8 @@ artifact tests exercise the generated output through the real loader.
 
 | Descriptor | Media type | Content |
 |---|---|---|
-| `config` | `application/vnd.hyperlight.snapshot.config.v5+json` | Hyperlight configuration, including architecture, hypervisor, CPU vendor, ABI version, and the memory layers' layout. |
-| Every layer but the last (1 to 31) | `application/vnd.hyperlight.snapshot.memory.v2` | Raw snapshot memory and page tables: up to 30 data layers, and one more layer when the page tables are in none of them. |
-| Last layer | `application/vnd.hyperlight.snapshot.transport.v1` | Hyperlight transport state. |
+| `config` | `application/vnd.hyperlight.snapshot.config.v6+json` | Hyperlight configuration, including architecture, hypervisor, CPU vendor, ABI version, and the memory layers' layout. |
+| Every layer (1 to 31) | `application/vnd.hyperlight.snapshot.memory.v2` | Raw snapshot memory and page tables: up to 30 data layers, and one more layer when the page tables are in none of them. The transport state is in memory; there is no transport layer. |
 
 The CLI verifies digests and sizes. Hyperlight loads the selected manifest
 directly by digest and checks the same memory file handle that it maps.
@@ -531,7 +530,7 @@ Specify the minimum capabilities that each operation requires.
   "protocolVersion": 1,
   "id": "example",
   "version": "0.1.0",
-  "runtimeVersion": "0.21.0",
+  "runtimeVersion": "0.22.1",
   "memoryMiB": 512,
   "environment": {
     "PATH": "/usr/local/bin:/usr/bin:/bin"

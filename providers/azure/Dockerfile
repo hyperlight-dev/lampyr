@@ -21,9 +21,18 @@ ADD --chmod=755 --checksum=sha256:7507ce8dd0c17d3e7fe36e6a5e7591a49f3d665e4371d8
     https://github.com/Azure/bicep/releases/download/v0.39.26/bicep-linux-musl-x64 /runtime/usr/local/bin/bicep
 
 FROM python:3.12-slim-bookworm@sha256:34386ef0cb081344d7ec1c103ba398e6e9f64e9ab3a1509accc92a4e24a07258 AS bicep-arm64
-RUN apt-get update -q && \
-    apt-get install -y --no-install-recommends libstdc++6 zlib1g && \
-    rm -rf /var/lib/apt/lists/*
+RUN status=0; \
+    apt_flags='-o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::No-Cache=true -o Acquire::http::Timeout=20'; \
+    for attempt in 1 2 3; do \
+        status=0; \
+        DEBIAN_FRONTEND=noninteractive apt-get $apt_flags -o APT::Update::Error-Mode=any update -q \
+            && DEBIAN_FRONTEND=noninteractive apt-get $apt_flags install -y --no-install-recommends libstdc++6 zlib1g \
+            || status=$?; \
+        if [ "$status" -eq 0 ]; then break; fi; \
+        rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/partial/*; \
+        if [ "$attempt" -lt 3 ]; then sleep $((attempt * 2)); fi; \
+    done; \
+    rm -rf /var/lib/apt/lists/* && exit "$status"
 ADD --chmod=755 --checksum=sha256:e4871dd4f18c48f0729ac30524d52192a98a8bf861a9a93a8e8af0b62b0d2ba7 \
     https://github.com/Azure/bicep/releases/download/v0.39.26/bicep-linux-arm64 /bicep
 RUN mkdir -p /runtime/lib /runtime/usr/local/bin && \
@@ -37,7 +46,7 @@ RUN mkdir -p /runtime/lib /runtime/usr/local/bin && \
 
 FROM bicep-${TARGETARCH} AS bicep
 
-FROM ghcr.io/hyperlight-dev/hyperlight-unikraft/python-shell@sha256:e2f65a42a7db22ed8721e29b1146f2e60a4da8ad0e7bc43f0038a922e81373c0 AS rootfs
+FROM ghcr.io/hyperlight-dev/hyperlight-unikraft/python-shell@sha256:7057c8d9895d703d948e3838976a6278142a41033d3032830cf014be9aae4e50 AS rootfs
 COPY --from=dependencies /site/ /usr/local/lib/python3.12/site-packages/
 COPY eventgrid/lampyr_eventgrid.py /usr/local/lib/python3.12/site-packages/lampyr_eventgrid.py
 COPY eventgrid/eventgrid-source.yaml /templates/eventgrid-source.yaml
