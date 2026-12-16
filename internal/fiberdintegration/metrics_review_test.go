@@ -392,6 +392,51 @@ func TestRouterMetricsFinalizeWebSocketBeforeRelease(t *testing.T) {
 	}
 }
 
+func TestRouterReleasesSessionWhenClientKeepsHalfOpenAfterFiberEOF(t *testing.T) {
+	previous := upgradeHalfCloseGrace
+	upgradeHalfCloseGrace = 50 * time.Millisecond
+	t.Cleanup(func() { upgradeHalfCloseGrace = previous })
+	for _, mode := range []string{project.ExecutionFresh, project.ExecutionReuse} {
+		t.Run(mode, func(t *testing.T) {
+			router, client, route, _ := namedRouter(t, "ws-half-open-"+mode, "30s", mode)
+			upgrader := websocket.Upgrader{}
+			client.handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				connection, err := upgrader.Upgrade(w, request, nil)
+				if err != nil {
+					return
+				}
+				connection.Close()
+			})
+			server := serveRouter(router, route)
+			defer server.Close()
+			connection, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer connection.Close()
+			fmt.Fprintf(connection, "GET /socket HTTP/1.1\r\nHost: fiber-router\r\nConnection: Upgrade\r\n"+
+				"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+			connection.SetReadDeadline(time.Now().Add(5 * time.Second))
+			// The router half-closes the client once the Fiber side ends, but the
+			// client deliberately leaves its own write side open.
+			if _, err := io.Copy(io.Discard, connection); err != nil {
+				t.Fatalf("client did not see the Fiber side end: %v", err)
+			}
+			prefix := `lampyr_router_websocket_session_duration_seconds_count{namespace="default",outcome="closed",revision="` + route.Revision + `"} `
+			deadline := time.Now().Add(2 * time.Second)
+			for !strings.Contains(scrape(), prefix+"1") && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if body := scrape(); !strings.Contains(body, prefix+"1") {
+				t.Fatalf("router session was held by a half-open client:\n%s", lines(body, route.Revision))
+			}
+			if got := testutil.ToFloat64(websocketSessions.WithLabelValues(route.Namespace, route.Revision)); got != 0 {
+				t.Fatalf("active WebSocket sessions = %v, want 0", got)
+			}
+		})
+	}
+}
+
 func TestRouterMetricsFinalizeProxyStageBeforeRelease(t *testing.T) {
 	routes := t.TempDir()
 	route := RevisionRoute{

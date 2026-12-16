@@ -34,9 +34,11 @@ sequenceDiagram
 ```
 
 These are end-to-end checks, not proof that a particular cache branch ran.
-The separate half-open WebSocket diagnostic records a known slot-cleanup
-problem; it is **not** a passing regression test. See
-[hyperlight-dev/lampyr#107](https://github.com/hyperlight-dev/lampyr/issues/107).
+The separate half-open WebSocket diagnostic (`--diagnose-half-open`) leaves the
+client's write side open after the Fiber relay is revoked. The router closes
+the client shortly after the Fiber side ends, so the slot is released. The
+portable regression test is in `internal/fiberdintegration`
+(`TestRouterReleasesSessionWhenClientKeepsHalfOpenAfterFiberEOF`).
 
 ## Run
 
