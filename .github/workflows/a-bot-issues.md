@@ -139,6 +139,50 @@ jobs:
             return skip("No eligible queued issue without a previous proposal");
   safe_outputs:
     needs: [issue_queue]
+  no_change:
+    needs: [issue_queue, agent, safe_outputs]
+    if: >-
+      needs.agent.result == 'success' &&
+      needs.safe_outputs.result == 'success' &&
+      needs.agent.outputs.output_types == 'noop'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Complete a no-change issue
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          QUEUE_ISSUE: ${{ needs.issue_queue.outputs.issue_number }}
+          AGENT_OUTPUT: ${{ needs.agent.outputs.output }}
+        with:
+          script: |
+            const issue_number = Number(process.env.QUEUE_ISSUE);
+            if (!Number.isSafeInteger(issue_number) || issue_number < 1) {
+              throw new Error("Missing selected issue for no-change completion");
+            }
+            const { items } = JSON.parse(process.env.AGENT_OUTPUT);
+            if (!Array.isArray(items) || items.length !== 1 || items[0]?.type !== "noop" ||
+                typeof items[0].message !== "string" || !items[0].message.trim()) {
+              throw new Error("No-change completion requires one noop with a reason");
+            }
+            const params = { ...context.repo, issue_number };
+            const issue = (await github.rest.issues.get(params)).data;
+            const has = label => issue.labels.some(l => (l.name ?? l) === label);
+            if (issue.state !== "open" || issue.pull_request || !has("a-bot") || has("needs-info")) {
+              core.notice("Issue is no longer eligible; leaving labels unchanged");
+              return;
+            }
+            const marker = `<!-- a-bot-no-change:${context.runId} -->`;
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...params, per_page: 100
+            });
+            if (!comments.some(c => c.user?.login === "github-actions[bot]" && c.body?.includes(marker))) {
+              await github.rest.issues.createComment({
+                ...params,
+                body: `No change needed.\n\n${items[0].message.trim()}\n\nReapply \`a-bot\` to request another review.\n\n${marker}`
+              });
+            }
+            await github.rest.issues.removeLabel({ ...params, name: "a-bot" });
 
 safe-outputs:
   report-issues: false
@@ -228,8 +272,10 @@ Choose ONE path:
    `output_id` as `depends-on` to `add_comment` so the pause must succeed first.
    Ask a maintainer to choose or clarify in a comment, then remove `needs-info`.
    Do not implement or open a PR on this path. Never remove the pause label.
-3. If no useful change is needed, use `noop`; do not manufacture a fix, test,
-   status comment, or new issue.
+3. If no useful change is needed, emit ONE `noop` with a brief, specific reason.
+   Trusted completion handling posts that reason on the issue and removes
+   `a-bot`, leaving the issue open. A maintainer can requeue it by adding `a-bot`
+   again. Do not post a second status comment or manufacture a fix, test, or issue.
 
 Do not change `.github/`, release/signing policy, credentials, or
 generated/vendored files. If the issue requires such changes, pause for a

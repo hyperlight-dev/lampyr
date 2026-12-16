@@ -28,6 +28,21 @@ const github = {
   rest: {
     issues: {
       listForRepo: method("issues.listForRepo"),
+      listComments: method("issues.listComments"),
+      createComment: async params => {
+        calls.push({ endpoint: "issues.createComment", ...params });
+        if (data.error === "issues.createComment") throw new Error("API unavailable");
+        const comment = { body: params.body, user: { login: "github-actions[bot]" } };
+        (data.comments ??= []).push(comment);
+        return { data: comment };
+      },
+      removeLabel: async params => {
+        calls.push({ endpoint: "issues.removeLabel", ...params });
+        if (data.error === "issues.removeLabel") throw new Error("API unavailable");
+        const issue = data.issues.find(i => i.number === params.issue_number);
+        issue.labels = issue.labels.filter(l => (l.name ?? l) !== params.name);
+        return { data: issue.labels };
+      },
       get: async params => {
         calls.push({ endpoint: "issues.get", ...params });
         if (data.error === "issues.get") throw new Error("API unavailable");
@@ -60,6 +75,7 @@ const github = {
           (!params.head ||
             params.head === `${pr.head.repo.owner.login}:${pr.head.ref}`));
       case "issues.listForRepo": return data.issues;
+      case "issues.listComments": return data.comments ?? [];
       default: throw new Error("Unexpected API");
     }
   }
@@ -70,11 +86,12 @@ const core = {
   warning: message => warnings.push(message)
 };
 const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+const result = () => JSON.stringify({ outputs, notices, warnings, calls, data });
 new AsyncFunction("github", "context", "core", "require", input.script)(
   github, input.context, core, require
 ).then(
-  () => console.log(JSON.stringify({ outputs, notices, warnings, calls })),
-  error => { console.error(error.message); process.exitCode = 1; }
+  () => console.log(result()),
+  error => { console.log(result()); console.error(error.message); process.exitCode = 1; }
 );
 """
 
@@ -103,6 +120,8 @@ class QueueTests(unittest.TestCase):
         cls.workflow = yaml.safe_load(source.split("---", 2)[1])
         cls.script = cls.workflow["jobs"]["issue_queue"]["steps"][0]["with"]["script"]
         cls.publisher = cls.workflow["safe-outputs"]["steps"][0]["with"]["script"]
+        completion = cls.workflow["jobs"].get("no_change", {}).get("steps", [])
+        cls.completion = completion[0]["with"]["script"] if completion else "return;"
 
     def setUp(self):
         self.data = {
@@ -110,7 +129,7 @@ class QueueTests(unittest.TestCase):
         }
         self.context = {
             "repo": {"owner": "hyperlight-dev", "repo": "lampyr"},
-            "actor": "jsturtevant", "eventName": "schedule", "payload": {},
+            "actor": "jsturtevant", "eventName": "schedule", "payload": {}, "runId": 123,
         }
 
     def run_queue(self, phase="select", selected="7", error=None):
@@ -120,25 +139,30 @@ class QueueTests(unittest.TestCase):
             result = subprocess.run(
                 ["node", "-e", RUNNER],
                 input=json.dumps({
-                    "script": self.publisher if phase == "publish" else self.script,
+                    "script": self.completion if phase == "complete" else (
+                        self.publisher if phase == "publish" else self.script
+                    ),
                     "data": self.data, "context": self.context,
                 }),
                 env={
                     **os.environ, "QUEUE_PHASE": phase,
-                    "QUEUE_ISSUE": selected if phase == "publish" else str(
+                    "QUEUE_ISSUE": selected if phase in ("publish", "complete") else str(
                         self.context["payload"].get("issue", {}).get("number") or
                         self.context["payload"].get("inputs", {}).get("issue_number", "")
                     ),
                     "GH_AW_AGENT_OUTPUT": "" if self.data.get("missing_output") else str(output),
+                    "AGENT_OUTPUT": output.read_text(),
                 },
                 capture_output=True, text=True,
             )
+        state = json.loads(result.stdout)
+        self.data = state["data"]
         if error:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
             return
         self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)
+        return state
 
     def selected(self, expected, **kwargs):
         result = self.run_queue(**kwargs)
@@ -151,6 +175,84 @@ class QueueTests(unittest.TestCase):
         ]
         self.data["pulls"] = [pull("a-bot/issue-3", state="closed")]
         self.selected("7")
+
+    def test_completed_noop_advances_the_queue_and_can_be_requeued(self):
+        self.data["issues"].append(issue(8))
+        self.selected("7")
+        self.data["output"] = {
+            "items": [{"type": "noop", "message": "The requested behavior is already covered."}],
+        }
+        self.selected("7", phase="publish")
+        self.run_queue(phase="complete")
+        self.selected("8")
+        self.assertIn("already covered", self.data["comments"][0]["body"])
+        self.assertEqual(len(self.data["comments"]), 1)
+        self.data["issues"][0]["labels"].append({"name": "a-bot"})
+        self.selected("7")
+
+    def test_completion_retries_without_duplicating_its_comment(self):
+        self.data["output"] = {"items": [{"type": "noop", "message": "Already implemented."}]}
+        self.data["comments"] = [{
+            "body": "<!-- a-bot-no-change:123 -->", "user": {"login": "outside-contributor"},
+        }]
+        self.data["error"] = "issues.removeLabel"
+        self.run_queue(phase="complete", error="API unavailable")
+        self.assertIn({"name": "a-bot"}, self.data["issues"][0]["labels"])
+        self.assertEqual(len(self.data["comments"]), 2)
+        del self.data["error"]
+        result = self.run_queue(phase="complete")
+        self.assertEqual(len(self.data["comments"]), 2)
+        self.assertEqual(self.data["issues"][0]["labels"], [])
+        self.assertFalse(any(c["endpoint"] == "issues.createComment" for c in result["calls"]))
+
+    def test_completion_errors_leave_the_issue_queued(self):
+        for endpoint in ("issues.get", "issues.listComments", "issues.createComment"):
+            with self.subTest(endpoint=endpoint):
+                self.data["output"] = {"items": [{"type": "noop", "message": "Already implemented."}]}
+                self.data["error"] = endpoint
+                self.run_queue(phase="complete", error="API unavailable")
+                self.assertIn({"name": "a-bot"}, self.data["issues"][0]["labels"])
+                self.assertFalse(self.data.get("comments"))
+
+    def test_completion_preserves_changed_issue_eligibility(self):
+        self.data["output"] = {"items": [{"type": "noop", "message": "Already implemented."}]}
+        for candidate in (
+            issue(labels=("a-bot", "needs-info")), issue(state="closed"),
+            issue(labels=()), issue(pull_request={"url": "untrusted"}),
+        ):
+            with self.subTest(candidate=candidate):
+                self.data["issues"] = [candidate]
+                result = self.run_queue(phase="complete")
+                self.assertEqual(self.data["issues"][0], candidate)
+                self.assertFalse(self.data.get("comments"))
+                self.assertTrue(result["notices"])
+
+    def test_completion_requires_an_exclusive_noop_and_reason(self):
+        for items in (
+            [], [{"type": "noop"}], [{"type": "noop", "message": " "}],
+            [{"type": "noop", "message": "Done"}, {"type": "add_labels"}],
+        ):
+            with self.subTest(items=items):
+                self.data["output"] = {"items": items}
+                self.run_queue(phase="complete", error="requires one noop with a reason")
+                self.assertIn({"name": "a-bot"}, self.data["issues"][0]["labels"])
+
+    def test_completion_only_runs_after_successful_agent_and_publication(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-issues.lock.yml").read_text()
+        )
+        completion = lock["jobs"]["no_change"]
+        self.assertTrue({"issue_queue", "agent", "safe_outputs"}.issubset(completion["needs"]))
+        condition = completion["if"]
+        self.assertIn("needs.agent.result == 'success' &&", condition)
+        self.assertIn("needs.safe_outputs.result == 'success' &&", condition)
+        self.assertIn("needs.agent.outputs.output_types == 'noop'", condition)
+        step = next(s for s in completion["steps"] if s.get("name") == "Complete a no-change issue")
+        self.assertEqual(step["with"]["script"], self.completion)
+        self.assertEqual(step["env"], {
+            "QUEUE_ISSUE": "${{ needs.issue_queue.outputs.issue_number }}",
+            "AGENT_OUTPUT": "${{ needs.agent.outputs.output }}",
+        })
 
     def test_label_events_require_the_right_change(self):
         condition = (
