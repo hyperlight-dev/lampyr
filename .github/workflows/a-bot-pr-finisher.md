@@ -107,6 +107,7 @@ safe-outputs:
   report-missing-data: false
   push-to-pull-request-branch:
     target: ${{ needs.preflight.outputs.pr_number }}
+    github-token-for-extra-empty-commit: none
     required-author: app/github-actions
     required-title-prefix: "[a-bot] "
     required-labels: [a-bot-fix, automation]

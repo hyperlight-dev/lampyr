@@ -99,6 +99,16 @@ class FinisherTests(unittest.TestCase):
     def test_api_errors_are_not_reported_as_an_empty_queue(self):
         self.run_selector(api_error=True, error="API unavailable")
 
+    def test_publication_cannot_use_an_extra_ci_trigger_token(self):
+        lock = yaml.safe_load(
+            (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
+        )
+        publisher = lock["jobs"]["safe_outputs"]
+        step = next(s for s in publisher["steps"] if s.get("id") == "process_safe_outputs")
+        env = {**lock.get("env", {}), **publisher.get("env", {}), **step.get("env", {})}
+        self.assertFalse(env.get("GH_AW_CI_TRIGGER_TOKEN"),
+                         "Finisher publication must not receive a CI-trigger token")
+
     def test_compiled_setup_uses_trusted_files_before_attaching_pr_code(self):
         lock = yaml.safe_load(
             (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
