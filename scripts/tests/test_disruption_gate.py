@@ -43,13 +43,24 @@ class DisruptionGateTest(unittest.TestCase):
     def test_websocket_setup_stops_waiting_for_an_unready_revision(self):
         unavailable = HTTPError("http://service.localhost", 503, "not ready", None, None)
         with patch.object(disruption_gate, "open_websocket", side_effect=unavailable) as open_socket, \
-                patch.object(disruption_gate.time, "monotonic", side_effect=[0, 0, 120]), \
+                patch.object(disruption_gate.time, "monotonic", side_effect=[0, 0, 1, 2, 120]), \
                 patch.object(disruption_gate.time, "sleep") as sleep:
             with self.assertRaises(HTTPError) as caught:
                 disruption_gate.wait_websocket("http://service.localhost", timeout=120)
         self.assertIs(caught.exception, unavailable)
         self.assertEqual(open_socket.call_count, 2)
         sleep.assert_called_once_with(1)
+
+    def test_websocket_setup_does_not_start_another_attempt_after_deadline(self):
+        unavailable = HTTPError("http://service.localhost", 503, "not ready", None, None)
+        with patch.object(disruption_gate, "open_websocket", side_effect=unavailable) as open_socket, \
+                patch.object(disruption_gate.time, "monotonic", side_effect=[0, 0, 119.5, 120.1]), \
+                patch.object(disruption_gate.time, "sleep") as sleep:
+            with self.assertRaises(HTTPError) as caught:
+                disruption_gate.wait_websocket("http://service.localhost", timeout=120)
+        self.assertIs(caught.exception, unavailable)
+        open_socket.assert_called_once()
+        sleep.assert_called_once_with(0.5)
 
     def test_failed_upgrade_reports_status_and_closes_the_socket(self):
         connection = Mock()
@@ -58,6 +69,23 @@ class DisruptionGateTest(unittest.TestCase):
             with self.assertRaises(HTTPError) as caught:
                 disruption_gate.open_websocket("http://service.localhost")
         self.assertEqual(caught.exception.code, 503)
+        connection.close.assert_called_once()
+
+    def test_oversized_upgrade_headers_are_rejected_and_close_the_socket(self):
+        connection = Mock()
+        connection.recv.return_value = b"X-Header: " + b"a" * 4096
+        with patch.object(disruption_gate.socket, "create_connection", return_value=connection):
+            with self.assertRaisesRegex(RuntimeError, "exceeded 64 KiB"):
+                disruption_gate.open_websocket("http://service.localhost")
+        connection.close.assert_called_once()
+
+    def test_upgrade_enforces_total_deadline_across_reads(self):
+        connection = Mock()
+        connection.recv.return_value = b"HTTP/1.1 101 Switching"
+        with patch.object(disruption_gate.socket, "create_connection", return_value=connection), \
+                patch.object(disruption_gate.time, "monotonic", side_effect=[0, 1, 2, 3, 20]):
+            with self.assertRaises(TimeoutError):
+                disruption_gate.open_websocket("http://service.localhost", timeout=15)
         connection.close.assert_called_once()
 
     def test_active_revision_uses_resolved_traffic(self):
