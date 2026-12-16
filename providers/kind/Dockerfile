@@ -7,8 +7,18 @@ ARG TARGETOS
 ARG TARGETARCH
 ADD --checksum=sha256:8b00b127eb567f30b028cb032d236d990404e9fd83ce7798db7f9c7a305fab34 \
     https://github.com/kubernetes-sigs/kind/archive/refs/tags/v0.33.0.tar.gz /kind.tar.gz
-RUN mkdir /src /out && tar -xf /kind.tar.gz -C /src \
-    && cd /src/kind-0.33.0 \
+RUN mkdir /src /out && tar -xf /kind.tar.gz -C /src
+RUN cd /src/kind-0.33.0 \
+    && for attempt in 1 2 3; do \
+        status=0; \
+        GOENV=off GOPRIVATE= GONOPROXY= GONOSUMDB= \
+          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOWORK=off \
+          go mod download all || status=$?; \
+        [ "$status" -eq 0 ] && exit 0; \
+        [ "$attempt" -eq 3 ] || sleep "$attempt"; \
+    done; \
+    exit "$status"
+RUN cd /src/kind-0.33.0 \
     && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOTOOLCHAIN=local \
         go build -trimpath -buildmode=pie -ldflags='-s -w' -o /out/kind .
 ADD --checksum=sha256:b45d935ab8f5faff8b0a03eb6c5c658636f47bc8170d892152b8eb57f5931315 \

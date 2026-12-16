@@ -1,7 +1,15 @@
 FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN for attempt in 1 2 3; do \
+      status=0; \
+      GOENV=off GOPRIVATE= GONOPROXY= GONOSUMDB= \
+        GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOWORK=off \
+        go mod download all || status=$?; \
+      [ "$status" -eq 0 ] && exit 0; \
+      [ "$attempt" -eq 3 ] || sleep "$attempt"; \
+    done; \
+    exit "$status"
 COPY application.go main.go ./
 RUN CGO_ENABLED=0 go build -mod=readonly -buildmode=pie -trimpath -ldflags="-s -w" -o /service .
 

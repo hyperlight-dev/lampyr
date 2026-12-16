@@ -259,15 +259,58 @@ class PreviewWorkflowPolicyTests(unittest.TestCase):
         self.assertIn('[[ "$conclusion" != "success" ]]', wait["run"])
         self.assertIn("Timed out waiting for CI on $GITHUB_SHA", wait["run"])
 
-    def test_go_module_downloads_fall_back_on_proxy_transport_errors(self):
-        self.assertEqual(
-            self.ci["env"]["GOPROXY"],
-            "https://proxy.golang.org|direct",
-        )
-        self.assertEqual(
-            self.workflow["env"]["GOPROXY"],
-            "https://proxy.golang.org|direct",
-        )
+    def test_go_module_downloads_retry_after_setup_go(self):
+        for workflow in (self.ci, self.workflow):
+            for job_name, job in workflow["jobs"].items():
+                steps = job["steps"]
+                setup_indexes = [
+                    index
+                    for index, step in enumerate(steps)
+                    if step.get("uses", "").startswith("actions/setup-go@")
+                ]
+                for setup_index in setup_indexes:
+                    later = steps[setup_index + 1 :]
+                    retry_index = next(
+                        (
+                            index
+                            for index, step in enumerate(later)
+                            if "just download-go-modules" in step.get("run", "")
+                        ),
+                        None,
+                    )
+                    self.assertIsNotNone(
+                        retry_index,
+                        f"{job_name} does not retry Go modules after setup-go",
+                    )
+        for job_name in ("azure-provider", "local-contracts"):
+            steps = self.ci["jobs"][job_name]["steps"]
+            retry_index = next(
+                index
+                for index, step in enumerate(steps)
+                if "just download-go-modules" in step.get("run", "")
+            )
+            first_go_consumer = next(
+                index
+                for index, step in enumerate(steps)
+                if "just " in step.get("run", "")
+                and index > retry_index
+            )
+            self.assertLess(retry_index, first_go_consumer)
+
+        dockerfiles = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "*Dockerfile*"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        for relative in dockerfiles:
+            contents = (ROOT / relative).read_text(encoding="utf-8")
+            if "golang:" not in contents or "go build" not in contents:
+                continue
+            with self.subTest(dockerfile=relative):
+                self.assertIn("go mod download all", contents)
+                self.assertIn("GOPROXY=https://proxy.golang.org", contents)
+                self.assertIn("for attempt in 1 2 3", contents)
 
     def test_actions_are_pinned_and_checkouts_drop_credentials(self):
         counts = Counter()

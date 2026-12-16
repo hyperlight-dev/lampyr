@@ -20,7 +20,6 @@ concurrency:
 env:
   IMAGE_PREFIX: ghcr.io/hyperlight-dev/lampyr
   PREVIEW_TAG: preview-release
-  GOPROXY: "https://proxy.golang.org|direct"
 
 jobs:
   version:
@@ -365,6 +364,19 @@ jobs:
           go-version-file: go.mod
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+      - name: Retry Go module downloads
+        run: |
+          setsid just download-go-modules &
+          pid=$!
+          cancel() {
+            code=$1
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            exit "$code"
+          }
+          trap 'cancel 130' INT
+          trap 'cancel 143' TERM
+          wait "$pid"
 
       - name: Install package tool
         run: just install-apt cpio
@@ -594,6 +606,19 @@ jobs:
           go-version-file: go.mod
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
+      - name: Retry Go module downloads
+        run: |
+          setsid just download-go-modules &
+          pid=$!
+          cancel() {
+            code=$1
+            kill -TERM -- "-$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            exit "$code"
+          }
+          trap 'cancel 130' INT
+          trap 'cancel 143' TERM
+          wait "$pid"
 
       # Re-runs reuse the version job's outputs, so recheck before pushing version tags.
       - name: Require an unpublished version
