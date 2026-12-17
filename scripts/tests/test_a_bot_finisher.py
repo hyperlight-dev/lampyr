@@ -112,7 +112,7 @@ class FinisherTests(unittest.TestCase):
         self.assertTrue(config["protect_top_level_dot_folders"])
         self.assertTrue({"README.md", "go.mod", "AGENTS.md"} <= set(config["protected_files"]))
 
-    def test_native_failure_issues_include_a_user_mention_and_run_link(self):
+    def test_native_failure_issues_use_default_footers(self):
         lock = yaml.safe_load(
             (ROOT / ".github/workflows/a-bot-pr-finisher.lock.yml").read_text()
         )
@@ -122,11 +122,10 @@ class FinisherTests(unittest.TestCase):
         self.assertEqual(env["GH_AW_FAILURE_REPORT_AS_ISSUE"], "true")
         self.assertEqual(env["GH_AW_CODE_PUSH_FAILURE_COUNT"],
                          "${{ needs.safe_outputs.outputs.code_push_failure_count }}")
-        messages = json.loads(env["GH_AW_SAFE_OUTPUT_MESSAGES"])
+        messages = json.loads(env.get("GH_AW_SAFE_OUTPUT_MESSAGES", "{}"))
         for kind in ("agentFailureIssue", "agentFailureComment"):
             with self.subTest(kind=kind):
-                self.assertIn("@jsturtevant", messages[kind])
-                self.assertIn("{run_url}", messages[kind])
+                self.assertNotIn(kind, messages)
 
     def test_publication_cannot_use_an_extra_ci_trigger_token(self):
         lock = yaml.safe_load(

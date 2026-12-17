@@ -107,9 +107,6 @@ safe-outputs:
   report-missing-data: false
   threat-detection:
     report-as-issue: false
-  messages:
-    agent-failure-issue: "@jsturtevant: [{workflow_name}]({run_url}) failed."
-    agent-failure-comment: "@jsturtevant: [{workflow_name}]({run_url}) failed."
   push-to-pull-request-branch:
     target: ${{ needs.preflight.outputs.pr_number }}
     github-token-for-extra-empty-commit: none
