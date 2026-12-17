@@ -21,9 +21,14 @@ oha-version := "1.17.0"
 default:
     @just --list
 
-# Retry transient Go module proxy failures while keeping downloads proxy-only.
+# Retry Go module downloads before building runtime assets in Kind CI.
 download-go-modules:
-    "{{repo-root}}/scripts/download-go-modules.sh"
+    export GOPROXY=https://proxy.golang.org; \
+    for delay in 1 2; do \
+        if go mod download; then exit 0; fi; \
+        sleep "$delay"; \
+    done; \
+    go mod download
 
 # Download and verify the pinned upstream Hyperlight runtime and matching kernel.
 setup-hluk: cli::setup-hluk
@@ -304,7 +309,6 @@ test-unit: router_e2e::test-unit
     python3 "{{repo-root}}/scripts/tests/test_a_bot_finisher.py"
     python3 "{{repo-root}}/scripts/tests/test_apt_install.py"
     python3 "{{repo-root}}/scripts/tests/test_ci_changes.py"
-    python3 "{{repo-root}}/scripts/tests/test_download_go_modules.py"
     python3 "{{repo-root}}/scripts/tests/test_knative_portability.py"
     python3 "{{repo-root}}/scripts/tests/test_serving_controller_manifest.py"
     python3 "{{repo-root}}/scripts/tests/test_scale_test.py"

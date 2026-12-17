@@ -7,18 +7,8 @@ ARG TARGETOS
 ARG TARGETARCH
 ADD --checksum=sha256:969cce82c4871bb829be798655abe2b6709b77cc0f42f7ff69293c621dfbbab0 \
     https://github.com/k3d-io/k3d/archive/refs/tags/v5.9.0.tar.gz /k3d.tar.gz
-RUN mkdir /src /out && tar -xf /k3d.tar.gz -C /src
-RUN cd /src/k3d-5.9.0 \
-    && for attempt in 1 2 3; do \
-        status=0; \
-        GOENV=off GOPRIVATE= GONOPROXY= GONOSUMDB= \
-          GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOWORK=off \
-          go mod download all || status=$?; \
-        [ "$status" -eq 0 ] && exit 0; \
-        [ "$attempt" -eq 3 ] || sleep "$attempt"; \
-    done; \
-    exit "$status"
-RUN cd /src/k3d-5.9.0 \
+RUN mkdir /src /out && tar -xf /k3d.tar.gz -C /src \
+    && cd /src/k3d-5.9.0 \
     && CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOTOOLCHAIN=local \
         go build -trimpath -buildmode=pie \
         -ldflags='-s -w -X github.com/k3d-io/k3d/v5/version.Version=v5.9.0 -X github.com/k3d-io/k3d/v5/version.K3sVersion=v1.35.5-k3s1' \

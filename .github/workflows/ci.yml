@@ -103,19 +103,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - name: Validate runtime asset builds
         run: just build
@@ -256,19 +243,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -396,24 +370,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: "**/go.sum"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - name: Check the Azure provider without cloud credentials
         run: just azure::test-unit
@@ -442,19 +399,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: "**/go.sum"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
       - name: Install rootfs tools and enable KVM
         run: |
           just install-apt cpio
@@ -585,19 +529,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: "**/go.sum"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
           version: v1.35.0
@@ -721,19 +652,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - name: Install preview test dependency
         run: just install-apt python3-yaml
@@ -809,19 +727,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - name: Build runtime assets
         run: just build
@@ -864,24 +769,7 @@ jobs:
             build/kernel
             providers/runtime/build/elfloader_hyperlight-x86_64
           key: cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/Cargo.lock', 'cli/Cargo.toml', 'cli/rust-toolchain.toml') }}
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: "**/go.sum"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
       - name: Build the CLI and runtime assets
         run: just setup-hluk build-ly
       - name: Enable KVM
@@ -999,19 +887,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -1022,7 +897,7 @@ jobs:
           name: lampyr-ci-cache
 
       - name: Build runtime assets
-        run: just build
+        run: just download-go-modules build
 
       - name: Warm the Kind provider rootfs build cache
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -1161,19 +1036,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -1275,19 +1137,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -1366,19 +1215,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -1486,19 +1322,6 @@ jobs:
           cache-dependency-path: "**/go.sum"
 
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
 
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
@@ -1756,19 +1579,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: "**/go.sum"
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
-      - name: Retry Go module downloads
-        run: |
-          setsid just download-go-modules &
-          pid=$!
-          cancel() {
-            code=$1
-            kill -TERM -- "-$pid" 2>/dev/null || true
-            wait "$pid" 2>/dev/null || true
-            exit "$code"
-          }
-          trap 'cancel 130' INT
-          trap 'cancel 143' TERM
-          wait "$pid"
       - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
           version: v1.35.0
