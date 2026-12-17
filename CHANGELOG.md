@@ -4,6 +4,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- AKS installations can opt in to trusted ingress with a customer-owned Azure DNS zone. Lampyr provisions a stable public IP and wildcard routing records. Knative and cert-manager use HTTP-01 to issue an exact certificate for each Service without Azure DNS credentials.
+
 ### Changed
 
 - `ly`, the providers and `lampyr-hluk-helper` use Hyperlight-Unikraft v0.22.1 (hyperlight-host 0.20), and build with Rust 1.95. Templates, deployment snapshots and provider artifacts from earlier releases are refused: rebuild them with `ly build`, rebuild provider artifacts, and reinstall so grant Pods get the new helper image. Provider snapshots use hyperlight-host 0.20's layout (config v6, memory layers only). A serving guest left with nothing to wait on now ends with exit status 1 instead of idling; a server waiting in `accept()` is unaffected.
