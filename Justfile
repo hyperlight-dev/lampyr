@@ -21,6 +21,16 @@ oha-version := "1.17.0"
 default:
     @just --list
 
+# Retry Go module downloads through the public proxy before host builds.
+[positional-arguments]
+download-go-modules directory:
+    export GOPROXY=https://proxy.golang.org; \
+    for delay in 1 2; do \
+        if go -C "$1" mod download; then exit 0; fi; \
+        sleep "$delay"; \
+    done; \
+    go -C "$1" mod download
+
 # Download and verify the pinned upstream Hyperlight runtime and matching kernel.
 setup-hluk: cli::setup-hluk
 
@@ -297,8 +307,10 @@ check-action-versions:
 # Run focused unit tests for Lampyr.
 test-unit: router_e2e::test-unit
     python3 "{{repo-root}}/scripts/tests/test_a_bot_queue.py"
+    python3 "{{repo-root}}/scripts/tests/test_a_bot_finisher.py"
     python3 "{{repo-root}}/scripts/tests/test_apt_install.py"
     python3 "{{repo-root}}/scripts/tests/test_ci_changes.py"
+    python3 "{{repo-root}}/scripts/tests/test_dependabot_fixer.py"
     python3 "{{repo-root}}/scripts/tests/test_knative_portability.py"
     python3 "{{repo-root}}/scripts/tests/test_serving_controller_manifest.py"
     python3 "{{repo-root}}/scripts/tests/test_scale_test.py"
