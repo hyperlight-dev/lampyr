@@ -396,35 +396,101 @@ func TestRouterReleasesSessionWhenClientKeepsHalfOpenAfterFiberEOF(t *testing.T)
 	previous := upgradeHalfCloseGrace
 	upgradeHalfCloseGrace = 50 * time.Millisecond
 	t.Cleanup(func() { upgradeHalfCloseGrace = previous })
-	for _, mode := range []string{project.ExecutionFresh, project.ExecutionReuse} {
-		t.Run(mode, func(t *testing.T) {
-			router, client, route, _ := namedRouter(t, "ws-half-open-"+mode, "30s", mode)
+	for _, test := range []struct {
+		mode  string
+		cache bool
+	}{
+		{project.ExecutionFresh, false},
+		{project.ExecutionReuse, false},
+		{project.ExecutionReuse, true},
+	} {
+		t.Run(fmt.Sprintf("%s/cache=%t", test.mode, test.cache), func(t *testing.T) {
+			router, client, route, _ := namedRouter(t, fmt.Sprintf("ws-half-open-%s-%t", test.mode, test.cache), "30s", test.mode)
+			router.CacheReuseEndpoints = test.cache
+			watched := &watchedCountingHome{
+				countingCloneHome: &countingCloneHome{FiberClient: client},
+				status:            consumer.Status{GrantUID: "grant-1", Latest: consumer.Fence{Epoch: 1}},
+				live:              true,
+			}
+			router.homes = testHomeResolver{client: watched}
+			fiberEOF := make(chan struct{})
+			var eofOnce sync.Once
+			endFiber := func() { eofOnce.Do(func() { close(fiberEOF) }) }
 			upgrader := websocket.Upgrader{}
 			client.handler = http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if !websocket.IsWebSocketUpgrade(request) {
+					fmt.Fprint(w, "warm")
+					return
+				}
 				connection, err := upgrader.Upgrade(w, request, nil)
 				if err != nil {
 					return
 				}
+				<-fiberEOF
 				connection.Close()
 			})
 			server := serveRouter(router, route)
 			defer server.Close()
+			defer endFiber()
+			if test.mode == project.ExecutionReuse {
+				for range 2 {
+					response := httptest.NewRecorder()
+					router.ServeHTTP(response, revisionRequest(http.MethodGet, "/warm", route))
+					if response.Code != http.StatusOK {
+						t.Fatalf("warm request = %d: %s", response.Code, response.Body.String())
+					}
+				}
+				if test.cache {
+					if got := watched.clones.Load(); got != 1 {
+						t.Fatalf("warm cached Clone RPCs = %d, want 1", got)
+					}
+					if got := testutil.ToFloat64(reuseCacheTotal.WithLabelValues(route.Namespace, route.Revision, "hit")); got != 1 {
+						t.Fatalf("warm cache hits = %v, want 1", got)
+					}
+				}
+			}
 			connection, err := net.Dial("tcp", strings.TrimPrefix(server.URL, "http://"))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer connection.Close()
-			fmt.Fprintf(connection, "GET /socket HTTP/1.1\r\nHost: fiber-router\r\nConnection: Upgrade\r\n"+
-				"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
-			connection.SetReadDeadline(time.Now().Add(5 * time.Second))
+			if _, err := fmt.Fprintf(connection, "GET /socket HTTP/1.1\r\nHost: fiber-router\r\nConnection: Upgrade\r\n"+
+				"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := connection.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(connection)
+			response, err := http.ReadResponse(reader, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.StatusCode != http.StatusSwitchingProtocols {
+				t.Fatalf("upgrade status = %d, want 101", response.StatusCode)
+			}
+			if got := testutil.ToFloat64(fibersBusy.WithLabelValues(route.Namespace, route.Revision)); got != 1 {
+				t.Fatalf("busy Fibers before EOF = %v, want 1", got)
+			}
+			if test.mode == project.ExecutionReuse {
+				if got := testutil.ToFloat64(reuseSlots.WithLabelValues(route.Namespace, route.Revision, "busy")); got != 1 {
+					t.Fatalf("busy reuse slots before EOF = %v, want 1", got)
+				}
+			}
+			endFiber()
 			// The router half-closes the client once the Fiber side ends, but the
 			// client deliberately leaves its own write side open.
-			if _, err := io.Copy(io.Discard, connection); err != nil {
+			if _, err := io.Copy(io.Discard, reader); err != nil {
 				t.Fatalf("client did not see the Fiber side end: %v", err)
 			}
 			prefix := `lampyr_router_websocket_session_duration_seconds_count{namespace="default",outcome="closed",revision="` + route.Revision + `"} `
 			deadline := time.Now().Add(2 * time.Second)
-			for !strings.Contains(scrape(), prefix+"1") && time.Now().Before(deadline) {
+			for time.Now().Before(deadline) {
+				if strings.Contains(scrape(), prefix+"1") &&
+					testutil.ToFloat64(fibersBusy.WithLabelValues(route.Namespace, route.Revision)) == 0 &&
+					(test.mode != project.ExecutionReuse || testutil.ToFloat64(reuseSlots.WithLabelValues(route.Namespace, route.Revision, "busy")) == 0) {
+					break
+				}
 				time.Sleep(5 * time.Millisecond)
 			}
 			if body := scrape(); !strings.Contains(body, prefix+"1") {
@@ -432,6 +498,22 @@ func TestRouterReleasesSessionWhenClientKeepsHalfOpenAfterFiberEOF(t *testing.T)
 			}
 			if got := testutil.ToFloat64(websocketSessions.WithLabelValues(route.Namespace, route.Revision)); got != 0 {
 				t.Fatalf("active WebSocket sessions = %v, want 0", got)
+			}
+			if got := testutil.ToFloat64(fibersBusy.WithLabelValues(route.Namespace, route.Revision)); got != 0 {
+				t.Fatalf("busy Fibers after EOF = %v, want 0", got)
+			}
+			if test.mode == project.ExecutionReuse {
+				if got := testutil.ToFloat64(reuseSlots.WithLabelValues(route.Namespace, route.Revision, "busy")); got != 0 {
+					t.Fatalf("busy reuse slots after EOF = %v, want 0", got)
+				}
+			}
+			if test.cache {
+				if got := watched.clones.Load(); got != 2 {
+					t.Fatalf("Clone RPCs after cached upgrade = %d, want 2", got)
+				}
+				if got := testutil.ToFloat64(reuseCacheTotal.WithLabelValues(route.Namespace, route.Revision, "reverify")); got != 1 {
+					t.Fatalf("cached upgrade reverifications = %v, want 1", got)
+				}
 			}
 		})
 	}

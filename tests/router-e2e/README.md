@@ -33,13 +33,6 @@ sequenceDiagram
     Note over R,A: Release old address and require route recovery
 ```
 
-These are end-to-end checks, not proof that a particular cache branch ran.
-The separate half-open WebSocket diagnostic (`--diagnose-half-open`) leaves the
-client's write side open after the Fiber relay is revoked. The router closes
-the client shortly after the Fiber side ends, so the slot is released. The
-portable regression test is in `internal/fiberdintegration`
-(`TestRouterReleasesSessionWhenClientKeepsHalfOpenAfterFiberEOF`).
-
 ## Run
 
 With the [Kind prerequisites](../../docs/cluster-kind.md) and prepared CI
