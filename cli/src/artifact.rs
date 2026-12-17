@@ -25,8 +25,10 @@ pub enum Operation {
     Describe,
     Init,
     Apply,
+    Finalize,
     Inspect,
     Connect,
+    Credential,
     Delete,
     Install,
     Health,
@@ -315,8 +317,10 @@ impl Artifact {
                     Operation::Describe
                         | Operation::Init
                         | Operation::Apply
+                        | Operation::Finalize
                         | Operation::Inspect
                         | Operation::Connect
+                        | Operation::Credential
                         | Operation::Delete
                         | Operation::SourceCreate
                         | Operation::SourceStatus

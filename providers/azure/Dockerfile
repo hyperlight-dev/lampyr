@@ -49,6 +49,8 @@ FROM bicep-${TARGETARCH} AS bicep
 FROM ghcr.io/hyperlight-dev/hyperlight-unikraft/python-shell@sha256:7057c8d9895d703d948e3838976a6278142a41033d3032830cf014be9aae4e50 AS rootfs
 COPY --from=dependencies /site/ /usr/local/lib/python3.12/site-packages/
 COPY eventgrid/lampyr_eventgrid.py /usr/local/lib/python3.12/site-packages/lampyr_eventgrid.py
+COPY ingress/lampyr_ingress.py /usr/local/lib/python3.12/site-packages/lampyr_ingress.py
+COPY credential/lampyr_credential.py /usr/local/lib/python3.12/site-packages/lampyr_credential.py
 COPY eventgrid/eventgrid-source.yaml /templates/eventgrid-source.yaml
 COPY --from=launcher /runtime/ /
 COPY --from=bicep /runtime/ /
