@@ -47,6 +47,7 @@ func (rev ReverifiedLease) IsHandoff() bool {
 type Lease struct {
 	EndpointHostPort string
 	FiberID          string
+	RevisionUID      string
 	CloneKind        string
 	CloneMS          int64
 	RoutingKey       string
@@ -373,6 +374,70 @@ func (lease *Lease) OnWebSocketSwitch() {
 	lease.metrics.record(func() {
 		websocketSessions.WithLabelValues(lease.namespace, lease.revision).Inc()
 	})
+}
+
+func (router *Router) hasLiveReuseFiber(namespace, revision, fiberID string) bool {
+	if router == nil || fiberID == "" {
+		return false
+	}
+	router.mu.RLock()
+	pool := router.pools[namespace+"/"+revision]
+	router.mu.RUnlock()
+	if pool == nil {
+		return false
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, slot := range pool.slots {
+		if !slot.dead && slot.fiber.ID == fiberID {
+			return true
+		}
+	}
+	return false
+}
+
+// EvictForRotation destroys an unshared leased Fiber slot whose caller leaf
+// certificate has rotated, releasing all in-flight lease accounting without
+// recording a synthetic HTTP error metric. If other concurrent requests still
+// occupy seats on a shared reuse slot, the slot is left alive and false is
+// returned so active streams drain without shedding spare concurrency.
+func (lease *Lease) EvictForRotation() bool {
+	if lease == nil {
+		return false
+	}
+	var evicted bool
+	lease.once.Do(func() {
+		defer lease.router.requests.Done()
+		defer lease.router.releases.Done()
+		lease.cancelCtx()
+
+		lease.mu.Lock()
+		lease.finished = true
+		lease.reverifyFn = nil
+		revDone := lease.reverifyDone
+		finalStage := lease.stage
+		lease.stage = ""
+		lease.mu.Unlock()
+		if revDone != nil {
+			<-revDone
+		}
+
+		lease.acquireRecorded.Do(func() {
+			lease.acquireSpan.End()
+		})
+		lease.serverSpan.End()
+		lease.metrics.record(func() {
+			if finalStage != "" {
+				requestsInFlight.WithLabelValues(lease.namespace, lease.revision, finalStage).Dec()
+			}
+			if !lease.AllowConcurrent {
+				fibersBusy.WithLabelValues(lease.namespace, lease.revision).Dec()
+			}
+		})
+		lease.finishSlot(LeaseEvictIfIdle)
+		evicted = !lease.router.hasLiveReuseFiber(lease.namespace, lease.revision, lease.FiberID)
+	})
+	return evicted
 }
 
 // Finish releases or returns the Fiber slot and records request metrics.
@@ -838,6 +903,7 @@ func (router *Router) beginAcquisition(
 	lease := &Lease{
 		EndpointHostPort: target.Host,
 		FiberID:          fiber.ID,
+		RevisionUID:      revision.UID,
 		CloneKind:        fiber.Kind.String(),
 		CloneMS:          acquired.Milliseconds(),
 		RoutingKey:       fiber.RoutingKey,
