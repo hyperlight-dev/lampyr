@@ -10,22 +10,30 @@
 //! a park, PARK writes the sandbox to disk, and KILL ends it.
 //!
 //!   lampyr-hluk-helper --template-dir <dir> [--max-restores N] [--warm-pool N]
-//!                      [--metrics-listen ADDR]
+//!                      [--metrics-listen ADDR] [--netns]
 //!                                             (fd 3 = control)
 //!   lampyr-hluk-helper --version              (the snapshot facts, then
 //!                                              the template-dir capability)
+//!
+//! `--netns`, or LAMPYR_HELPER_NETNS=1, is for a Home several Revisions
+//! share: it runs the guests in a network namespace of the helper's own
+//! (netns.rs), confines the helper to its own files (confine.rs) and
+//! refuses flags from the template.
 //!
 //! Flags take one or two dashes, and a value after `=` or as the next
 //! argument.
 
 mod bindings;
 mod bridge;
+mod confine;
 mod driver;
 mod facts;
 mod fiber;
 mod fleet;
 mod handoff;
+mod log;
 mod metrics;
+mod netns;
 mod nudge;
 mod ports;
 mod protocol;
@@ -48,13 +56,15 @@ use bindings::Bindings;
 use fiber::{Cmd, Ctl, Endpoint, Origin, Spec};
 use fleet::Fleet;
 use handoff::{CtlFds, CtlReader};
+use log::log;
 use protocol::{Command, EndpointSpec};
 use restores::Restores;
 use template::Template;
 
 struct Args {
     template_dir: PathBuf,
-    port_range: RangeInclusive<u16>,
+    /// The ports given with `--port-range`; see [`Args::port_range`].
+    port_range: Option<RangeInclusive<u16>>,
     /// The grant's device engine, which warm refuses.
     engine: Option<String>,
     /// How many fibers restore at once.
@@ -63,6 +73,23 @@ struct Args {
     warm_pool: usize,
     /// Prometheus metrics listener (`:9090` by default; empty or `off` disables).
     metrics_listen: metrics::MetricsListen,
+    /// Whether guests get a network namespace of the helper's own, and it
+    /// is confined.
+    netns: bool,
+    /// The first flag the template gave: fiberd puts the template's
+    /// arguments after `--template-dir`, the last of its own.
+    template_flag: Option<String>,
+}
+
+impl Args {
+    /// The ports guests listen on.
+    fn port_range(&self) -> RangeInclusive<u16> {
+        self.port_range.clone().unwrap_or(if self.netns {
+            ports::NETNS_RANGE
+        } else {
+            ports::DEFAULT_RANGE
+        })
+    }
 }
 
 /// Splits a flag into its name and the value given with `=`, if any, as
@@ -96,16 +123,21 @@ fn value(
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut template_dir = None;
-    let mut port_range = ports::DEFAULT_RANGE;
+    let mut port_range = None;
     let mut engine = None;
     let mut max_restores = restores::default_limit();
     let mut warm_pool = warm::DEFAULT_MAX_IDLE;
     let mut metrics_listen = metrics::MetricsListen::Default;
+    let mut netns = false;
+    let mut template_flag = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let Some((name, inline)) = flag(&arg) else {
             bail!("unknown argument {arg}");
         };
+        if template_dir.is_some() && template_flag.is_none() {
+            template_flag = Some(name.to_owned());
+        }
         match name {
             // A template's arguments follow fiberd's, and one of them may
             // be --version: answered as the query, it would end the warm
@@ -120,14 +152,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
             // The ports guests listen on, outside the kernel's ephemeral
             // range and fiberd's endpoint range.
             "port-range" => {
-                port_range = ports::parse_range(&value(name, inline, &mut it, "LOW-HIGH")?)?
+                let value = value(name, inline, &mut it, "LOW-HIGH")?;
+                port_range = Some(ports::parse_range(&value)?);
             }
             // fiberd passes this for its own helper's guest binary. A
             // Lampyr template carries its guest kernel in the snapshot, so
             // it is noted and left unused.
             "guest" => {
                 let value = value(name, inline, &mut it, "a path")?;
-                eprintln!("helper: ignoring --guest {value}: Lampyr templates do not use it");
+                log!("helper: ignoring --guest {value}: Lampyr templates do not use it");
             }
             // A grant's device engine. Lampyr fibers have no relay to one,
             // so warm refuses it rather than report READY for a grant whose
@@ -162,6 +195,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
                 let value = value(name, inline, &mut it, "[HOST]:PORT")?;
                 metrics_listen = metrics::parse_listen(&value)?;
             }
+            "netns" => {
+                ensure!(inline.is_none(), "--netns takes no value");
+                netns = true;
+            }
             _ => bail!("unknown argument {arg}"),
         }
     }
@@ -172,6 +209,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args> {
         max_restores,
         warm_pool,
         metrics_listen,
+        netns,
+        template_flag,
     })
 }
 
@@ -182,13 +221,23 @@ fn refuse(args: &Args) -> Result<()> {
             "--engine {engine}: this helper's fibers cannot reach a device engine, so it does not run grants that have one"
         );
     }
+    // The template is the tenant's, and on a shared Home the flags are
+    // not: one could take the Pod's ports (--metrics-listen) or CPU
+    // (--max-restores) from the others.
+    if args.netns
+        && let Some(flag) = &args.template_flag
+    {
+        bail!(
+            "--{flag} after --template-dir is the template's, which sets no flags on a shared Home"
+        );
+    }
     if let Some(port) = args.metrics_listen.explicit_port()
-        && args.port_range.contains(&port)
+        && args.port_range().contains(&port)
     {
         bail!(
             "--metrics-listen port {port} overlaps --port-range {}-{}",
-            args.port_range.start(),
-            args.port_range.end()
+            args.port_range().start(),
+            args.port_range().end()
         );
     }
     Ok(())
@@ -217,19 +266,65 @@ fn main() -> Result<()> {
         println!("{}", facts::version());
         return Ok(());
     }
-    let args = parse_args(args)?;
+    let mut args = parse_args(args)?;
+    let env = std::env::var_os(netns::ENV);
+    let env = env
+        .as_deref()
+        .map(|v| {
+            v.to_str()
+                .with_context(|| format!("{} is not UTF-8", netns::ENV))
+        })
+        .transpose()?;
+    args.netns |= netns::wanted(env)?;
+    let port_range = args.port_range();
     // SAFETY: fiberd starts the helper with its end of the control
     // socketpair as fd 3, and nothing else in this process owns it.
     let ctl_file = unsafe { File::from_raw_fd(3) };
     let mut reader = CtlReader::new(OwnedFd::from(ctl_file.try_clone().context("fd 3")?));
     let ctl = Ctl::new(ctl_file);
 
-    let warm = refuse(&args).and_then(|()| {
+    // Before anything starts a thread, which the namespace move needs, and
+    // before the move, so the metrics listener stays in the Pod's network.
+    let early = refuse(&args).and_then(|()| {
+        let metrics = metrics::bind(args.metrics_listen, &port_range)?;
+        if args.netns {
+            netns::enter().context("run guests in a network namespace of their own")?;
+            log!("helper: guests run in a network namespace of their own");
+            let work = std::env::current_dir().context("find the working directory")?;
+            let confined = confine::enter(&work, &args.template_dir, &port_range)
+                .context("confine the helper")?;
+            log!(
+                "helper: confined by Landlock ABI {}; not covered: {}",
+                confined.abi,
+                confine::gaps(confined.abi)
+            );
+            return Ok((metrics, Some(confined)));
+        }
+        Ok((metrics, None))
+    });
+    // Before the snapshot is loaded, so no guest's output goes past it.
+    let early = early.and_then(|(metrics, confined)| {
+        let log = log::start().context("bound the log")?;
+        Ok((metrics, (confined, log)))
+    });
+    let (early, _confined_and_log) = match early {
+        Ok((metrics, kept)) => (Ok(metrics), Some(kept)),
+        Err(e) => (Err(e), None),
+    };
+    let warm = early.and_then(|metrics| {
         let t = Template::load(&args.template_dir)?;
+        // A binding's traffic leaves through the Pod's network, which a
+        // namespace of the helper's own has no route to.
+        if args.netns && !t.bindings.is_empty() {
+            bail!(
+                "the template has service bindings, which guests in a network namespace of their own cannot reach; run it on a Home of its own, without --netns or {}",
+                netns::ENV
+            );
+        }
         let bindings = Bindings::new(&t.bindings, bindings::NAMESPACE, || {
             std::fs::read_to_string(bindings::POD_RESOLV_CONF).context("read the Pod's DNS")
         })?;
-        let ports = ports::Ports::new(args.port_range.clone())?;
+        let ports = ports::Ports::new(port_range)?;
         let snapshot =
             hyperlight_unikraft::load_snapshot(&t.snapshot).context("load the snapshot")?;
         let fibers_dir = std::env::current_dir()?.join("fibers");
@@ -238,11 +333,10 @@ fn main() -> Result<()> {
         let warm_pool = (args.warm_pool > 0 && bindings.is_empty()).then(|| {
             warm::WarmPool::new(fibers_dir.join("warm"), args.warm_pool, restores.clone())
         });
-        let metrics_server = match metrics::MetricsServer::start(
-            args.metrics_listen,
-            &args.port_range,
-            warm_pool.clone(),
-        ) {
+        let metrics_server = match metrics
+            .map(|listener| metrics::MetricsServer::serve(listener, warm_pool.clone()))
+            .transpose()
+        {
             Ok(server) => server,
             Err(err) => {
                 if let Some(pool) = &warm_pool {
@@ -293,7 +387,7 @@ fn main() -> Result<()> {
         let Ok(line) = std::str::from_utf8(&buf) else {
             drop(fds);
             let lossy = String::from_utf8_lossy(&buf);
-            eprintln!(
+            log!(
                 "helper: < (not UTF-8) {}",
                 protocol::log_line(lossy.trim_end())
             );
@@ -311,7 +405,7 @@ fn main() -> Result<()> {
         // stderr is the grant's zygote.log: one line per command, so a
         // park that never comes back can be told from one that never
         // arrived.
-        eprintln!("helper: < {}", protocol::log_line(line));
+        log!("helper: < {}", protocol::log_line(line));
         let command = match Command::parse(line) {
             Ok(c) => c,
             Err(e) => {
@@ -382,7 +476,7 @@ fn main() -> Result<()> {
             Command::Kill { fence } => {
                 if !matches!(fds, CtlFds::None) {
                     drop(fds);
-                    eprintln!("helper: {fence}: ignoring unexpected descriptor on KILL");
+                    log!("helper: {fence}: ignoring unexpected descriptor on KILL");
                 }
                 if let Some(f) = fleet.get(&fence) {
                     f.send(Cmd::Kill);
@@ -493,16 +587,17 @@ mod tests {
     fn every_flag_takes_one_or_two_dashes_and_a_value_after_an_equals_or_a_space() {
         for dashes in ["-", "--"] {
             for line in [
-                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4 {d}metrics-listen 127.0.0.1:9100",
-                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4 {d}metrics-listen=127.0.0.1:9100",
+                "{d}template-dir /t {d}port-range 20000-20009 {d}guest /g {d}engine /e {d}max-restores 3 {d}warm-pool 4 {d}metrics-listen 127.0.0.1:9100 {d}netns",
+                "{d}template-dir=/t {d}port-range=20000-20009 {d}guest=/g {d}engine=/e {d}max-restores=3 {d}warm-pool=4 {d}metrics-listen=127.0.0.1:9100 {d}netns",
             ] {
                 let line = line.replace("{d}", dashes);
                 let parsed = args(&line).unwrap_or_else(|e| panic!("{line}: {e:#}"));
                 assert_eq!(parsed.template_dir, PathBuf::from("/t"), "{line}");
-                assert_eq!(parsed.port_range, 20000..=20009, "{line}");
+                assert_eq!(parsed.port_range(), 20000..=20009, "{line}");
                 assert_eq!(parsed.engine.as_deref(), Some("/e"), "{line}");
                 assert_eq!(parsed.max_restores, 3, "{line}");
                 assert_eq!(parsed.warm_pool, 4, "{line}");
+                assert!(parsed.netns, "{line}");
                 assert_eq!(
                     parsed.metrics_listen,
                     metrics::MetricsListen::Explicit("127.0.0.1:9100".parse().unwrap()),
@@ -513,9 +608,36 @@ mod tests {
         let zero = args("--template-dir /t --warm-pool 0 --metrics-listen off").unwrap();
         assert_eq!(zero.warm_pool, 0);
         assert_eq!(zero.metrics_listen, metrics::MetricsListen::Disabled);
+        assert!(!zero.netns, "the mode is off unless asked for");
         let overlap =
             args("--template-dir /t --port-range 9000-9100 --metrics-listen :9090").unwrap();
         assert!(refuse(&overlap).is_err());
+    }
+
+    #[test]
+    fn a_template_s_flags_are_refused_on_a_shared_home_alone() {
+        for flags in ["--metrics-listen :80", "--max-restores=999", "--netns"] {
+            let mut theirs = args(&format!("--guest /g --template-dir /t {flags}")).unwrap();
+            theirs.netns = false;
+            assert!(refuse(&theirs).is_ok(), "{flags}");
+            theirs.netns = true;
+            let err = refuse(&theirs).unwrap_err().to_string();
+            assert!(err.contains("is the template's"), "{flags}: {err}");
+            let ours = args(&format!("{flags} --netns --template-dir /t")).unwrap();
+            assert!(refuse(&ours).is_ok(), "{flags}");
+        }
+    }
+
+    #[test]
+    fn the_mode_has_a_port_range_of_its_own_unless_given_one() {
+        for (flags, range) in [
+            ("", ports::DEFAULT_RANGE),
+            ("--netns ", ports::NETNS_RANGE),
+            ("--netns --port-range 15000-15009 ", 15000..=15009),
+        ] {
+            let args = args(&format!("{flags}--template-dir /t")).unwrap();
+            assert_eq!(args.port_range(), range, "{flags}");
+        }
     }
 
     #[test]
@@ -606,6 +728,7 @@ mod tests {
                 "--template-dir /t --warm-pool 65",
                 "--warm-pool \"65\" is not",
             ),
+            ("--template-dir /t --netns=1", "--netns takes no value"),
             ("--port-range 1-2", "--template-dir is required"),
         ] {
             let err = match args(line) {

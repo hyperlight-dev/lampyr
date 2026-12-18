@@ -25,12 +25,24 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::FileType;
 use rustix::net::{AddressFamily, Protocol, SocketFlags, SocketType, ipproto};
 
+use crate::log::log;
 use crate::sock_diag;
 
 /// Where guests listen unless `--port-range` says otherwise: below Linux's
 /// default ephemeral range (32768-60999) and the ranges fiberd relays
 /// endpoints on (30000-32767 in fiberd, 20000-29999 in Lampyr's own build).
 pub const DEFAULT_RANGE: RangeInclusive<u16> = 10000..=19999;
+
+/// The same in a network namespace of the helper's own (netns.rs). An
+/// escaped helper can connect a handed-off socket, which is the Pod's, to
+/// any port guests have (confine.rs), so these are ports no service is
+/// known by: above the ephemeral range, where IANA assigns none, and clear
+/// of the kubelet's 10250 and its neighbours, NodePorts (30000-32767) and
+/// the AWS VPC CNI's 61678 and 61679. Each fiber takes one, and they
+/// outnumber the 2768 endpoints fiberd can relay plus the largest warm
+/// pool. Each also costs the helper's start a Landlock rule, so there are
+/// not more.
+pub const NETNS_RANGE: RangeInclusive<u16> = 62000..=64999;
 
 /// The ports held by this helper's live fibers, and the range they come from.
 #[derive(Clone)]
@@ -254,7 +266,10 @@ enum SocketId {
     /// each network namespace counts its own, so a socket from another
     /// can have a listener's cookie and even listen on its address and
     /// port there: the match relies on the helper holding no socket from
-    /// another namespace.
+    /// another namespace. Outside the network namespace mode it holds
+    /// none; in that mode (netns.rs) it holds the metrics listener and
+    /// fiberd's handed-off connections from the Pod's, so the mode refuses
+    /// kernels before 5.3.
     Cookie(u64),
     /// The sockfs inode number, where there is no cookie to match (before
     /// Linux 4.12, or from /proc/net/tcp), or to find an MPTCP listener,
@@ -469,7 +484,7 @@ fn port_listeners(port: u16) -> Result<Vec<Found>> {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&kind) {
         said.push(kind);
-        eprintln!("helper: sock_diag: {err}; reading /proc/net/tcp for listeners this time");
+        log!("helper: sock_diag: {err}; reading /proc/net/tcp for listeners this time");
     }
     drop(said);
     Ok(proc_listeners(port)?
