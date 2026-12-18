@@ -49,7 +49,7 @@ tools:
     allowed-repos: public
     # CI logs have none integrity: https://github.github.com/gh-aw/reference/integrity/
     min-integrity: none
-  bash: ["bash", "build/ly", "node", "npm", "npx", "cp", "rm", "mkdir", "mktemp", "diff", "sha256sum", "jq"]
+  bash: ["test", "bash", "build/ly", "node", "npm", "npx", "cp", "rm", "mkdir", "mktemp", "diff", "sha256sum", "jq"]
 steps:
   - name: Attach the selected PR branch at its pinned revision
     env:
@@ -149,6 +149,7 @@ safe-outputs:
       - "templates/services/**"
       - "docs/examples/**"
       - "cli/tests/fixtures/adapter-template-versions.json"
+      - "scripts/tests/test_preview_workflow.py"
       - "site/**"
       - "go.mod"
       - "go.sum"
@@ -204,6 +205,16 @@ isolation and security boundaries.
 Inspect `git diff origin/main...HEAD`. Fix the dependency update and its
 required co-moving files, not unrelated failures.
 
+### GitHub Actions pins
+
+If a Dependabot update to `.github/workflows/release.yml` fails
+`test_actions_are_pinned_and_checkouts_drop_credentials` on a `PINS` SHA
+mismatch, update only the affected `PINS` values in
+`scripts/tests/test_preview_workflow.py` to match the pins already on the PR.
+Confirm all uses of each affected action in the release workflow agree.
+Run `python3 scripts/tests/test_preview_workflow.py` before and after the
+change. Do not edit the workflows or change the assertions or expected counts.
+
 ### Service templates and generated examples
 
 Dependabot edits manifests and lockfiles directly without updating Lampyr's
@@ -246,7 +257,10 @@ create a replacement, merge, approve, or trigger CI.
 
 Choose one outcome:
 
-1. **Verified fix:** commit the changes locally with sign-off, then call
+1. **Verified fix:** commit locally using the configured Git identity with
+   `git commit --signoff --no-gpg-sign`. Verify the sign-off matches the author
+   and there are no `Co-authored-by:` trailers. Never override Git identity or
+   attribute commits to Copilot. Then call
    `push_to_pull_request_branch` once with a concise `message`,
    `pull_request_number: ${{ needs.preflight.outputs.pr_number }}`, and
    `branch: "${{ needs.preflight.outputs.head_ref }}"`. Native publication signs
