@@ -2,6 +2,8 @@
 // Copyright 2026 The Hyperlight Authors.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -24,6 +26,39 @@ pub struct Authorization {
     pub resolv_conf: Option<String>,
     pub auth_cache: Option<Arc<Directory>>,
     pub docker: Option<Arc<crate::docker_bridge::DockerBridge>>,
+}
+
+struct ProviderAuthLock {
+    path: PathBuf,
+    cancellation: Cancellation,
+    held: Option<File>,
+}
+
+impl ProviderAuthLock {
+    fn new(path: PathBuf, cancellation: Cancellation) -> Self {
+        Self {
+            path,
+            cancellation,
+            held: None,
+        }
+    }
+
+    fn acquire(&mut self) -> Result<()> {
+        ensure!(self.held.is_none(), "provider auth lock is already held");
+        self.held = Some(crate::installation::acquire_lock_for(
+            &self.path,
+            &self.cancellation,
+            "provider authentication cache",
+            Duration::from_secs(150),
+        )?);
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        let lock = self.held.take().context("provider auth lock is not held")?;
+        drop(lock);
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -226,6 +261,41 @@ impl Provider {
             let directory = authorization
                 .auth_cache
                 .context("auth cache grant is missing")?;
+            let lock_path = directory
+                .root()
+                .parent()
+                .context("auth cache has no private parent")?
+                .join("auth.lock");
+            let held = Arc::new(Mutex::new(ProviderAuthLock::new(
+                lock_path,
+                cancellation.clone(),
+            )));
+            let acquired = held.clone();
+            builder = callback(
+                builder,
+                "auth.lock",
+                deadline.clone(),
+                cancellation.clone(),
+                move |_: ()| {
+                    acquired
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("provider auth lock is poisoned"))?
+                        .acquire()?;
+                    Ok(json!({}))
+                },
+            );
+            builder = callback(
+                builder,
+                "auth.unlock",
+                deadline.clone(),
+                cancellation.clone(),
+                move |_: ()| {
+                    held.lock()
+                        .map_err(|_| anyhow::anyhow!("provider auth lock is poisoned"))?
+                        .release()?;
+                    Ok(json!({}))
+                },
+            );
             builder = builder.mount(Mount::rw(directory.root(), "/auth"));
         }
         let docker = if requested.contains(&Capability::Docker) {
@@ -446,5 +516,33 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.to_string(), "deployment failed");
         assert!(progress.is_finished());
+    }
+
+    #[test]
+    fn provider_auth_lock_rejects_misuse_and_releases_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("auth.lock");
+        let cancellation = Cancellation::default();
+        let mut lock = ProviderAuthLock::new(path.clone(), cancellation.clone());
+        assert!(lock.release().is_err());
+        lock.acquire().unwrap();
+        assert!(lock.acquire().is_err());
+        assert!(
+            crate::installation::acquire_lock_for(
+                &path,
+                &cancellation,
+                "provider authentication cache",
+                Duration::from_millis(1),
+            )
+            .is_err()
+        );
+        drop(lock);
+        crate::installation::acquire_lock_for(
+            &path,
+            &cancellation,
+            "provider authentication cache",
+            Duration::from_millis(1),
+        )
+        .unwrap();
     }
 }
