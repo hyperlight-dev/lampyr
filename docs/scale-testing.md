@@ -14,12 +14,21 @@ stock Knative.
 
 - A running [Lampyr cluster](cluster-kind.md) with dedicated Homes and the
   [observability add-on](observability.md#install-the-optional-add-on).
-- `docs/examples/hello-nodejs-standalone` [deployed through Lampyr](cli/deploy.md),
-  with a URL you can reach. Use this app without other traffic during the test.
+- A copy of `docs/examples/hello-nodejs-standalone` [deployed through Lampyr](cli/deploy.md)
+  in fresh mode, with a URL you can reach. Use this app without other traffic during the test.
 - A Linux x86-64 machine with `just`, Docker, Python 3, `kubectl`, and `jq`.
 
 Your Kubernetes access must allow test workload creation and deletion, Pod
 and CapacityGrant reads, `exec` in the fiberd container, and port-forwarding.
+
+Lampyr projects default to reuse. The benchmark needs a fresh control for
+startup and warm traffic. Add this to the example's `lampyr.yaml` before
+building and deploying it:
+
+```yaml
+execution:
+  mode: fresh-per-request
+```
 
 The benchmark defaults to HANDOFF for both fresh and reuse traffic. Use a
 controller that supports `spec.endpointMode`, a HANDOFF-capable fiberd and
@@ -104,11 +113,16 @@ The runner measures startup three times per target:
 
 Images stay cached. The runner sends 20 serial warmup requests per target, then
 tests traffic for 30 seconds at each concurrency: 1, 4, 16, and 64.
-`just scale-test` measures both `lampyr` (default fresh mode) and
-`lampyr-reuse`. The temporary reuse Revision has `containerConcurrency: 0`
-(no hard per-Fiber limit). With the default soft target of 70, the standard
-load usually fits on one reuse Fiber. The runner checks the live limit and
-records it in `metadata.lampyrReuse.containerConcurrency`.
+`just scale-test` measures both `lampyr` (the fresh control) and
+`lampyr-reuse`. The temporary reuse Revision sets `autoscaling.knative.dev/target`
+to 16 by default. At Knative's default 70% utilization, the effective soft
+target is 11.2 concurrent requests per Fiber. There is no hard per-Fiber
+limit (`containerConcurrency: 0`).
+
+To compare other targets, pass `--reuse-target` to `scripts/scale-test.py`
+with `--include-reuse`. The runner checks the configured target and hard
+limit on the live Revision and records them in `metadata.lampyrReuse`.
+It does not change the deployed Service or the cluster defaults.
 
 Read `build/scale-results.md` for the comparison and `build/scale-results.json`
 for the full data. Client results come from oha; CPU and memory come from each

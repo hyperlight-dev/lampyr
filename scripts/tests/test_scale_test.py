@@ -42,6 +42,15 @@ class ScaleTestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scale.duration_seconds(invalid)
 
+    def test_scale_rejects_reuse_as_fresh_control_before_startup(self):
+        service = {"status": {"traffic": [{"revisionName": "demo-00001", "percent": 100}]}}
+        revision = {"metadata": {"annotations": {"lampyr.dev/execution-mode": "reuse"}}}
+        with mock.patch.object(
+            scale, "command", side_effect=[json.dumps(service), json.dumps(revision)]
+        ):
+            with self.assertRaisesRegex(ValueError, "execution.mode: fresh-per-request"):
+                scale.active_revision("test", "demo", "default")
+
     def test_scale_rejects_shared_home_metrics(self):
         grant = {"spec": {"endpointMode": "handoff", "home": {"nodeID": "shared"}}}
         with mock.patch.object(scale.fiberd_grants, "grant", return_value=grant):
@@ -684,6 +693,7 @@ class ScaleTestTests(unittest.TestCase):
     def test_main_rejects_multiple_baseline_replicas_and_short_cpu_windows(self):
         for arguments, message in (
             (("--baseline-replicas", "2"), "one replica"),
+            (("--include-reuse", "--reuse-target", "0"), "reuse target"),
             (("--duration", "1s"), "at least 30"),
             (("--output", "results.md"), "JSON and Markdown"),
             (("--output", "results.MD"), "JSON and Markdown"),
@@ -1043,6 +1053,7 @@ class ScaleTestTests(unittest.TestCase):
                 "name": "demo-fixed-rev",
                 "annotations": {
                     "lampyr.dev/execution-mode": "fresh-per-request",
+                    "autoscaling.knative.dev/target": "1",
                     "lampyr.dev/fiberd-template": "reg/t@sha256:" + "a" * 64,
                     "serving.knative.dev/creator": "admin",
                 },
@@ -1053,7 +1064,9 @@ class ScaleTestTests(unittest.TestCase):
             },
             "spec": {"containerConcurrency": 1},
         }
-        reused = scale.lampyr_reuse_manifest(source, "default", "scale-reuse-1", source_rev, "handoff")
+        reused = scale.lampyr_reuse_manifest(
+            source, "default", "scale-reuse-1", source_rev, "handoff", 8
+        )
         self.assertEqual(
             reused["metadata"]["labels"]["networking.knative.dev/visibility"],
             "cluster-local",
@@ -1069,24 +1082,33 @@ class ScaleTestTests(unittest.TestCase):
             template["metadata"]["annotations"]["lampyr.dev/idle-timeout"], "5m"
         )
         self.assertEqual(template["metadata"]["annotations"]["lampyr.dev/endpoint-mode"], "handoff")
+        self.assertEqual(template["metadata"]["annotations"]["autoscaling.knative.dev/target"], "8")
+        self.assertEqual(source_rev["metadata"]["annotations"]["autoscaling.knative.dev/target"], "1")
         self.assertEqual(
             template["metadata"]["annotations"]["lampyr.dev/fiberd-template"],
             "reg/t@sha256:" + "a" * 64,
         )
         self.assertEqual(template["spec"]["containerConcurrency"], 0)
 
-    def test_reuse_cleans_up_if_live_revision_limits_concurrency(self):
+    def test_reuse_cleans_up_if_live_revision_changes_concurrency_or_target(self):
         deployed = {"status": {"latestReadyRevisionName": "reuse-00001"}}
-        with mock.patch.object(scale, "kubectl_manifest") as manifest, mock.patch.object(
-            scale.subprocess, "run"
-        ), mock.patch.object(scale, "command", side_effect=[
-            "{}", '{"spec":{"containerConcurrency":1}}', json.dumps(deployed),
-            '{"spec":{"containerConcurrency":1}}',
-        ]):
-            with self.assertRaisesRegex(RuntimeError, "reuse-00001.*unlimited"):
-                with scale.lampyr_reuse_server("test", "demo", "rev", "default", "handoff"):
-                    self.fail("unexpected reuse workload")
-            self.assertEqual([call.args[1] for call in manifest.call_args_list], ["create", "delete"])
+        for limit, annotations, error in (
+            (1, {}, "unlimited"),
+            (0, {}, "target"),
+            (0, {"autoscaling.knative.dev/target": "8"}, "target"),
+        ):
+            live = {"spec": {"containerConcurrency": limit}, "metadata": {"annotations": annotations}}
+            with self.subTest(live=live), mock.patch.object(
+                scale, "kubectl_manifest"
+            ) as manifest, mock.patch.object(scale.subprocess, "run"), mock.patch.object(
+                scale, "command", side_effect=[
+                    "{}", '{"metadata":{},"spec":{"containerConcurrency":1}}', json.dumps(deployed), json.dumps(live),
+                ]
+            ):
+                with self.assertRaisesRegex(RuntimeError, f"reuse-00001.*{error}"):
+                    with scale.lampyr_reuse_server("test", "demo", "rev", "default", "handoff", 16):
+                        self.fail("unexpected reuse workload")
+                self.assertEqual([call.args[1] for call in manifest.call_args_list], ["create", "delete"])
 
     def test_include_reuse_rejects_direct_grant_before_warmup(self):
         reuse = {
@@ -1134,7 +1156,7 @@ class ScaleTestTests(unittest.TestCase):
         ) as queries:
             scale.main()
             self.assertIn("handoff", write.call_args.args[0]["metadata"]["networkPaths"]["lampyr"])
-            server.assert_called_once_with("test", "demo", "demo-00001", "default", "handoff")
+            server.assert_called_once_with("test", "demo", "demo-00001", "default", "handoff", 16)
             for execute in (warm, load):
                 self.assertEqual(
                     [(call.args[1], call.kwargs) for call in execute.call_args_list],
@@ -1180,7 +1202,10 @@ class ScaleTestTests(unittest.TestCase):
             )
             self.assertEqual(
                 result["metadata"]["lampyrReuse"],
-                {"service": "scale-reuse-1", "revision": "scale-reuse-1-00001", "containerConcurrency": 0},
+                {
+                    "service": "scale-reuse-1", "revision": "scale-reuse-1-00001",
+                    "containerConcurrency": 0, "configuredTarget": 16,
+                },
             )
 
         oha_payload = json.dumps({

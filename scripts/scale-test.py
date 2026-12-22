@@ -60,7 +60,22 @@ def active_revision(context, service, namespace):
         raise RuntimeError(
             f"service must have exactly one active Revision, got {len(revisions)}"
         )
-    return next(iter(revisions))
+    revision = next(iter(revisions))
+    source = json.loads(command(
+        "kubectl", "--context", context, "--namespace", namespace,
+        "get", "revisions.serving.knative.dev", revision, "--output", "json",
+    ))
+    require_fresh(source)
+    return revision
+
+
+def require_fresh(revision):
+    mode = revision["metadata"].get("annotations", {}).get("lampyr.dev/execution-mode")
+    if mode not in (None, "fresh", "fresh-per-request"):
+        raise ValueError(
+            f"source Lampyr Revision must run in fresh mode (got {mode!r}); "
+            "set execution.mode: fresh-per-request in lampyr.yaml, rebuild and redeploy"
+        )
 
 
 def require_endpoint_mode(context, namespace, revision, expected):
@@ -585,13 +600,9 @@ def require_separate_knative(context, lampyr_context):
         raise ValueError("Knative target cluster must not have Lampyr installed")
 
 
-def lampyr_reuse_manifest(source_service, namespace, name, source_revision, endpoint_mode):
+def lampyr_reuse_manifest(source_service, namespace, name, source_revision, endpoint_mode, target):
+    require_fresh(source_revision)
     rev_annotations = dict(source_revision.get("metadata", {}).get("annotations", {}))
-    mode = rev_annotations.get("lampyr.dev/execution-mode") or "fresh"
-    if mode not in ("fresh", "fresh-per-request"):
-        raise ValueError(
-            f"source Lampyr Revision must run in fresh mode for --include-reuse (got {mode!r})"
-        )
     clean_annotations = {
         k: v for k, v in rev_annotations.items()
         if not k.startswith("serving.knative.dev/")
@@ -614,6 +625,7 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision, endp
     annotations["lampyr.dev/execution-mode"] = "reuse"
     annotations["lampyr.dev/idle-timeout"] = "5m"
     annotations["lampyr.dev/endpoint-mode"] = endpoint_mode
+    annotations["autoscaling.knative.dev/target"] = str(target)
     svc_meta = {"name": name, "namespace": namespace}
     visibility = (
         source_service.get("metadata", {})
@@ -631,7 +643,7 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision, endp
 
 
 @contextlib.contextmanager
-def lampyr_reuse_server(context, service_name, revision_name, namespace, endpoint_mode):
+def lampyr_reuse_server(context, service_name, revision_name, namespace, endpoint_mode, target):
     source_service = json.loads(command(
         "kubectl", "--context", context, "--namespace", namespace,
         "get", "services.serving.knative.dev", service_name, "--output", "json",
@@ -641,7 +653,9 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace, endpoin
         "get", "revisions.serving.knative.dev", revision_name, "--output", "json",
     ))
     name = f"scale-reuse-{uuid.uuid4().hex[:24]}"
-    manifest = lampyr_reuse_manifest(source_service, namespace, name, source_revision, endpoint_mode)
+    manifest = lampyr_reuse_manifest(
+        source_service, namespace, name, source_revision, endpoint_mode, target
+    )
     created = False
     try:
         kubectl_manifest(context, "create", manifest)
@@ -663,6 +677,9 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace, endpoin
         concurrency = live["spec"].get("containerConcurrency")
         if concurrency != 0:
             raise RuntimeError(f"{namespace}/{revision}: expected unlimited reuse concurrency (0), got {concurrency}")
+        actual = live["metadata"].get("annotations", {}).get("autoscaling.knative.dev/target")
+        if actual != str(target):
+            raise RuntimeError(f"{namespace}/{revision}: expected reuse target {target}, got {actual!r}")
         yield {
             "name": name,
             "url": workload_url(deployed["status"]["url"]),
@@ -1120,6 +1137,10 @@ def write_report(result, path):
         f"- Duration per run: `{result['metadata']['duration']}`",
         f"- Baseline image: `{result['metadata']['baselineImage']}`",
         f"- Lampyr path: {result['metadata']['networkPaths']['lampyr']}",
+        *(
+            [f"- Reuse target before utilization: {result['metadata']['lampyrReuse']['configuredTarget']}"]
+            if "lampyrReuse" in result["metadata"] else []
+        ),
         f"- Kubernetes path: {result['metadata']['networkPaths']['kubernetes']}",
         *(
             [f"- Knative path: {result['metadata']['networkPaths']['knative']}"]
@@ -1260,6 +1281,8 @@ def main():
     parser.add_argument("--startup-runs", type=int, default=3)
     parser.add_argument("--startup-timeout", default="180s")
     parser.add_argument("--include-reuse", action="store_true")
+    parser.add_argument("--reuse-target", type=int, default=16,
+                        help="Reuse concurrency target before utilization (default: 16)")
     parser.add_argument("--endpoint-mode", choices=("handoff", "direct"), default="handoff",
                         help="Required Lampyr CapacityGrant endpoint mode (default: handoff)")
     parser.add_argument("--oha", default="build/tools/oha")
@@ -1276,6 +1299,8 @@ def main():
         raise ValueError("baseline must use one replica with Service port-forward")
     if args.startup_runs < 0:
         raise ValueError("startup runs must be zero or a positive integer")
+    if args.reuse_target < 1:
+        raise ValueError("reuse target must be a positive integer")
     duration_seconds(args.startup_timeout)
     output = Path(args.output)
     if output.suffix.lower() == ".md":
@@ -1341,7 +1366,9 @@ def main():
     with baseline_server(
         args.context, args.baseline_image, args.baseline_replicas, args.namespace
     ) as baseline, (
-        lampyr_reuse_server(args.context, args.service, revision, args.namespace, args.endpoint_mode)
+        lampyr_reuse_server(
+            args.context, args.service, revision, args.namespace, args.endpoint_mode, args.reuse_target
+        )
         if args.include_reuse else contextlib.nullcontext(None)
     ) as lampyr_reuse, (
         knative_server(args.knative_context, args.baseline_image, args.namespace)
@@ -1368,6 +1395,7 @@ def main():
                 "service": lampyr_reuse["name"],
                 "revision": lampyr_reuse["revision"],
                 "containerConcurrency": lampyr_reuse["containerConcurrency"],
+                "configuredTarget": args.reuse_target,
             }
         targets.append(("kubernetes", baseline_url, args.context, None, revision))
         if knative:
