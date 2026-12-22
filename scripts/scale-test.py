@@ -63,6 +63,19 @@ def active_revision(context, service, namespace):
     return next(iter(revisions))
 
 
+def require_endpoint_mode(context, namespace, revision, expected):
+    spec = fiberd_grants.grant(context, revision, namespace=namespace)["spec"]
+    if spec.get("home") is not None:
+        raise RuntimeError(f"{namespace}/{revision}: scale tests require a dedicated Home")
+    actual = spec.get("endpointMode", "direct")
+    if actual != expected:
+        raise RuntimeError(
+            f"{namespace}/{revision}: CapacityGrant endpointMode is {actual!r}, "
+            f"expected {expected!r}; deploy the benchmark Service with "
+            f"lampyr.dev/endpoint-mode: {expected}"
+        )
+
+
 def prometheus_results(endpoint, query, evaluation_time=None):
     parameters = {"query": query}
     if evaluation_time is not None:
@@ -572,7 +585,7 @@ def require_separate_knative(context, lampyr_context):
         raise ValueError("Knative target cluster must not have Lampyr installed")
 
 
-def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
+def lampyr_reuse_manifest(source_service, namespace, name, source_revision, endpoint_mode):
     rev_annotations = dict(source_revision.get("metadata", {}).get("annotations", {}))
     mode = rev_annotations.get("lampyr.dev/execution-mode") or "fresh"
     if mode not in ("fresh", "fresh-per-request"):
@@ -594,11 +607,13 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
         },
         "spec": json.loads(json.dumps(source_revision["spec"])),
     }
+    template["spec"]["containerConcurrency"] = 0
     metadata = template.setdefault("metadata", {})
     metadata.pop("name", None)
     annotations = metadata.setdefault("annotations", {})
     annotations["lampyr.dev/execution-mode"] = "reuse"
     annotations["lampyr.dev/idle-timeout"] = "5m"
+    annotations["lampyr.dev/endpoint-mode"] = endpoint_mode
     svc_meta = {"name": name, "namespace": namespace}
     visibility = (
         source_service.get("metadata", {})
@@ -616,7 +631,7 @@ def lampyr_reuse_manifest(source_service, namespace, name, source_revision):
 
 
 @contextlib.contextmanager
-def lampyr_reuse_server(context, service_name, revision_name, namespace):
+def lampyr_reuse_server(context, service_name, revision_name, namespace, endpoint_mode):
     source_service = json.loads(command(
         "kubectl", "--context", context, "--namespace", namespace,
         "get", "services.serving.knative.dev", service_name, "--output", "json",
@@ -626,7 +641,7 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace):
         "get", "revisions.serving.knative.dev", revision_name, "--output", "json",
     ))
     name = f"scale-reuse-{uuid.uuid4().hex[:24]}"
-    manifest = lampyr_reuse_manifest(source_service, namespace, name, source_revision)
+    manifest = lampyr_reuse_manifest(source_service, namespace, name, source_revision, endpoint_mode)
     created = False
     try:
         kubectl_manifest(context, "create", manifest)
@@ -640,10 +655,19 @@ def lampyr_reuse_server(context, service_name, revision_name, namespace):
             "kubectl", "--context", context, "--namespace", namespace,
             "get", "services.serving.knative.dev", name, "--output", "json",
         ))
+        revision = deployed["status"]["latestReadyRevisionName"]
+        live = json.loads(command(
+            "kubectl", "--context", context, "--namespace", namespace,
+            "get", "revisions.serving.knative.dev", revision, "--output", "json",
+        ))
+        concurrency = live["spec"].get("containerConcurrency")
+        if concurrency != 0:
+            raise RuntimeError(f"{namespace}/{revision}: expected unlimited reuse concurrency (0), got {concurrency}")
         yield {
             "name": name,
             "url": workload_url(deployed["status"]["url"]),
-            "revision": deployed["status"]["latestReadyRevisionName"],
+            "revision": revision,
+            "containerConcurrency": concurrency,
         }
     finally:
         original_error = sys.exc_info()[0] is not None
@@ -1236,6 +1260,8 @@ def main():
     parser.add_argument("--startup-runs", type=int, default=3)
     parser.add_argument("--startup-timeout", default="180s")
     parser.add_argument("--include-reuse", action="store_true")
+    parser.add_argument("--endpoint-mode", choices=("handoff", "direct"), default="handoff",
+                        help="Required Lampyr CapacityGrant endpoint mode (default: handoff)")
     parser.add_argument("--oha", default="build/tools/oha")
     parser.add_argument("--output", default="build/scale-results.json")
     args = parser.parse_args()
@@ -1270,6 +1296,7 @@ def main():
     if not oha.is_file():
         raise FileNotFoundError(f"load generator not found: {oha}")
     revision = active_revision(args.context, args.service, args.namespace)
+    require_endpoint_mode(args.context, args.namespace, revision, args.endpoint_mode)
     output.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "context": args.context,
@@ -1288,7 +1315,7 @@ def main():
         "dirty": bool(command("git", "status", "--porcelain")),
         "ohaVersion": command(str(oha), "--version"),
         "networkPaths": {
-            "lampyr": "configured ingress URL",
+            "lampyr": f"configured ingress URL, dedicated Home ({args.endpoint_mode})",
             "kubernetes": "kubectl Service port-forward",
         },
         "startedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1314,7 +1341,7 @@ def main():
     with baseline_server(
         args.context, args.baseline_image, args.baseline_replicas, args.namespace
     ) as baseline, (
-        lampyr_reuse_server(args.context, args.service, revision, args.namespace)
+        lampyr_reuse_server(args.context, args.service, revision, args.namespace, args.endpoint_mode)
         if args.include_reuse else contextlib.nullcontext(None)
     ) as lampyr_reuse, (
         knative_server(args.knative_context, args.baseline_image, args.namespace)
@@ -1326,6 +1353,9 @@ def main():
             ("lampyr", lampyr_url.geturl(), args.context, None, revision),
         ]
         if lampyr_reuse:
+            require_endpoint_mode(
+                args.context, args.namespace, lampyr_reuse["revision"], args.endpoint_mode
+            )
             reuse_host = lampyr_reuse["url"].netloc
             targets.append((
                 "lampyr-reuse",
@@ -1337,6 +1367,7 @@ def main():
             metadata["lampyrReuse"] = {
                 "service": lampyr_reuse["name"],
                 "revision": lampyr_reuse["revision"],
+                "containerConcurrency": lampyr_reuse["containerConcurrency"],
             }
         targets.append(("kubernetes", baseline_url, args.context, None, revision))
         if knative:

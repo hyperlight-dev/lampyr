@@ -42,6 +42,34 @@ class ScaleTestTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 scale.duration_seconds(invalid)
 
+    def test_scale_rejects_shared_home_metrics(self):
+        grant = {"spec": {"endpointMode": "handoff", "home": {"nodeID": "shared"}}}
+        with mock.patch.object(scale.fiberd_grants, "grant", return_value=grant):
+            with self.assertRaisesRegex(RuntimeError, "dedicated Home"):
+                scale.require_endpoint_mode("test", "default", "demo-00001", "handoff")
+
+    def test_scale_requires_handoff_before_startup_unless_direct_is_requested(self):
+        with mock.patch.object(
+            scale, "active_revision", return_value="demo-00001"
+        ), mock.patch.object(
+            scale.fiberd_grants, "grant", return_value={"spec": {}}
+        ) as grant, mock.patch.object(
+            scale, "command", return_value="{}"
+        ), mock.patch.object(scale, "baseline_server") as baseline, mock.patch.object(
+            scale, "measure_startups"
+        ) as startup:
+            args = self.main_arguments("--startup-runs", "1", "--namespace", "team-a")
+            with mock.patch.object(scale.sys, "argv", args):
+                with self.assertRaisesRegex(RuntimeError, "demo-00001.*direct.*handoff"):
+                    scale.main()
+            grant.assert_called_once_with("test", "demo-00001", namespace="team-a")
+            startup.assert_not_called()
+            baseline.assert_not_called()
+            startup.side_effect = RuntimeError("startup reached")
+            with mock.patch.object(scale.sys, "argv", [*args, "--endpoint-mode", "direct"]):
+                with self.assertRaisesRegex(RuntimeError, "startup reached"):
+                    scale.main()
+
     def test_lampyr_startup_waits_for_idle_fibers_and_keeps_home_running(self):
         home = {"uid": "home", "containerStartedAt": "now", "restartCount": 0}
         busy = {"home": home, "epoch": 1, "fiberCount": 1, "auditSeq": 2}
@@ -692,6 +720,8 @@ class ScaleTestTests(unittest.TestCase):
             ), mock.patch.object(
                 scale, "command", side_effect=metadata_command
             ) as command, mock.patch.object(
+                scale.fiberd_grants, "grant", return_value={"spec": {"endpointMode": "handoff"}}
+            ), mock.patch.object(
                 scale, "baseline_server", side_effect=RuntimeError("metadata collected")
             ):
                 with self.assertRaisesRegex(RuntimeError, "metadata collected"):
@@ -722,6 +752,8 @@ class ScaleTestTests(unittest.TestCase):
             scale.sys, "argv", self.main_arguments(*arguments)
         ), mock.patch.object(
             scale, "active_revision", return_value="demo-00001"
+        ), mock.patch.object(
+            scale.fiberd_grants, "grant", return_value={"spec": {"endpointMode": "handoff"}}
         ), mock.patch.object(
             scale, "command", return_value="{}"
         ), mock.patch.object(
@@ -1021,7 +1053,7 @@ class ScaleTestTests(unittest.TestCase):
             },
             "spec": {"containerConcurrency": 1},
         }
-        reused = scale.lampyr_reuse_manifest(source, "default", "scale-reuse-1", source_rev)
+        reused = scale.lampyr_reuse_manifest(source, "default", "scale-reuse-1", source_rev, "handoff")
         self.assertEqual(
             reused["metadata"]["labels"]["networking.knative.dev/visibility"],
             "cluster-local",
@@ -1036,16 +1068,45 @@ class ScaleTestTests(unittest.TestCase):
         self.assertEqual(
             template["metadata"]["annotations"]["lampyr.dev/idle-timeout"], "5m"
         )
+        self.assertEqual(template["metadata"]["annotations"]["lampyr.dev/endpoint-mode"], "handoff")
         self.assertEqual(
             template["metadata"]["annotations"]["lampyr.dev/fiberd-template"],
             "reg/t@sha256:" + "a" * 64,
         )
-        self.assertEqual(template["spec"]["containerConcurrency"], 1)
+        self.assertEqual(template["spec"]["containerConcurrency"], 0)
+
+    def test_reuse_cleans_up_if_live_revision_limits_concurrency(self):
+        deployed = {"status": {"latestReadyRevisionName": "reuse-00001"}}
+        with mock.patch.object(scale, "kubectl_manifest") as manifest, mock.patch.object(
+            scale.subprocess, "run"
+        ), mock.patch.object(scale, "command", side_effect=[
+            "{}", '{"spec":{"containerConcurrency":1}}', json.dumps(deployed),
+            '{"spec":{"containerConcurrency":1}}',
+        ]):
+            with self.assertRaisesRegex(RuntimeError, "reuse-00001.*unlimited"):
+                with scale.lampyr_reuse_server("test", "demo", "rev", "default", "handoff"):
+                    self.fail("unexpected reuse workload")
+            self.assertEqual([call.args[1] for call in manifest.call_args_list], ["create", "delete"])
+
+    def test_include_reuse_rejects_direct_grant_before_warmup(self):
+        reuse = {
+            "name": "scale-reuse-1", "revision": "scale-reuse-1-00001",
+            "url": scale.workload_url("http://scale-reuse-1.default.example.test"),
+        }
+        with self.scenario_environment([], [], arguments=("--include-reuse",)), mock.patch.object(
+            scale, "lampyr_reuse_server", return_value=contextlib.nullcontext(reuse)
+        ), mock.patch.object(scale.fiberd_grants, "grant", side_effect=[
+            {"spec": {"endpointMode": "handoff"}}, {"spec": {"endpointMode": "direct"}},
+        ]), mock.patch.object(scale, "warm_target") as warm:
+            with self.assertRaisesRegex(RuntimeError, "scale-reuse-1-00001.*direct.*handoff"):
+                scale.main()
+            warm.assert_not_called()
 
     def test_include_reuse_uses_reuse_host_and_temporary_revision_metrics(self):
         reuse = {
             "name": "scale-reuse-1",
             "revision": "scale-reuse-1-00001",
+            "containerConcurrency": 0,
             "url": scale.workload_url("http://scale-reuse-1.default.example.test:8081"),
         }
         arguments = (
@@ -1072,7 +1133,8 @@ class ScaleTestTests(unittest.TestCase):
             scale, "metric_queries", wraps=scale.metric_queries
         ) as queries:
             scale.main()
-            server.assert_called_once_with("test", "demo", "demo-00001", "default")
+            self.assertIn("handoff", write.call_args.args[0]["metadata"]["networkPaths"]["lampyr"])
+            server.assert_called_once_with("test", "demo", "demo-00001", "default", "handoff")
             for execute in (warm, load):
                 self.assertEqual(
                     [(call.args[1], call.kwargs) for call in execute.call_args_list],
@@ -1118,7 +1180,7 @@ class ScaleTestTests(unittest.TestCase):
             )
             self.assertEqual(
                 result["metadata"]["lampyrReuse"],
-                {"service": "scale-reuse-1", "revision": "scale-reuse-1-00001"},
+                {"service": "scale-reuse-1", "revision": "scale-reuse-1-00001", "containerConcurrency": 0},
             )
 
         oha_payload = json.dumps({

@@ -12,14 +12,30 @@ stock Knative.
 
 **The runner does not create clusters or install Lampyr or Knative.** You need:
 
-- A running [Lampyr cluster](cluster-kind.md) with the
+- A running [Lampyr cluster](cluster-kind.md) with dedicated Homes and the
   [observability add-on](observability.md#install-the-optional-add-on).
 - `docs/examples/hello-nodejs-standalone` [deployed through Lampyr](cli/deploy.md),
   with a URL you can reach. Use this app without other traffic during the test.
 - A Linux x86-64 machine with `just`, Docker, Python 3, `kubectl`, and `jq`.
 
 Your Kubernetes access must allow test workload creation and deletion, Pod
-reads, `exec` in the fiberd container, and port-forwarding.
+and CapacityGrant reads, `exec` in the fiberd container, and port-forwarding.
+
+The benchmark defaults to HANDOFF for both fresh and reuse traffic. Use a
+controller that supports `spec.endpointMode`, a HANDOFF-capable fiberd and
+helper, and a router with HANDOFF TLS enabled. On a dedicated test cluster,
+set the installation default **before deploying** the example:
+
+```bash
+kubectl --context LAMPYR_CONTEXT -n kube-system patch configmap lampyr-install \
+  --type merge -p '{"data":{"endpointMode":"handoff"}}'
+```
+
+This setting affects other Services on that cluster. For just one Service,
+set `lampyr.dev/endpoint-mode: handoff` on its Revision template instead.
+The runner checks the live CapacityGrants and stops on a mismatch rather
+than changing your deployed Service. To measure a direct deployment, pass
+`--endpoint-mode direct` to `scripts/scale-test.py`.
 
 Run the commands below from the repository root. Replace the uppercase values.
 
@@ -89,8 +105,10 @@ The runner measures startup three times per target:
 Images stay cached. The runner sends 20 serial warmup requests per target, then
 tests traffic for 30 seconds at each concurrency: 1, 4, 16, and 64.
 `just scale-test` measures both `lampyr` (default fresh mode) and
-`lampyr-reuse` (`execution.mode: reuse`, scaling additional reuse Fibers on
-demand as concurrency increases).
+`lampyr-reuse`. The temporary reuse Revision has `containerConcurrency: 0`
+(no hard per-Fiber limit). With the default soft target of 70, the standard
+load usually fits on one reuse Fiber. The runner checks the live limit and
+records it in `metadata.lampyrReuse.containerConcurrency`.
 
 Read `build/scale-results.md` for the comparison and `build/scale-results.json`
 for the full data. Client results come from oha; CPU and memory come from each
