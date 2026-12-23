@@ -213,6 +213,8 @@ const (
 
 type clonedFiber struct {
 	consumer.Fiber
+	// Immutable across cache hits. A new clone or attach replaces it.
+	target           *url.URL
 	serverPubCertPEM string
 	callerCert       *tls.Certificate
 }
@@ -223,8 +225,14 @@ func cloneWithCert(ctx context.Context, client FiberClient, token, session strin
 	if err != nil {
 		return clonedFiber{Fiber: consumer.Fiber{ID: cap.attachFiberID}}, err
 	}
+	target, err := url.Parse(strings.Replace(f.Endpoint, "tcp://", "http://", 1))
+	if err != nil || target.Scheme != "http" || target.Host == "" {
+		// The caller must still release the acquired slot on a bad endpoint.
+		target = nil
+	}
 	return clonedFiber{
 		Fiber:            f,
+		target:           target,
 		serverPubCertPEM: cap.serverPubCertPEM,
 		callerCert:       cap.callerCert,
 	}, nil
@@ -3085,8 +3093,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		}
 	}()
 	serveProxy := func(currentFiber clonedFiber, idleOnly bool) bool {
-		target, parseErr := url.Parse(strings.Replace(currentFiber.Endpoint, "tcp://", "http://", 1))
-		if parseErr != nil || target.Scheme != "http" || target.Host == "" {
+		if currentFiber.target == nil {
 			recordAcquireSuccess(currentFiber.Fiber, initialAcquired, cachedReadyAt)
 			outcome = LeaseDestroySlot
 			http.Error(w, "Fiberd returned an invalid HTTP fiber endpoint", http.StatusBadGateway)
@@ -3094,7 +3101,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		}
 		var bodyGuard *preserveOnVerifyBody
 		var needsReverify bool
-		proxy := httputil.NewSingleHostReverseProxy(target)
+		proxy := httputil.NewSingleHostReverseProxy(currentFiber.target)
 		proxy.Transport = router.transport
 		if request.ProtoMajor == 2 {
 			proxy.Transport = router.h2cTransport

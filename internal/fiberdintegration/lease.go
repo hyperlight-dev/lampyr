@@ -11,8 +11,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 
@@ -161,19 +159,17 @@ func (lease *Lease) transitionStage(next string) {
 
 func (lease *Lease) recordAcquireSuccess(fiberID, fiberKind string, dur time.Duration, endAt time.Time) {
 	lease.acquireRecorded.Do(func() {
-		lease.acquireSpan.SetAttributes(
+		fiberAttrs := []attribute.KeyValue{
 			attribute.String("lampyr.fiber.id", fiberID),
 			attribute.String("lampyr.fiber.kind", fiberKind),
-		)
+		}
+		lease.acquireSpan.SetAttributes(fiberAttrs...)
 		if !endAt.IsZero() {
 			lease.acquireSpan.End(trace.WithTimestamp(endAt))
 		} else {
 			lease.acquireSpan.End()
 		}
-		lease.serverSpan.SetAttributes(
-			attribute.String("lampyr.fiber.id", fiberID),
-			attribute.String("lampyr.fiber.kind", fiberKind),
-		)
+		lease.serverSpan.SetAttributes(fiberAttrs...)
 		lease.metrics.record(func() {
 			fiberAcquireSeconds.WithLabelValues(lease.namespace, lease.revision, fiberKind).Observe(dur.Seconds())
 		})
@@ -332,8 +328,7 @@ func (lease *Lease) reverify(ctx context.Context, afterFailure bool) (Reverified
 		return ReverifiedLease{}, failure
 	}
 
-	target, parseErr := url.Parse(strings.Replace(reverified.Endpoint, "tcp://", "http://", 1))
-	if parseErr != nil || target.Scheme != "http" || target.Host == "" {
+	if reverified.target == nil {
 		lease.recordAcquireSuccess(reverified.ID, reverified.Kind.String(), totalAcquired, time.Time{})
 		failure := &AcquireFailure{
 			Status: http.StatusBadGateway,
@@ -354,7 +349,7 @@ func (lease *Lease) reverify(ctx context.Context, afterFailure bool) (Reverified
 	lease.recordAcquireSuccess(reverified.ID, reverified.Kind.String(), totalAcquired, time.Time{})
 	lease.transitionStage("proxy")
 	snap := ReverifiedLease{
-		EndpointHostPort: target.Host,
+		EndpointHostPort: reverified.target.Host,
 		FiberID:          reverified.ID,
 		CloneKind:        reverified.Kind.String(),
 		CloneMS:          totalAcquired.Milliseconds(),
@@ -750,16 +745,18 @@ func (router *Router) beginAcquisition(
 			cancel()
 		}
 	}()
-	spanCtx, serverSpan := otel.Tracer(tracerName).Start(
+	tracer := otel.Tracer(tracerName)
+	spanCtx, serverSpan := tracer.Start(
 		revCtx,
 		"lampyr.router.request",
 		trace.WithSpanKind(trace.SpanKindServer),
 	)
-	serverSpan.SetAttributes(
+	routeAttrs := []attribute.KeyValue{
 		attribute.String("lampyr.namespace", namespace),
 		attribute.String("lampyr.revision", revision.Revision),
 		attribute.String("lampyr.execution.mode", execution.Mode),
-	)
+	}
+	serverSpan.SetAttributes(routeAttrs...)
 
 	var cacheRecorded sync.Once
 	recordReuseCache := func(result string) {
@@ -777,12 +774,8 @@ func (router *Router) beginAcquisition(
 	}
 
 	start := time.Now()
-	acquireTraceCtx, acquireSpan := otel.Tracer(tracerName).Start(spanCtx, "lampyr.fiber.acquire")
-	acquireSpan.SetAttributes(
-		attribute.String("lampyr.namespace", namespace),
-		attribute.String("lampyr.revision", revision.Revision),
-		attribute.String("lampyr.execution.mode", execution.Mode),
-	)
+	acquireTraceCtx, acquireSpan := tracer.Start(spanCtx, "lampyr.fiber.acquire")
+	acquireSpan.SetAttributes(routeAttrs...)
 	allowConcurrent := revision.SlotConcurrency(execution) != 1
 	acquireCtx, stopAcquire := context.WithTimeout(acquireTraceCtx, router.AcquireTimeout)
 	fiber, finish, reverify, err := router.acquireSlotAtGeneration(
@@ -881,8 +874,7 @@ func (router *Router) beginAcquisition(
 	metric.FiberID = fiber.ID
 	metric.FiberKind = fiber.Kind.String()
 
-	target, parseErr := url.Parse(strings.Replace(fiber.Endpoint, "tcp://", "http://", 1))
-	if parseErr != nil || target.Scheme != "http" || target.Host == "" {
+	if fiber.target == nil {
 		if reverify != nil {
 			recordReuseCache("hit")
 		}
@@ -923,7 +915,7 @@ func (router *Router) beginAcquisition(
 
 	transferred = true
 	lease := &Lease{
-		EndpointHostPort: target.Host,
+		EndpointHostPort: fiber.target.Host,
 		FiberID:          fiber.ID,
 		RevisionUID:      revision.UID,
 		CloneKind:        fiber.Kind.String(),
