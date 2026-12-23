@@ -1081,6 +1081,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	pool := &routerPool{
+		key:       revision.Namespace + "/" + revision.Revision,
 		namespace: revision.Namespace,
 		revision:  revision.Revision,
 		idle:      time.Minute,
@@ -1106,7 +1107,11 @@ func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	// 1. With a waiter queued, the handed slot transfers directly to that waiter.
 	waiter := &slotWaiter{ch: make(chan *routerSlot, 1), client: client}
 	pool.waiters = []*slotWaiter{waiter}
+	queued := pool.waiters
 	router.returnHandedSlot(pool, slot)
+	if queued[0] != nil {
+		t.Error("wait queue retained the completed waiter")
+	}
 	select {
 	case got := <-waiter.ch:
 		if got != slot {
@@ -1129,8 +1134,12 @@ func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	slot.active = 1
 	pool.busy = 1
 	pool.closed = true
+	retained := pool.slots
 	router.returnHandedSlot(pool, slot)
 	router.releases.Wait()
+	if retained[0] != nil {
+		t.Error("closed pool retained the released slot")
+	}
 	if slot.active != 0 || pool.busy != 0 || len(pool.slots) != 0 {
 		t.Fatalf("after closed return slot.active=%d pool.busy=%d slots=%d, want 0/0/0", slot.active, pool.busy, len(pool.slots))
 	}
@@ -1288,10 +1297,16 @@ func TestWatchWatermarksPrunedWhenSlotsSwitchHomesOrExpire(t *testing.T) {
 	}
 
 	// Expire idle slots; minWatchSeq must become completely empty.
+	expiring := pool.slots
 	router.endPool(pool, false, time.Now().Add(time.Hour))
 	pool.mu.Lock()
 	afterExpiry := len(pool.minWatchSeq)
 	pool.mu.Unlock()
+	for _, slot := range expiring {
+		if slot != nil {
+			t.Fatal("idle sweep retained the expired slot and its Home client")
+		}
+	}
 	if afterExpiry != 0 {
 		t.Fatalf("minWatchSeq len after idle expiry = %d, want 0", afterExpiry)
 	}
@@ -2615,6 +2630,7 @@ func TestCrossHomeWaiterHandoffRacedByOldHomeJoinNeverClonesAcrossHomes(t *testi
 func TestReturnHandedDeadSlotWakesRemainingWaiterWithReplacement(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	pool := &routerPool{
+		key:       revision.Namespace + "/" + revision.Revision,
 		namespace: revision.Namespace,
 		revision:  revision.Revision,
 		idle:      time.Minute,

@@ -2455,9 +2455,7 @@ func TestWave11CNOnlyCertUnresolvedPathShadowingAndSANlessSecret(t *testing.T) {
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": privRuleID})
 	if err := epStream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				Headers: &corev3.HeaderMap{

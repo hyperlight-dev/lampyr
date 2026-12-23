@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,39 @@ import (
 	"github.com/hyperlight-dev/lampyr/internal/agentgateway"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
 )
+
+func TestExtProcSocketRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "extproc.sock")
+	addr := "unix:" + path
+	first, err := listenExtProc(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer first.Close()
+	if second, err := listenExtProc(addr); err == nil {
+		second.Close()
+		t.Fatal("replaced a live listener")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := listenExtProc(addr)
+	if err != nil {
+		t.Fatalf("restart with stale socket: %v", err)
+	}
+	restarted.Close()
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ln, err := listenExtProc(addr); err == nil {
+		ln.Close()
+		t.Fatal("replaced a regular file")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "keep" {
+		t.Fatalf("unexpected socket path contents: %q, %v", got, err)
+	}
+}
 
 func TestWriteProbeResponse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {

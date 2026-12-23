@@ -108,6 +108,30 @@ func TestRouterMetricsTrackRequestAcquisition(t *testing.T) {
 	}
 }
 
+func BenchmarkObserveReusePool(b *testing.B) {
+	for _, size := range []int{6, 100} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			pool := &routerPool{namespace: "default", revision: "hello-nodejs-standalone-00001", limit: 100}
+			pool.key = pool.namespace + "/" + pool.revision
+			defer forgetRevision(pool.namespace, pool.revision)
+			router := &Router{
+				pools:       map[string]*routerPool{pool.key: pool},
+				generations: map[string]uint64{pool.key: 1},
+			}
+			for i := range size {
+				slot := &routerSlot{active: 3, proxying: 3}
+				slot.fiber.ID = fmt.Sprint(i)
+				pool.slots = append(pool.slots, slot)
+			}
+			router.observeReusePool(pool)
+			b.ReportAllocs()
+			for b.Loop() {
+				router.observeReusePool(pool)
+			}
+		})
+	}
+}
+
 func TestRouterMetricsTrackReuseSlots(t *testing.T) {
 	router, client, route, _ := namedRouter(t, "reuse-slots-1001", "30s", project.ExecutionReuse)
 	entered := make(chan struct{})

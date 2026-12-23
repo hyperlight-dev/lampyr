@@ -125,6 +125,8 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		case "/status503":
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("fiber busy"))
+		case "/no-content":
+			w.WriteHeader(http.StatusNoContent)
 		case "/stream-hold":
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			w.WriteHeader(http.StatusOK)
@@ -163,6 +165,10 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 			}
 		case "/pkg.Service/Trailers":
 			grpcUpstreamProtocol <- r.ProtoMajor
+			body, err := io.ReadAll(r.Body)
+			if err != nil || !bytes.Equal(body, []byte{0, 0, 0, 0, 0}) || r.Trailer.Get("X-Upload") != "complete" {
+				t.Errorf("gRPC upload = %x, trailers = %v, err = %v", body, r.Trailer, err)
+			}
 			w.Header().Set("Content-Type", "application/grpc")
 			w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
 			w.WriteHeader(http.StatusOK)
@@ -428,6 +434,18 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		t.Fatalf("missing revision = %d %q, want 503", missResp.StatusCode, missBody)
 	}
 
+	// A headers-only response ends the lease without waiting for a body frame.
+	emptyReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/no-content", httpPort), nil)
+	emptyReq.Host = "hello.default.localhost"
+	emptyResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(emptyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyResp.Body.Close()
+	if emptyResp.StatusCode != http.StatusNoContent || emptyResp.Header.Get("X-Fiberd-Clone") != "CREATE" {
+		t.Fatalf("headers-only response = %d %v", emptyResp.StatusCode, emptyResp.Header)
+	}
+
 	// 2. Streaming SSE GET
 	streamReq, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/stream", httpPort), nil)
 	streamReq.Host = "hello.default.localhost"
@@ -459,9 +477,10 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 	grpcReq, _ := http.NewRequest(
 		http.MethodPost,
 		fmt.Sprintf("http://127.0.0.1:%d/pkg.Service/Trailers", internalPort),
-		http.NoBody,
+		bytes.NewReader([]byte{0, 0, 0, 0, 0}),
 	)
 	grpcReq.Host = "grpc.default.svc.cluster.local"
+	grpcReq.Trailer = http.Header{"X-Upload": {"complete"}}
 	grpcReq.Header.Set("Content-Type", "application/grpc")
 	grpcResp, err := h2cClient.Do(grpcReq)
 	if err != nil {
@@ -561,14 +580,14 @@ func TestAgentgatewayEndToEnd(t *testing.T) {
 		fc.mu.Lock()
 		n := len(fc.released)
 		fc.mu.Unlock()
-		if n == 18 {
+		if n == 19 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
-	t.Fatalf("released %d fibers, want all 18", len(fc.released))
+	t.Fatalf("released %d fibers, want all 19", len(fc.released))
 }
 
 func writeSelfSignedCert(t *testing.T, dir, prefix, dnsName string) (string, string) {
@@ -1286,7 +1305,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = tlsStore.Close() })
 	tlsStore.AttachRouter(router)
 
-	extProcLis, err := net.Listen("tcp", hostIP+":0")
+	extProcLis, err := net.Listen("unix", filepath.Join(cfgDir, "extproc.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1366,7 +1385,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 			ReadinessAddr:   fmt.Sprintf("0.0.0.0:%d", readyPort),
 			HTTPPort:        httpPort,
 			InternalPort:    internalPort,
-			ExtProcAddr:     extProcLis.Addr().String(),
+			ExtProcAddr:     "unix:" + extProcLis.Addr().String(),
 			WebSocketAddr:   wsLis.Addr().String(),
 			RouterProbeAddr: probeLis.Addr().String(),
 			Handoff:         &hcfg,

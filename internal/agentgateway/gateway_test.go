@@ -173,11 +173,7 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "route-1"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{
-				"lampyr.route": routeMeta,
-			},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -230,6 +226,9 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 	}
 	if !sawCloneHeader {
 		t.Fatalf("missing x-fiberd-clone response header in %+v", respResp)
+	}
+	if mode := respResp.GetModeOverride(); mode != nil {
+		t.Fatalf("response headers renegotiated streaming: %v", mode)
 	}
 
 	// ResponseHeaders and a non-final gRPC body chunk must keep the lease
@@ -355,7 +354,7 @@ func TestExtProcMidStreamEOFDestroysSingleConcurrencyReuseSlot(t *testing.T) {
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "reuse-c1"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -505,9 +504,7 @@ func TestExtProcAndWebSocketIgnoreSpoofedKnativeRevisionHeaders(t *testing.T) {
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "public-route"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -770,7 +767,9 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	prevTP := otel.GetTracerProvider()
 	tp := sdktrace.NewTracerProvider()
 	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.TraceContext{})
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
 	t.Cleanup(func() {
 		otel.SetTextMapPropagator(prevProp)
 		otel.SetTracerProvider(prevTP)
@@ -926,7 +925,7 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "normal-route"})
 	if err := epStream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -934,6 +933,8 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 					{Key: ":method", RawValue: []byte("GET")},
 					{Key: ":path", RawValue: []byte("/extproc-trace")},
 					{Key: "traceparent", RawValue: []byte("00-11111111111111111111111111111111-2222222222222222-01")},
+					{Key: "baggage", RawValue: []byte("test=one")},
+					{Key: "x-client-header", RawValue: []byte("not trace metadata")},
 				}},
 			},
 		},
@@ -944,11 +945,19 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	var injectedTP string
+	var injectedTP, baggage string
 	for _, hv := range epHdrResp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
-		if hv.Header.Key == "traceparent" {
+		switch hv.Header.Key {
+		case "traceparent":
 			injectedTP = string(hv.Header.RawValue)
+		case "baggage":
+			baggage = string(hv.Header.RawValue)
+		case "x-client-header":
+			t.Fatal("trace injection replayed an unrelated request header")
 		}
+	}
+	if baggage != "test=one" {
+		t.Fatalf("injected baggage = %q", baggage)
 	}
 	if !strings.Contains(injectedTP, "11111111111111111111111111111111") || strings.HasSuffix(injectedTP, "-2222222222222222-01") {
 		t.Fatalf("ExtProc injected traceparent = %q, want same trace ID with new router span ID", injectedTP)
@@ -1236,6 +1245,61 @@ func (b *blockingSendServerStream) Send(resp *extprocv3.ProcessingResponse) erro
 	return nil
 }
 
+func TestExtProcResponseHeadersPreserveAcquisition(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		ms   int64
+	}{
+		{"ATTACH", 0},
+		{"ATTACH", 7},
+		{"RESUME", 0},
+	} {
+		lease := &fiberdintegration.Lease{CloneKind: tc.kind, CloneMS: tc.ms}
+		resp := responseHeaders(lease)
+		values := make(map[string]string)
+		for _, h := range resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			values[h.Header.Key] = headerVal(h.Header)
+		}
+		if values["x-fiberd-clone"] != tc.kind || values["x-fiberd-clone-ms"] != fmt.Sprint(tc.ms) {
+			t.Fatalf("wrong response for %+v: %v", tc, resp)
+		}
+	}
+}
+
+func TestExtProcReceiverStopsAtResponseEnd(t *testing.T) {
+	request := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+		RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true},
+	}}
+	headers := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{},
+	}}
+	for name, response := range map[string][]*extprocv3.ProcessingRequest{
+		"headers": {{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{EndOfStream: true},
+		}}},
+		"body": {headers, {Request: &extprocv3.ProcessingRequest_ResponseBody{
+			ResponseBody: &extprocv3.HttpBody{EndOfStream: true},
+		}}},
+		"trailers": {headers, {Request: &extprocv3.ProcessingRequest_ResponseTrailers{
+			ResponseTrailers: &extprocv3.HttpTrailers{},
+		}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pending := make(chan *extprocv3.ProcessingRequest, len(response)+1)
+			pending <- request
+			for _, msg := range response {
+				pending <- msg
+			}
+			close(pending)
+			out := make(chan extProcRecv, len(pending)+1)
+			receiveExtProc(&blockingSendServerStream{reqs: pending}, out, nil)
+			if len(out) != len(response)+1 {
+				t.Fatalf("received %d messages, want request and %d response frames without an extra EOF", len(out), len(response))
+			}
+		})
+	}
+}
+
 func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T) {
 	// 1. Service split exceeding rule.Timeout in WebSocketHandler must return 504 (not 502).
 	slowSvc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1321,7 +1385,7 @@ func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T
 	reqs := make(chan *extprocv3.ProcessingRequest, 4)
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "acq-timeout"})
 	reqs <- &extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,

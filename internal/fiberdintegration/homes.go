@@ -508,7 +508,18 @@ func (connection *homeConnection) EnsureWatch() {
 					}
 					connection.statusMu.Unlock()
 				})
-				timedOut := errors.Is(cycleCtx.Err(), context.DeadlineExceeded)
+				backoff := 250 * time.Millisecond
+				if received.Load() {
+					switch {
+					case err == nil && errors.Is(cycleCtx.Err(), context.DeadlineExceeded):
+						backoff = 0
+					case status.Code(err) == codes.DeadlineExceeded:
+						// fiberd can report the deadline before our timer fires.
+						// Don't delay a healthy renewal past its scheduled end.
+						deadline, _ := cycleCtx.Deadline()
+						backoff = min(backoff, time.Until(deadline))
+					}
+				}
 				cancelCycle()
 				connection.statusMu.Lock()
 				if connection.cycleID == thisCycle {
@@ -519,13 +530,13 @@ func (connection *homeConnection) EnsureWatch() {
 				if ctx.Err() != nil {
 					return
 				}
-				if timedOut && received.Load() && err == nil {
+				if backoff <= 0 {
 					continue
 				}
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(250 * time.Millisecond):
+				case <-time.After(backoff):
 				}
 			}
 		}()

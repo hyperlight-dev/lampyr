@@ -16,7 +16,6 @@ import (
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -59,29 +58,17 @@ func headerOption(key, value string) *corev3.HeaderValueOption {
 	}
 }
 
-func extractRouteMetaString(req *extprocv3.ProcessingRequest, key string) string {
-	meta := req.GetMetadataContext()
-	if meta == nil {
-		return ""
-	}
-	ns, ok := meta.FilterMetadata["lampyr.route"]
-	if !ok || ns == nil {
-		return ""
-	}
-	field, ok := ns.Fields[key]
-	if !ok || field == nil {
-		return ""
-	}
-	return field.GetStringValue()
-}
+const extProcAttributes = "envoy.filters.http.ext_proc"
 
-func extractRouteID(req *extprocv3.ProcessingRequest) string {
-	return extractRouteMetaString(req, "id")
+// Shared by immutable gRPC messages. Only agentgateway may set the attempt
+// number on routes with a retry policy.
+var routeHeaders = []string{
+	"knative-serving-namespace",
+	"knative-serving-revision",
+	"k-original-host",
+	"x-lampyr-route-id",
 }
-
-func extractRouteTLSGen(req *extprocv3.ProcessingRequest) string {
-	return extractRouteMetaString(req, "tlsGen")
-}
+var retryRouteHeaders = slices.Concat(routeHeaders, []string{"x-retry-attempt"})
 
 func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
 	setHeaders := []*corev3.HeaderValueOption{
@@ -117,29 +104,45 @@ type extProcRecv struct {
 	err error
 }
 
-type extProcSendReq struct {
-	resp *extprocv3.ProcessingResponse
-	done chan error
+// Keep Recv off the handler so drain and deadline cancellation can interrupt
+// a stalled stream. Request EOS ends the upload, not the response.
+func receiveExtProc(stream extprocv3.ExternalProcessor_ProcessServer, out chan<- extProcRecv, stop <-chan struct{}) {
+	var streaming bool
+	for {
+		msg, err := stream.Recv()
+		final := err != nil
+		if streaming {
+			final = final || msg.GetResponseBody().GetEndOfStream() || msg.GetResponseTrailers() != nil
+		} else if headers := msg.GetResponseHeaders(); headers != nil {
+			final = final || headers.GetEndOfStream()
+			streaming = true
+		}
+		select {
+		case out <- extProcRecv{msg: msg, err: err}:
+		case <-stop:
+			return
+		}
+		if final {
+			return
+		}
+	}
 }
 
+// Process sends one frame at a time and returns on the first error or
+// timeout. Buffer the last result so Send can finish after Process returns.
 type extProcSender struct {
-	ch   chan extProcSendReq
-	stop chan struct{}
+	ch   chan *extprocv3.ProcessingResponse
+	done chan error
 }
 
 func newExtProcSender(stream extprocv3.ExternalProcessor_ProcessServer) *extProcSender {
 	s := &extProcSender{
-		ch:   make(chan extProcSendReq),
-		stop: make(chan struct{}),
+		ch:   make(chan *extprocv3.ProcessingResponse),
+		done: make(chan error, 1),
 	}
 	go func() {
-		for {
-			select {
-			case req := <-s.ch:
-				req.done <- stream.Send(req.resp)
-			case <-s.stop:
-				return
-			}
+		for resp := range s.ch {
+			s.done <- stream.Send(resp)
 		}
 	}()
 	return s
@@ -148,16 +151,15 @@ func newExtProcSender(stream extprocv3.ExternalProcessor_ProcessServer) *extProc
 var errExtProcSendTimeout = errors.New("ext_proc send timed out")
 
 func (s *extProcSender) send(reqCtx context.Context, deadlineC <-chan time.Time, resp *extprocv3.ProcessingResponse) error {
-	done := make(chan error, 1)
 	select {
-	case s.ch <- extProcSendReq{resp: resp, done: done}:
+	case s.ch <- resp:
 	case <-deadlineC:
 		return errExtProcSendTimeout
 	case <-reqCtx.Done():
 		return reqCtx.Err()
 	}
 	select {
-	case err := <-done:
+	case err := <-s.done:
 		return err
 	case <-deadlineC:
 		return errExtProcSendTimeout
@@ -185,27 +187,22 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		reqCtx = merged
 	}
 
-	type firstMsg struct {
-		req *extprocv3.ProcessingRequest
-		err error
-	}
-	firstCh := make(chan firstMsg, 1)
-	go func() {
-		r, rErr := stream.Recv()
-		firstCh <- firstMsg{req: r, err: rErr}
-	}()
+	recvCh := make(chan extProcRecv, 1)
+	stopRecv := make(chan struct{})
+	defer close(stopRecv)
+	go receiveExtProc(stream, recvCh, stopRecv)
 	var first *extprocv3.ProcessingRequest
 	select {
 	case <-reqCtx.Done():
 		return reqCtx.Err()
-	case m := <-firstCh:
+	case m := <-recvCh:
 		if m.err != nil {
 			if errors.Is(m.err, io.EOF) {
 				return nil
 			}
 			return m.err
 		}
-		first = m.req
+		first = m.msg
 	}
 	reqHeaders := first.GetRequestHeaders()
 	if reqHeaders == nil {
@@ -217,9 +214,11 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	var method, path, origHost string
-	retryPolicy := extractRouteMetaString(first, "retryRead")
+	attrs := first.GetAttributes()[extProcAttributes].GetFields()
+	retryPolicy := attrs["retryRead"].GetStringValue()
 	retryRead := retryPolicy == "1" && reqHeaders.GetEndOfStream()
-	inTrace := propagation.MapCarrier{}
+	propagator := otel.GetTextMapPropagator()
+	traceHeaders := propagation.MapCarrier{}
 	if hm := reqHeaders.GetHeaders(); hm != nil {
 		for _, hv := range hm.Headers {
 			k := strings.ToLower(hv.Key)
@@ -239,7 +238,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 					retryRead = false
 				}
 				if !strings.HasPrefix(k, ":") {
-					inTrace[k] = v
+					traceHeaders[k] = v
 				}
 			}
 		}
@@ -251,15 +250,16 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if path == "" {
 		path = "/"
 	}
-	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
+	traceCtx := propagator.Extract(reqCtx, traceHeaders)
+	clear(traceHeaders)
 
-	routeID := extractRouteID(first)
-	matchedTLSGen := extractRouteTLSGen(first)
+	routeID := attrs["id"].GetStringValue()
+	matchedTLSGen := attrs["tlsGen"].GetStringValue()
 	matchedTLS := s.HandoffTLS.matchedGeneration(matchedTLSGen)
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
 	}
-	rule, ok := s.Table.Lookup(routeID)
+	rule, ok := s.Table.lookupReadOnly(routeID)
 	if !ok {
 		return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Route is not ready\n", ""))
 	}
@@ -395,7 +395,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	sender := newExtProcSender(stream)
-	defer close(sender.stop)
+	defer close(sender.ch)
 	deadlineTimer := time.NewTimer(max(time.Until(effectiveDeadline), 0))
 	defer deadlineTimer.Stop()
 
@@ -444,24 +444,17 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			headerOption("x-forwarded-host", origHost),
 		)
 	}
-	outTrace := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(lease.Context(), outTrace)
-	for _, k := range sortedHeaderKeys(outTrace) {
-		setReq = append(setReq, headerOption(k, outTrace[k]))
+	propagator.Inject(lease.Context(), traceHeaders)
+	for _, k := range sortedHeaderKeys(traceHeaders) {
+		setReq = append(setReq, headerOption(k, traceHeaders[k]))
 	}
 
 	reqMutation := &extprocv3.HeaderMutation{
-		RemoveHeaders: []string{
-			"knative-serving-namespace",
-			"knative-serving-revision",
-			"k-original-host",
-			"x-lampyr-route-id",
-		},
-		SetHeaders: setReq,
+		RemoveHeaders: routeHeaders,
+		SetHeaders:    setReq,
 	}
 	if retryPolicy != "" {
-		// Only agentgateway may set the attempt number, after ext_proc.
-		reqMutation.RemoveHeaders = append(reqMutation.RemoveHeaders, "x-retry-attempt")
+		reqMutation.RemoveHeaders = retryRouteHeaders
 		reqMutation.SetHeaders = slices.DeleteFunc(setReq, func(h *corev3.HeaderValueOption) bool {
 			return h.Header.Key == "x-retry-attempt"
 		})
@@ -494,19 +487,42 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		return err
 	}
 
-	return s.awaitResponse(stream, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
+	return s.awaitResponse(recvCh, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
 }
 
-func cloneHeaders(lease *fiberdintegration.Lease) []*corev3.HeaderValueOption {
-	kind, ms := lease.CloneResult()
+func cloneHeaders(kind string, ms int64) []*corev3.HeaderValueOption {
 	return []*corev3.HeaderValueOption{
 		headerOption("x-fiberd-clone-ms", strconv.FormatInt(ms, 10)),
 		headerOption("x-fiberd-clone", kind),
 	}
 }
 
+// The common warm reply contains no request data. Keep this protobuf
+// immutable: gRPC can still be marshaling it after Send returns.
+var warmResponseHeaders = newResponseHeaders("ATTACH", 0)
+
+func responseHeaders(lease *fiberdintegration.Lease) *extprocv3.ProcessingResponse {
+	kind, ms := lease.CloneResult()
+	if kind == "ATTACH" && ms == 0 {
+		return warmResponseHeaders
+	}
+	return newResponseHeaders(kind, ms)
+}
+
+func newResponseHeaders(kind string, ms int64) *extprocv3.ProcessingResponse {
+	return &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HeadersResponse{
+				Response: &extprocv3.CommonResponse{
+					HeaderMutation: &extprocv3.HeaderMutation{SetHeaders: cloneHeaders(kind, ms)},
+				},
+			},
+		},
+	}
+}
+
 func (s *ExtProcServer) awaitResponse(
-	stream extprocv3.ExternalProcessor_ProcessServer,
+	recvCh <-chan extProcRecv,
 	sender *extProcSender,
 	reqCtx context.Context,
 	lease *fiberdintegration.Lease,
@@ -516,23 +532,6 @@ func (s *ExtProcServer) awaitResponse(
 	recordedStatus *int,
 	outcome *fiberdintegration.LeaseOutcome,
 ) error {
-	recvCh := make(chan extProcRecv, 1)
-	stopRecv := make(chan struct{})
-	defer close(stopRecv)
-	go func() {
-		for {
-			m, rerr := stream.Recv()
-			select {
-			case recvCh <- extProcRecv{msg: m, err: rerr}:
-			case <-stopRecv:
-				return
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
-
 	timeoutOutcome := fiberdintegration.LeaseDestroySlot
 	if cachedRead && lease.AllowConcurrent {
 		timeoutOutcome = fiberdintegration.LeaseInvalidateEndpoint
@@ -551,7 +550,7 @@ func (s *ExtProcServer) awaitResponse(
 				http.StatusGatewayTimeout,
 				"the Revision's timeout passed before its Fiber answered\n",
 				"",
-				cloneHeaders(lease)...,
+				cloneHeaders(lease.CloneResult())...,
 			))
 			shortTimer.Stop()
 			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
@@ -606,53 +605,8 @@ func (s *ExtProcServer) awaitResponse(
 		}
 
 		*recordedStatus = status
-		respMutation := &extprocv3.HeaderMutation{
-			SetHeaders: cloneHeaders(lease),
-		}
-
-		if respHeaders.GetEndOfStream() {
-			err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
-				Response: &extprocv3.ProcessingResponse_ResponseHeaders{
-					ResponseHeaders: &extprocv3.HeadersResponse{
-						Response: &extprocv3.CommonResponse{
-							HeaderMutation: respMutation,
-						},
-					},
-				},
-			})
-			if err != nil {
-				if errors.Is(err, errExtProcSendTimeout) || !time.Now().Before(effectiveDeadline) {
-					*recordedStatus = http.StatusGatewayTimeout
-					*outcome = timeoutOutcome
-					if errors.Is(err, errExtProcSendTimeout) {
-						return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
-					}
-				} else if reqCtx.Err() != nil {
-					*recordedStatus = 499
-					*outcome = cancelOutcome(lease)
-				} else {
-					*outcome = fiberdintegration.LeaseUpstreamFailed
-				}
-				return err
-			}
-			*outcome = fiberdintegration.LeaseOK
-			return nil
-		}
-
-		if err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
-			ModeOverride: &filterextprocv3.ProcessingMode{
-				ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
-				RequestTrailerMode:  filterextprocv3.ProcessingMode_SKIP,
-				ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
-			},
-			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
-				ResponseHeaders: &extprocv3.HeadersResponse{
-					Response: &extprocv3.CommonResponse{
-						HeaderMutation: respMutation,
-					},
-				},
-			},
-		}); err != nil {
+		eos := respHeaders.GetEndOfStream()
+		if err := sender.send(reqCtx, deadlineTimer.C, responseHeaders(lease)); err != nil {
 			if errors.Is(err, errExtProcSendTimeout) || !time.Now().Before(effectiveDeadline) {
 				*recordedStatus = http.StatusGatewayTimeout
 				*outcome = timeoutOutcome
@@ -668,6 +622,10 @@ func (s *ExtProcServer) awaitResponse(
 			return err
 		}
 
+		if eos {
+			*outcome = fiberdintegration.LeaseOK
+			return nil
+		}
 		return s.drainStreamedBodyWithChan(sender, reqCtx, lease, effectiveDeadline, deadlineTimer, recvCh, recordedStatus, outcome)
 	}
 }

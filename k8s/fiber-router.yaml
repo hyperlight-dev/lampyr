@@ -179,6 +179,7 @@ spec:
           imagePullPolicy: IfNotPresent
           args:
             - -listen=:18090
+            - -extproc-listen=unix:/var/run/lampyr-gateway/extproc.sock
             - -gateway-config=/var/run/lampyr-gateway/config.yaml
             - -gateway-certs-dir=/var/run/lampyr-gateway/certs
             - -handoff-tls-dir=/var/run/lampyr-gateway/handoff-tls

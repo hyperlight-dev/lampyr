@@ -484,6 +484,17 @@ func TestRenderConfigHandoffBackendTLSAndMixedSplitFallback(t *testing.T) {
 		bm := backends[0].(map[string]any)
 		switch name {
 		case "handoff-reuse":
+			extProc := rm["policies"].(map[string]any)["extProc"].(map[string]any)
+			modes := extProc["processingOptions"].(map[string]any)
+			if modes["requestBodyMode"] != "none" || modes["responseBodyMode"] != "fullDuplexStreamed" ||
+				modes["requestTrailerMode"] != "send" || modes["responseTrailerMode"] != "send" {
+				t.Fatalf("expected response streaming with trailers and no upload buffering: %#v", modes)
+			}
+			attrs, _ := extProc["requestAttributes"].(map[string]any)
+			if extProc["metadataContext"] != nil || attrs["id"] != `"handoff-reuse"` ||
+				attrs["tlsGen"] == nil || attrs["retryRead"] == nil {
+				t.Fatalf("route selection must be sent only with request headers: %#v", extProc)
+			}
 			if _, ok := bm["dynamic"]; !ok {
 				t.Fatalf("handoff-reuse should use dynamic extproc.fiberTarget, got %#v", bm)
 			}
@@ -738,11 +749,7 @@ func TestExtProcHandoffRegistersDNSAndVerifiesWithoutRetryPolicy(t *testing.T) {
 		}
 		routeMeta, _ := structpb.NewStruct(map[string]any{"id": "handoff-r1", "tlsGen": gen})
 		if err := stream.Send(&extprocv3.ProcessingRequest{
-			MetadataContext: &corev3.Metadata{
-				FilterMetadata: map[string]*structpb.Struct{
-					"lampyr.route": routeMeta,
-				},
-			},
+			Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 			Request: &extprocv3.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extprocv3.HttpHeaders{
 					EndOfStream: true,
@@ -1179,9 +1186,7 @@ func TestExtProcValidatesMatchedRouteTLSGenInsteadOfWallClock(t *testing.T) {
 	// agentgateway dial against a mismatched RootCertStore.
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "stale-gen-route", "tlsGen": oldTLSGen})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -1589,9 +1594,7 @@ func TestExtProcHandoffResumesParkedReuseFiberAndDefersBusyRotationEviction(t *t
 		}
 		routeMeta, _ := structpb.NewStruct(metaMap)
 		if sErr := stream.Send(&extprocv3.ProcessingRequest{
-			MetadataContext: &corev3.Metadata{
-				FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
-			},
+			Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 			Request: &extprocv3.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extprocv3.HttpHeaders{
 					EndOfStream: true,

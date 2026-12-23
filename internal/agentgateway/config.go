@@ -173,6 +173,16 @@ func (t *Table) Replace(rules []RouteRule) {
 }
 
 func (t *Table) Lookup(id string) (RouteRule, bool) {
+	rule, ok := t.lookupReadOnly(id)
+	if !ok {
+		return RouteRule{}, false
+	}
+	return cloneRouteRule(rule), true
+}
+
+// Stage and Replace publish deep copies and never edit them. Request handlers
+// can read a rule across a reload without copying its maps and splits.
+func (t *Table) lookupReadOnly(id string) (RouteRule, bool) {
 	t.mu.RLock()
 	rule, ok := t.rules[id]
 	if !ok {
@@ -181,10 +191,7 @@ func (t *Table) Lookup(id string) (RouteRule, bool) {
 		}
 	}
 	t.mu.RUnlock()
-	if !ok {
-		return RouteRule{}, false
-	}
-	return cloneRouteRule(rule), true
+	return rule, ok
 }
 
 // StableRouteID derives a deterministic, NUL-delimited content-addressed route
@@ -700,13 +707,13 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 		// 2. Direct HTTP / SSE / gRPC route: agentgateway dials the leased
 		// Home Pod Fiber port directly via extproc.fiberTarget.
-		// agentgateway evaluates metadataContext entries as CEL expressions,
-		// so rule.ID is formatted as a quoted CEL string literal.
-		routeMetaContext := map[string]any{
+		// Only the first message needs route selection. metadataContext
+		// repeats it on response headers and every streamed body chunk.
+		requestAttributes := map[string]any{
 			"id": fmt.Sprintf("%q", rule.ID),
 		}
 		if allFiberHandoff {
-			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
+			requestAttributes["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
 		}
 		routePolicies := map[string]any{
 			"transformations": map[string]any{
@@ -719,18 +726,17 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			"extProc": map[string]any{
 				"host":        opts.ExtProcAddr,
 				"failureMode": "failClosed",
+				// Stream the response alongside its headers instead of waiting
+				// for a mode override. Full duplex requires both trailer modes.
 				"processingOptions": map[string]any{
 					"requestHeaderMode":   "send",
 					"responseHeaderMode":  "send",
 					"requestBodyMode":     "none",
-					"responseBodyMode":    "none",
-					"requestTrailerMode":  "skip",
-					"responseTrailerMode": "skip",
-					"allowModeOverride":   true,
+					"responseBodyMode":    "fullDuplexStreamed",
+					"requestTrailerMode":  "send",
+					"responseTrailerMode": "send",
 				},
-				"metadataContext": map[string]any{
-					"lampyr.route": routeMetaContext,
-				},
+				"requestAttributes": requestAttributes,
 			},
 		}
 		if rule.RewriteHost != "" {
@@ -780,7 +786,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			routePolicies["buffer"] = map[string]any{"request": map[string]any{
 				"maxBytes": 0, "failureMode": "failOpen",
 			}}
-			routeMetaContext["retryRead"] = readRetryPrecondition + ` ? "1" : "0"`
+			requestAttributes["retryRead"] = readRetryPrecondition + ` ? "1" : "0"`
 			backendPolicies["extAuthz"] = readRetryPolicy(opts.ExtProcAddr, rule.Timeout)
 			backendPolicies["requestHeaderModifier"] = map[string]any{"remove": []string{"x-retry-attempt"}}
 			target = `default(extauthz.newTarget, extproc.fiberTarget)`
