@@ -129,29 +129,21 @@ func receiveExtProc(stream extprocv3.ExternalProcessor_ProcessServer, out chan<-
 	}
 }
 
-type extProcSendReq struct {
-	resp *extprocv3.ProcessingResponse
-	done chan error
-}
-
+// Process sends one frame at a time and returns on the first error or
+// timeout. Buffer the last result so Send can finish after Process returns.
 type extProcSender struct {
-	ch   chan extProcSendReq
-	stop chan struct{}
+	ch   chan *extprocv3.ProcessingResponse
+	done chan error
 }
 
 func newExtProcSender(stream extprocv3.ExternalProcessor_ProcessServer) *extProcSender {
 	s := &extProcSender{
-		ch:   make(chan extProcSendReq),
-		stop: make(chan struct{}),
+		ch:   make(chan *extprocv3.ProcessingResponse),
+		done: make(chan error, 1),
 	}
 	go func() {
-		for {
-			select {
-			case req := <-s.ch:
-				req.done <- stream.Send(req.resp)
-			case <-s.stop:
-				return
-			}
+		for resp := range s.ch {
+			s.done <- stream.Send(resp)
 		}
 	}()
 	return s
@@ -160,16 +152,15 @@ func newExtProcSender(stream extprocv3.ExternalProcessor_ProcessServer) *extProc
 var errExtProcSendTimeout = errors.New("ext_proc send timed out")
 
 func (s *extProcSender) send(reqCtx context.Context, deadlineC <-chan time.Time, resp *extprocv3.ProcessingResponse) error {
-	done := make(chan error, 1)
 	select {
-	case s.ch <- extProcSendReq{resp: resp, done: done}:
+	case s.ch <- resp:
 	case <-deadlineC:
 		return errExtProcSendTimeout
 	case <-reqCtx.Done():
 		return reqCtx.Err()
 	}
 	select {
-	case err := <-done:
+	case err := <-s.done:
 		return err
 	case <-deadlineC:
 		return errExtProcSendTimeout
@@ -405,7 +396,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	sender := newExtProcSender(stream)
-	defer close(sender.stop)
+	defer close(sender.ch)
 	deadlineTimer := time.NewTimer(max(time.Until(effectiveDeadline), 0))
 	defer deadlineTimer.Stop()
 
