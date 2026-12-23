@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -372,7 +373,7 @@ func (pool *routerPool) popWaiterLocked(slot *routerSlot, addingSeat bool) *slot
 	requireSameHome := addingSeat || slot.active > 1 || slot.flight != nil
 	for i, w := range pool.waiters {
 		if !requireSameHome || (slot.client != nil && sameHome(w.client, slot.client)) {
-			pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
+			pool.waiters = slices.Delete(pool.waiters, i, i+1)
 			return w
 		}
 	}
@@ -1192,6 +1193,7 @@ func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 			retained = append(retained, slot)
 		}
 	}
+	clear(pool.slots[len(retained):])
 	pool.slots = retained
 	pruneWatchWatermarksLocked(pool)
 	pool.syncBusyLocked()
@@ -1348,6 +1350,7 @@ func (router *Router) RetireReuseSlotsByLeaf(namespace, revision string, retire 
 			slot.retireWhenIdle = true
 			kept = append(kept, slot)
 		}
+		clear(pool.slots[len(kept):])
 		pool.slots = kept
 		if len(idleReleases) > 0 {
 			pruneWatchWatermarksLocked(pool)
@@ -1676,13 +1679,14 @@ func (router *Router) releaseAndWakeReplacement(pool *routerPool, destroyRel slo
 	pool.mu.Lock()
 	if !pool.closed && len(pool.waiters) > 0 {
 		waiter := pool.waiters[0]
+		pool.waiters[0] = nil
 		pool.waiters = pool.waiters[1:]
 		waiter.ch <- replacement
 	} else {
 		replacement.active = 0
 		for index, slot := range pool.slots {
 			if slot == replacement {
-				pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+				pool.slots = slices.Delete(pool.slots, index, index+1)
 				break
 			}
 		}
@@ -1732,7 +1736,7 @@ func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 						}
 						pool.slots[idx] = replacement
 					} else {
-						pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+						pool.slots = slices.Delete(pool.slots, idx, idx+1)
 					}
 					break
 				}
@@ -1908,7 +1912,7 @@ func (router *Router) completeFlight(
 					}
 					pool.slots[idx] = replacement
 				} else {
-					pool.slots = append(pool.slots[:idx], pool.slots[idx+1:]...)
+					pool.slots = slices.Delete(pool.slots, idx, idx+1)
 				}
 				break
 			}
@@ -2032,6 +2036,7 @@ selectSlot:
 		pool.slotTarget = slotTarget
 		for !pool.closed && len(pool.waiters) > 0 && len(pool.slots) < grant.MaxFibers {
 			head := pool.waiters[0]
+			pool.waiters[0] = nil
 			pool.waiters = pool.waiters[1:]
 			grown := &routerSlot{
 				session: fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1)),
@@ -2160,7 +2165,7 @@ selectSlot:
 			pool.mu.Lock()
 			for i, w := range pool.waiters {
 				if w == waiter {
-					pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
+					pool.waiters = slices.Delete(pool.waiters, i, i+1)
 					break
 				}
 			}
@@ -2278,7 +2283,7 @@ selectSlot:
 						}
 						pool.slots[index] = replacement
 					} else {
-						pool.slots = append(pool.slots[:index], pool.slots[index+1:]...)
+						pool.slots = slices.Delete(pool.slots, index, index+1)
 					}
 					break
 				}
