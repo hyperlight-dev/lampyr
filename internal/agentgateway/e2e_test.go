@@ -1286,7 +1286,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 	t.Cleanup(func() { _ = tlsStore.Close() })
 	tlsStore.AttachRouter(router)
 
-	extProcLis, err := net.Listen("tcp", hostIP+":0")
+	extProcLis, err := net.Listen("unix", filepath.Join(cfgDir, "extproc.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1366,7 +1366,7 @@ func TestAgentgatewayHandoffEndToEnd(t *testing.T) {
 			ReadinessAddr:   fmt.Sprintf("0.0.0.0:%d", readyPort),
 			HTTPPort:        httpPort,
 			InternalPort:    internalPort,
-			ExtProcAddr:     extProcLis.Addr().String(),
+			ExtProcAddr:     "unix:" + extProcLis.Addr().String(),
 			WebSocketAddr:   wsLis.Addr().String(),
 			RouterProbeAddr: probeLis.Addr().String(),
 			Handoff:         &hcfg,

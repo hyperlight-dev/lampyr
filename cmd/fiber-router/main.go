@@ -115,7 +115,7 @@ func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
 	fs.StringVar(&cfg.gatewayDefaultKey, "gateway-default-key", "", "optional default HTTPS private key file")
 	fs.StringVar(&cfg.gatewayReadinessURL, "gateway-readiness-url", "http://127.0.0.1:15021/healthz/ready", "agentgateway readiness URL")
 	fs.StringVar(&cfg.gatewayProbeURL, "gateway-probe-url", "http://127.0.0.1:8090", "agentgateway internal listener URL for config generation probes")
-	fs.StringVar(&cfg.extProcListen, "extproc-listen", "127.0.0.1:18080", "local gRPC ext_proc listen address for agentgateway")
+	fs.StringVar(&cfg.extProcListen, "extproc-listen", "127.0.0.1:18080", "local gRPC ext_proc address for agentgateway (host:port or unix:/path)")
 	fs.StringVar(&cfg.wsListen, "ws-listen", "127.0.0.1:18081", "local WebSocket tunnel listen address for agentgateway")
 	fs.StringVar(&cfg.sharedHomes, "shared-homes", fiberdintegration.DefaultSharedHome, "comma-separated server names of the shared Homes whose warm grants to follow; empty follows none")
 	if err := fs.Parse(args); err != nil {
@@ -136,6 +136,38 @@ func parseFlagsTo(args []string, output io.Writer) (routerFlags, error) {
 		cfg.routes = "/var/lib/lampyr/routes"
 	}
 	return cfg, nil
+}
+
+func listenExtProc(addr string) (net.Listener, error) {
+	path, unix := strings.CutPrefix(addr, "unix:")
+	if !unix {
+		return net.Listen("tcp", addr)
+	}
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("ext_proc socket path must be absolute")
+	}
+	// The Pod's private emptyDir survives a router container restart.
+	// Reclaim only a socket left behind by an unclean shutdown.
+	ln, err := net.Listen("unix", path)
+	if !errors.Is(err, syscall.EADDRINUSE) {
+		return ln, err
+	}
+	info, statErr := os.Lstat(path)
+	if statErr != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil, err
+	}
+	conn, dialErr := net.DialTimeout("unix", path, time.Second)
+	if dialErr == nil {
+		conn.Close()
+		return nil, err
+	}
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+		return nil, dialErr
+	}
+	if err := os.Remove(path); err != nil {
+		return nil, err
+	}
+	return net.Listen("unix", path)
 }
 
 func flagExitCode(err error) int {
@@ -239,7 +271,7 @@ func main() {
 	if cfg.gatewayConfig != "" {
 		router.SetReady(false)
 		table := agentgateway.NewTable()
-		extLis, err := net.Listen("tcp", cfg.extProcListen)
+		extLis, err := listenExtProc(cfg.extProcListen)
 		if err != nil {
 			router.Close()
 			log.Fatalf("ext_proc listener: %v", err)
