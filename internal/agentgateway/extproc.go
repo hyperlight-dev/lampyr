@@ -16,7 +16,6 @@ import (
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -500,18 +499,18 @@ func cloneHeaders(kind string, ms int64) []*corev3.HeaderValueOption {
 
 // The common warm reply contains no request data. Keep this protobuf
 // immutable: gRPC can still be marshaling it after Send returns.
-var warmResponseHeaders = newResponseHeaders("ATTACH", 0, false)
+var warmResponseHeaders = newResponseHeaders("ATTACH", 0)
 
-func responseHeaders(lease *fiberdintegration.Lease, endOfStream bool) *extprocv3.ProcessingResponse {
+func responseHeaders(lease *fiberdintegration.Lease) *extprocv3.ProcessingResponse {
 	kind, ms := lease.CloneResult()
-	if kind == "ATTACH" && ms == 0 && !endOfStream {
+	if kind == "ATTACH" && ms == 0 {
 		return warmResponseHeaders
 	}
-	return newResponseHeaders(kind, ms, endOfStream)
+	return newResponseHeaders(kind, ms)
 }
 
-func newResponseHeaders(kind string, ms int64, endOfStream bool) *extprocv3.ProcessingResponse {
-	resp := &extprocv3.ProcessingResponse{
+func newResponseHeaders(kind string, ms int64) *extprocv3.ProcessingResponse {
+	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 			ResponseHeaders: &extprocv3.HeadersResponse{
 				Response: &extprocv3.CommonResponse{
@@ -520,14 +519,6 @@ func newResponseHeaders(kind string, ms int64, endOfStream bool) *extprocv3.Proc
 			},
 		},
 	}
-	if !endOfStream {
-		resp.ModeOverride = &filterextprocv3.ProcessingMode{
-			ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
-			RequestTrailerMode:  filterextprocv3.ProcessingMode_SEND,
-			ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
-		}
-	}
-	return resp
 }
 
 func (s *ExtProcServer) awaitResponse(
@@ -615,7 +606,7 @@ func (s *ExtProcServer) awaitResponse(
 
 		*recordedStatus = status
 		eos := respHeaders.GetEndOfStream()
-		if err := sender.send(reqCtx, deadlineTimer.C, responseHeaders(lease, eos)); err != nil {
+		if err := sender.send(reqCtx, deadlineTimer.C, responseHeaders(lease)); err != nil {
 			if errors.Is(err, errExtProcSendTimeout) || !time.Now().Before(effectiveDeadline) {
 				*recordedStatus = http.StatusGatewayTimeout
 				*outcome = timeoutOutcome

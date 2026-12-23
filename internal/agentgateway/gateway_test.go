@@ -22,7 +22,6 @@ import (
 
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/gorilla/websocket"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
@@ -228,11 +227,8 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 	if !sawCloneHeader {
 		t.Fatalf("missing x-fiberd-clone response header in %+v", respResp)
 	}
-	mode := respResp.GetModeOverride()
-	if mode.GetResponseBodyMode() != filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED ||
-		mode.GetRequestTrailerMode() != filterextprocv3.ProcessingMode_SEND ||
-		mode.GetResponseTrailerMode() != filterextprocv3.ProcessingMode_SEND {
-		t.Fatalf("full-duplex streaming requires SEND for both trailer directions: %v", mode)
+	if mode := respResp.GetModeOverride(); mode != nil {
+		t.Fatalf("response headers renegotiated streaming: %v", mode)
 	}
 
 	// ResponseHeaders and a non-final gRPC body chunk must keep the lease
@@ -1249,25 +1245,22 @@ func (b *blockingSendServerStream) Send(resp *extprocv3.ProcessingResponse) erro
 	return nil
 }
 
-func TestExtProcResponseHeadersPreserveAcquisitionAndStreamMode(t *testing.T) {
+func TestExtProcResponseHeadersPreserveAcquisition(t *testing.T) {
 	for _, tc := range []struct {
 		kind string
 		ms   int64
-		eos  bool
 	}{
-		{"ATTACH", 0, false},
-		{"ATTACH", 0, true},
-		{"ATTACH", 7, false},
-		{"RESUME", 0, false},
+		{"ATTACH", 0},
+		{"ATTACH", 7},
+		{"RESUME", 0},
 	} {
 		lease := &fiberdintegration.Lease{CloneKind: tc.kind, CloneMS: tc.ms}
-		resp := responseHeaders(lease, tc.eos)
+		resp := responseHeaders(lease)
 		values := make(map[string]string)
 		for _, h := range resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
 			values[h.Header.Key] = headerVal(h.Header)
 		}
-		if values["x-fiberd-clone"] != tc.kind || values["x-fiberd-clone-ms"] != fmt.Sprint(tc.ms) ||
-			(resp.GetModeOverride() == nil) != tc.eos {
+		if values["x-fiberd-clone"] != tc.kind || values["x-fiberd-clone-ms"] != fmt.Sprint(tc.ms) {
 			t.Fatalf("wrong response for %+v: %v", tc, resp)
 		}
 	}

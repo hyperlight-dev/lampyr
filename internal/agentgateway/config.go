@@ -726,14 +726,15 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			"extProc": map[string]any{
 				"host":        opts.ExtProcAddr,
 				"failureMode": "failClosed",
+				// Stream the response alongside its headers instead of waiting
+				// for a mode override. Full duplex requires both trailer modes.
 				"processingOptions": map[string]any{
 					"requestHeaderMode":   "send",
 					"responseHeaderMode":  "send",
 					"requestBodyMode":     "none",
-					"responseBodyMode":    "none",
-					"requestTrailerMode":  "skip",
-					"responseTrailerMode": "skip",
-					"allowModeOverride":   true,
+					"responseBodyMode":    "fullDuplexStreamed",
+					"requestTrailerMode":  "send",
+					"responseTrailerMode": "send",
 				},
 				"requestAttributes": requestAttributes,
 			},

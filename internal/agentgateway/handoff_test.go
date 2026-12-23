@@ -485,6 +485,11 @@ func TestRenderConfigHandoffBackendTLSAndMixedSplitFallback(t *testing.T) {
 		switch name {
 		case "handoff-reuse":
 			extProc := rm["policies"].(map[string]any)["extProc"].(map[string]any)
+			modes := extProc["processingOptions"].(map[string]any)
+			if modes["requestBodyMode"] != "none" || modes["responseBodyMode"] != "fullDuplexStreamed" ||
+				modes["requestTrailerMode"] != "send" || modes["responseTrailerMode"] != "send" {
+				t.Fatalf("expected response streaming with trailers and no upload buffering: %#v", modes)
+			}
 			attrs, _ := extProc["requestAttributes"].(map[string]any)
 			if extProc["metadataContext"] != nil || attrs["id"] != `"handoff-reuse"` ||
 				attrs["tlsGen"] == nil || attrs["retryRead"] == nil {
