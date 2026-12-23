@@ -420,6 +420,20 @@ fn execution_policy_is_validated_without_starting_a_virtual_machine() {
     project::initialize(&service, Some("example"), "python").unwrap();
     let path = service.join("lampyr.yaml");
     let source = std::fs::read_to_string(&path).unwrap();
+    let default = Project::load(&service)
+        .unwrap()
+        .effective_execution()
+        .unwrap();
+    assert_eq!(default.mode, "reuse");
+    assert_eq!(default.idle_timeout, "30s");
+    assert_eq!(default.idle_action, "release");
+    std::fs::write(&path, format!("{source}\nexecution:\n  idleTimeout: 2s\n")).unwrap();
+    let custom = Project::load(&service)
+        .unwrap()
+        .effective_execution()
+        .unwrap();
+    assert_eq!(custom.mode, "reuse");
+    assert_eq!(custom.idle_timeout, "2s");
     for invalid in [
         "mode: reuse\n  idleTimeout: 0s",
         "mode: reuse\n  idleTimeout: 1day",

@@ -53,12 +53,12 @@ type ExecutionPolicy struct {
 }
 
 func (m Manifest) EffectiveExecution() (ExecutionPolicy, error) {
-	policy := ExecutionPolicy{Mode: ExecutionFresh}
+	var policy ExecutionPolicy
 	if m.Execution != nil {
 		policy = *m.Execution
-		if policy.Mode == "" {
-			policy.Mode = ExecutionFresh
-		}
+	}
+	if policy.Mode == "" {
+		policy.Mode = ExecutionReuse
 	}
 	switch policy.Mode {
 	case ExecutionFresh:

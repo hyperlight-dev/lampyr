@@ -1,7 +1,7 @@
 <div align="center">
   <img src="site/src/assets/lampyr-mark.svg" alt="Lampyr firefly mark" width="96" height="96" />
   <h1>Lampyr</h1>
-  <p><strong>Serverless on Kubernetes where every request runs in its own hardware-isolated micro-VM, restored from a snapshot in milliseconds.</strong></p>
+  <p><strong>Serverless on Kubernetes with hardware-isolated micro-VMs restored from snapshots in milliseconds.</strong></p>
   <p>Lampyr is part of <a href="https://github.com/hyperlight-dev/hyperlight">Hyperlight</a>, a <a href="https://cncf.io/">Cloud Native Computing Foundation</a> sandbox project.</p>
   <p>
     <a href="docs/walkthrough.md">Walkthrough</a>
@@ -24,7 +24,9 @@ models and languages.
 
 Lampyr Services can handle HTTP, streaming, WebSocket, and event-driven
 workloads. Service instances scale to zero when idle and activate in short-lived
-microVMs when traffic arrives.
+microVMs when traffic arrives. Requests to the same Revision can share a
+microVM by default. Use [fresh-per-request execution](docs/cli/deploy.md#execution-policy)
+when each request needs its own microVM.
 
 Lampyr supports local Kind and k3d clusters and AKS, with
 templates for Node.js, Python, Go, Rust, and .NET.

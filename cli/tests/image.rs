@@ -48,6 +48,30 @@ fn artifact() -> tempfile::TempDir {
 }
 
 #[test]
+fn artifact_records_the_resolved_execution_policy() {
+    let directory = artifact();
+    let metadata = image::verify(directory.path()).unwrap();
+    let execution = metadata.project.execution.unwrap();
+    assert_eq!(execution.mode, "reuse");
+    assert_eq!(execution.idle_timeout, "30s");
+    assert_eq!(execution.idle_action, "release");
+}
+
+#[test]
+fn verification_does_not_apply_new_defaults_to_artifacts_without_a_mode() {
+    let directory = artifact();
+    let path = directory.path().join("metadata.json");
+    let mut metadata = image::verify(directory.path()).unwrap();
+    metadata.project.execution = None;
+    metadata
+        .record_runtime("cpuVendor", "GenuineIntel".into())
+        .unwrap();
+    std::fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let error = image::verify(directory.path()).err().unwrap();
+    assert!(error.to_string().contains("rebuild with ly build"));
+}
+
+#[test]
 fn verification_rejects_retired_custom_source_artifacts() {
     let directory = artifact();
     let path = directory.path().join("metadata.json");

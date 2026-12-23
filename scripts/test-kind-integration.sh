@@ -241,6 +241,10 @@ if [[ "$suite" == "full" || "$suite" == "runtime" ]]; then
     cp -a "$repo_root/docs/examples/$service" "$project/services/$service"
     rm -rf "$project/services/$service/.lampyr"
     sed -i 's/^    cpu: 250m$/    cpu: 10m/' "$project/services/$service/lampyr.yaml"
+    if [[ "$service" == hello-nodejs && "${LAMPYR_CI_RELEASE_GATES:-0}" == 1 ]]; then
+      # Release gates count one Fiber start per request.
+      printf '\nexecution:\n  mode: fresh-per-request\n' >>"$project/services/$service/lampyr.yaml"
+    fi
   done
   if [[ "${LAMPYR_CI_WORKER_WORKSPACE:-0}" == 1 ]]; then
     for service in api processor reused; do
@@ -657,7 +661,7 @@ print(fiberd_grants.router_fibers_busy(sys.argv[2], sys.argv[3]))
     sleep 0.5
   done
   if [[ "$busy" != 0 ]]; then
-    echo "fresh-per-request fibers did not return to zero for $service: $busy busy" >&2
+    echo "busy fibers did not return to zero for $service: $busy busy" >&2
     exit 1
   fi
   "$repo_root/build/ly" scale --context "$context" --max-fibers 4 "$project/services/$service"
@@ -784,6 +788,7 @@ verify_fresh_fibers() {
 
 if [[ "$runtime_mode_checks" != "reuse" ]]; then
   current_service=fresh-mode
+  printf '\nexecution:\n  mode: fresh-per-request\n' >>"$reuse_dir/lampyr.yaml"
   "$repo_root/build/ly" build "$reuse_dir"
   expose_workspace_services "$project"
   "$repo_root/build/ly" deploy --context "$context" \
@@ -798,6 +803,7 @@ if [[ "$runtime_mode_checks" != "reuse" ]]; then
   done
   cp -R "$repo_root/docs/examples/hello-python/.lampyr-adapter" "$python_dir/.lampyr-adapter"
   sed -i 's/^name: hello-python$/name: fresh-python/' "$python_dir/lampyr.yaml"
+  printf '\nexecution:\n  mode: fresh-per-request\n' >>"$python_dir/lampyr.yaml"
   cat >"$python_dir/handler.py" <<'EOF'
 import os
 import random
@@ -837,10 +843,10 @@ EOF
 fi
 
 if [[ "$runtime_mode_checks" != "fresh" ]]; then
-  sed -i 's/^name: fresh-mode$/name: reuse-mode/' "$reuse_dir/lampyr.yaml"
+  sed 's/^name: hello-nodejs$/name: reuse-mode/' \
+    "$repo_root/docs/examples/hello-nodejs/lampyr.yaml" >"$reuse_dir/lampyr.yaml"
   cat >>"$reuse_dir/lampyr.yaml" <<'EOF'
 execution:
-  mode: reuse
   idleTimeout: 2s
 EOF
   current_service=reuse-mode

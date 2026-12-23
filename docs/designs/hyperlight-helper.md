@@ -145,7 +145,7 @@ seed is checked and dropped; it never reaches the guest, the log or a park.
 
 ## Latency
 
-In fresh mode, Lampyr's default, every request clones a Fiber, so clone to
+In fresh mode, every request clones a Fiber, so clone to
 serving is what a request waits for. With the release build that time is about
 40-60 ms for Rust, 120-190 ms for Node.js and 330-440 ms for Python on a busy
 host, no slower than the old backend's `hluk snapshot run`. Python's is its

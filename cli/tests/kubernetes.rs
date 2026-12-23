@@ -149,8 +149,12 @@ fn deploy_uses_knative_service_with_snapshot_revision_metadata() {
     );
     assert_eq!(
         resource["spec"]["template"]["spec"]["containerConcurrency"],
-        1
+        0
     );
+    let annotations = &resource["spec"]["template"]["metadata"]["annotations"];
+    assert_eq!(annotations["lampyr.dev/execution-mode"], "reuse");
+    assert_eq!(annotations["lampyr.dev/idle-timeout"], "30s");
+    assert_eq!(annotations["autoscaling.knative.dev/target"], "16");
     assert_eq!(resource["spec"]["traffic"][0]["revisionName"], "demo-00001");
     assert_eq!(
         resource["metadata"]["annotations"]["lampyr.dev/events-enabled"],
@@ -199,6 +203,33 @@ fn deploy_uses_knative_service_with_snapshot_revision_metadata() {
         reuse_resource["spec"]["template"]["spec"]["containerConcurrency"],
         0
     );
+    assert_eq!(
+        reuse_resource["spec"]["template"]["metadata"]["annotations"]["autoscaling.knative.dev/target"],
+        "16"
+    );
+    let mut fresh_meta = metadata.clone();
+    fresh_meta.project.execution = Some(lampyr_cli::project::Execution {
+        mode: "fresh-per-request".into(),
+        ..Default::default()
+    });
+    let fresh = deploy::resources(
+        &fresh_meta,
+        &format!("sha256:{}", "ef".repeat(32)),
+        &image,
+        "demo-00001",
+        &routing::traffic("", "demo-00001").unwrap(),
+        true,
+    )
+    .unwrap();
+    let template = &fresh["spec"]["template"];
+    let annotations = &template["metadata"]["annotations"];
+    assert_eq!(template["spec"]["containerConcurrency"], 1);
+    assert_eq!(
+        annotations["lampyr.dev/execution-mode"],
+        "fresh-per-request"
+    );
+    assert!(annotations.get("lampyr.dev/idle-timeout").is_none());
+    assert!(annotations.get("autoscaling.knative.dev/target").is_none());
     let internal = deploy::resources(
         &metadata,
         &format!("sha256:{}", "ef".repeat(32)),

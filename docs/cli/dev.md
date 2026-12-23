@@ -104,8 +104,10 @@ metric details and cluster setup.
 ## Edit and stop
 
 Restart `ly dev` after source or configuration changes. There is no file
-watching. Requests use a fresh Fiber by default; `execution.mode: reuse`
-keeps live state until its idle timeout. Use an external store for durable data.
+watching. Like `ly deploy`, `ly dev` defaults to reuse with a concurrency
+target of 16 at 70% utilization and a 30-second idle timeout. Requests can
+share memory. Set `execution.mode: fresh-per-request` for a separate Fiber
+per request. Use an external store for durable data.
 Custom servers must honor `LAMPYR_LISTEN_HOST` and `PORT`; see
 [`ly scaffold`](scaffold.md) for application setup and adapter upgrades.
 

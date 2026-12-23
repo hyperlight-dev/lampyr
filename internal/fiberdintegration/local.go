@@ -38,6 +38,23 @@ type LocalService struct {
 	Bindings  map[string]string       `json:"bindings"`
 }
 
+func (service LocalService) revisionRoute() (RevisionRoute, error) {
+	execution, err := (project.Manifest{Execution: &service.Execution}).EffectiveExecution()
+	if err != nil {
+		return RevisionRoute{}, err
+	}
+	route := RevisionRoute{
+		Kind: "revision", Namespace: "default", Revision: service.Name,
+		Execution: execution, Timeout: "5m", Routed: true,
+	}
+	if execution.Mode == project.ExecutionReuse {
+		// Match ly deploy's target after Knative's default utilization.
+		route.ContainerConcurrency = new(int64)
+		route.TargetConcurrency = new(16 * defaultTargetUtilization)
+	}
+	return route, route.Validate()
+}
+
 type LocalConfig struct {
 	SchemaVersion   int            `json:"schemaVersion"`
 	Binary          string         `json:"binary"`
@@ -472,7 +489,8 @@ func RunLocal(ctx context.Context, config LocalConfig) (returnErr error) {
 		if info, err := os.Stat(service.Snapshot); err != nil || !info.IsDir() {
 			return fmt.Errorf("local snapshot for %s is missing", service.Name)
 		}
-		if _, err := (project.Manifest{Execution: &service.Execution}).EffectiveExecution(); err != nil {
+		route, err := service.revisionRoute()
+		if err != nil {
 			return err
 		}
 		listener, err := net.Listen("tcp4", net.JoinHostPort(bindingHost, "0"))
@@ -484,13 +502,6 @@ func RunLocal(ctx context.Context, config LocalConfig) (returnErr error) {
 		tokens[service.Name] = "/_lampyr/" + token
 		endpoints[service.Name] = "http://" + listener.Addr().String() + tokens[service.Name]
 		homes[service.Name] = &localHome{binary: config.Binary, service: service, bindings: endpoints, fibers: map[string]*localFiber{}, hostIP: bindingHost}
-		route := RevisionRoute{
-			Kind: "revision", Namespace: "default", Revision: service.Name,
-			Execution: service.Execution, Timeout: "5m", Routed: true,
-		}
-		if err := route.Validate(); err != nil {
-			return err
-		}
 		data, err := json.Marshal(route)
 		if err != nil {
 			return err

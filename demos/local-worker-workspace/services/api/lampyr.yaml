@@ -1,6 +1,8 @@
 apiVersion: lampyr.dev/v1alpha1
 kind: Project
 name: worker-api
+execution:
+  mode: fresh-per-request
 runtime: nodejs
 application:
   type: standalone

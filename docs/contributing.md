@@ -315,7 +315,8 @@ come from fiber-router's `lampyr_router_fibers_busy`; Fiber starts and fiberd's
 epoch come from fiberd's audit spool, since a grant Pod reports its status only
 to fiber-router.
 
-For dedicated stress runs against an installed service, use
+For dedicated stress runs against a service deployed with
+`execution.mode: fresh-per-request`, use
 `just release-reliability-gate SERVICE URL` (10,000 requests at concurrency 16)
 and `just release-disruption-gate SERVICE URL` (the same disruption scenarios
 with a stricter 5-second placement deadline). The CI smoke gates do not replace

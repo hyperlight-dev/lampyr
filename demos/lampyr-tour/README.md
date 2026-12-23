@@ -241,7 +241,7 @@ burst's two-minute requests, as 30 s.
 ## 4. Build an app with Lampyr
 
 The playground takes a snippet and asks the runner to run it through a binding. The runner has no sandbox of its own:
-each run is a fresh micro-VM (by default; reuse mode keeps Fibers between requests).
+its `lampyr.yaml` sets `execution.mode: fresh-per-request` so each run gets a fresh micro-VM.
 
 ```text
 you ──▶ playground ──(binding: runner)──▶ runner

@@ -274,7 +274,8 @@ pub fn resources(
         ),
         ("autoscaling.knative.dev/max-scale".into(), "100".into()),
     ]);
-    if !execution.idle_timeout.is_empty() {
+    if execution.mode == "reuse" {
+        annotations.insert("autoscaling.knative.dev/target".into(), "16".into());
         annotations.insert(
             "lampyr.dev/idle-timeout".into(),
             execution.idle_timeout.into(),
