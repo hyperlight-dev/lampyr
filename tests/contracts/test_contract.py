@@ -957,6 +957,9 @@ class Contract(unittest.TestCase):
                 handler = source[start:source.index("\nEOF", start)]
                 with generated(runtime) as (directory, binary, extension):
                     (directory / handler_name(extension)).write_text(handler)
+                    if VM:
+                        with (directory / "lampyr.yaml").open("a") as manifest:
+                            manifest.write("\nexecution:\n  mode: fresh-per-request\n")
                     with serving(directory, binary, extension) as port:
                         first = json.loads(call(port, "/test")[2])
                         second = json.loads(call(port, "/test")[2])
