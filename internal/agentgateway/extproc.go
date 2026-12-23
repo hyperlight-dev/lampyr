@@ -61,6 +61,16 @@ func headerOption(key, value string) *corev3.HeaderValueOption {
 
 const extProcAttributes = "envoy.filters.http.ext_proc"
 
+// Shared by immutable gRPC messages. Only agentgateway may set the attempt
+// number on routes with a retry policy.
+var routeHeaders = []string{
+	"knative-serving-namespace",
+	"knative-serving-revision",
+	"k-original-host",
+	"x-lampyr-route-id",
+}
+var retryRouteHeaders = slices.Concat(routeHeaders, []string{"x-retry-attempt"})
+
 func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
 	setHeaders := []*corev3.HeaderValueOption{
 		headerOption("content-type", "text/plain; charset=utf-8"),
@@ -217,7 +227,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	attrs := first.GetAttributes()[extProcAttributes].GetFields()
 	retryPolicy := attrs["retryRead"].GetStringValue()
 	retryRead := retryPolicy == "1" && reqHeaders.GetEndOfStream()
-	inTrace := propagation.MapCarrier{}
+	propagator := otel.GetTextMapPropagator()
+	traceHeaders := propagation.MapCarrier{}
 	if hm := reqHeaders.GetHeaders(); hm != nil {
 		for _, hv := range hm.Headers {
 			k := strings.ToLower(hv.Key)
@@ -237,7 +248,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 					retryRead = false
 				}
 				if !strings.HasPrefix(k, ":") {
-					inTrace[k] = v
+					traceHeaders[k] = v
 				}
 			}
 		}
@@ -249,7 +260,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	if path == "" {
 		path = "/"
 	}
-	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
+	traceCtx := propagator.Extract(reqCtx, traceHeaders)
+	clear(traceHeaders)
 
 	routeID := attrs["id"].GetStringValue()
 	matchedTLSGen := attrs["tlsGen"].GetStringValue()
@@ -442,24 +454,17 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 			headerOption("x-forwarded-host", origHost),
 		)
 	}
-	outTrace := propagation.MapCarrier{}
-	otel.GetTextMapPropagator().Inject(lease.Context(), outTrace)
-	for _, k := range sortedHeaderKeys(outTrace) {
-		setReq = append(setReq, headerOption(k, outTrace[k]))
+	propagator.Inject(lease.Context(), traceHeaders)
+	for _, k := range sortedHeaderKeys(traceHeaders) {
+		setReq = append(setReq, headerOption(k, traceHeaders[k]))
 	}
 
 	reqMutation := &extprocv3.HeaderMutation{
-		RemoveHeaders: []string{
-			"knative-serving-namespace",
-			"knative-serving-revision",
-			"k-original-host",
-			"x-lampyr-route-id",
-		},
-		SetHeaders: setReq,
+		RemoveHeaders: routeHeaders,
+		SetHeaders:    setReq,
 	}
 	if retryPolicy != "" {
-		// Only agentgateway may set the attempt number, after ext_proc.
-		reqMutation.RemoveHeaders = append(reqMutation.RemoveHeaders, "x-retry-attempt")
+		reqMutation.RemoveHeaders = retryRouteHeaders
 		reqMutation.SetHeaders = slices.DeleteFunc(setReq, func(h *corev3.HeaderValueOption) bool {
 			return h.Header.Key == "x-retry-attempt"
 		})

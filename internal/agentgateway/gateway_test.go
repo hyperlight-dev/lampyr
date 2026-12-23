@@ -771,7 +771,9 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	prevTP := otel.GetTracerProvider()
 	tp := sdktrace.NewTracerProvider()
 	otel.SetTracerProvider(tp)
-	otel.SetTextMapPropagator(propagation.TraceContext{})
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{},
+	))
 	t.Cleanup(func() {
 		otel.SetTextMapPropagator(prevProp)
 		otel.SetTracerProvider(prevTP)
@@ -935,6 +937,8 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 					{Key: ":method", RawValue: []byte("GET")},
 					{Key: ":path", RawValue: []byte("/extproc-trace")},
 					{Key: "traceparent", RawValue: []byte("00-11111111111111111111111111111111-2222222222222222-01")},
+					{Key: "baggage", RawValue: []byte("test=one")},
+					{Key: "x-client-header", RawValue: []byte("not trace metadata")},
 				}},
 			},
 		},
@@ -945,11 +949,19 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	var injectedTP string
+	var injectedTP, baggage string
 	for _, hv := range epHdrResp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
-		if hv.Header.Key == "traceparent" {
+		switch hv.Header.Key {
+		case "traceparent":
 			injectedTP = string(hv.Header.RawValue)
+		case "baggage":
+			baggage = string(hv.Header.RawValue)
+		case "x-client-header":
+			t.Fatal("trace injection replayed an unrelated request header")
 		}
+	}
+	if baggage != "test=one" {
+		t.Fatalf("injected baggage = %q", baggage)
 	}
 	if !strings.Contains(injectedTP, "11111111111111111111111111111111") || strings.HasSuffix(injectedTP, "-2222222222222222-01") {
 		t.Fatalf("ExtProc injected traceparent = %q, want same trace ID with new router span ID", injectedTP)
