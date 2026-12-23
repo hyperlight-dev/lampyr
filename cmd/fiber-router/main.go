@@ -28,9 +28,22 @@ import (
 	"github.com/hyperlight-dev/lampyr/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/experimental"
+	"google.golang.org/grpc/mem"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/rest"
 )
+
+func init() {
+	// gRPC's default pool jumps from 32 KiB to 1 MiB. Add intermediate
+	// tiers so OTLP batches and streamed responses don't clear a full MiB.
+	pool, err := mem.NewBinaryTieredBufferPool(8, 12, 14, 15, 16, 17, 18, 19, 20)
+	if err != nil {
+		panic(err)
+	}
+	// The protobuf codec uses the process default, not per-connection pools.
+	experimental.SetDefaultBufferPool(pool)
+}
 
 // fiberd-k8s-controller's issuer, and where k8s/fiber-router.yaml mounts
 // the router's client certificate, whose key every grant is bound to, and
@@ -295,6 +308,8 @@ func main() {
 
 		agwReqCtx, cancelAgwRequests := context.WithCancel(context.Background())
 		grpcServer := grpc.NewServer(
+			// gRPC snapshots its server defaults before main.init runs.
+			experimental.BufferPool(mem.DefaultBufferPool()),
 			grpc.NumStreamWorkers(uint32(max(runtime.GOMAXPROCS(0)*4, 32))),
 			grpc.MaxConcurrentStreams(4096),
 			grpc.InitialWindowSize(1<<20),
