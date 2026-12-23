@@ -295,6 +295,21 @@ func websocketOutcome(recorder *statusRecorder, revision context.Context) string
 	}
 }
 
+// Bind once per pool, not per request. Removing a Revision detaches its
+// pool before any later observation can write to the deleted series.
+type reusePoolGauges struct {
+	busy, idle, limit, fibers prometheus.Gauge
+}
+
+func bindReusePoolGauges(namespace, revision string) reusePoolGauges {
+	return reusePoolGauges{
+		busy:   reuseSlots.WithLabelValues(namespace, revision, "busy"),
+		idle:   reuseSlots.WithLabelValues(namespace, revision, "idle"),
+		limit:  reuseSlotLimit.WithLabelValues(namespace, revision),
+		fibers: fibersBusy.WithLabelValues(namespace, revision),
+	}
+}
+
 // revisionMetrics records a Revision's series only while the route they
 // were taken for still exists. A request still in flight when its Revision
 // is removed would otherwise recreate series that nothing deletes again.

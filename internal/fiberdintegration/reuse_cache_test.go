@@ -1081,6 +1081,7 @@ func TestReusePoolAcquiresQueuedCallersFIFO(t *testing.T) {
 func TestReturnHandedSlotCoversWaiterIdleAndClosedPool(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	pool := &routerPool{
+		key:       revision.Namespace + "/" + revision.Revision,
 		namespace: revision.Namespace,
 		revision:  revision.Revision,
 		idle:      time.Minute,
@@ -2629,6 +2630,7 @@ func TestCrossHomeWaiterHandoffRacedByOldHomeJoinNeverClonesAcrossHomes(t *testi
 func TestReturnHandedDeadSlotWakesRemainingWaiterWithReplacement(t *testing.T) {
 	router, client, revision := routerFixture(t, project.ExecutionReuse)
 	pool := &routerPool{
+		key:       revision.Namespace + "/" + revision.Revision,
 		namespace: revision.Namespace,
 		revision:  revision.Revision,
 		idle:      time.Minute,

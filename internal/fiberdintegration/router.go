@@ -325,6 +325,8 @@ type watchSeqKey struct {
 type routerPool struct {
 	mu                  sync.Mutex
 	namespace, revision string
+	key                 string
+	gauges              reusePoolGauges
 	revisionUID         string
 	slots               []*routerSlot
 	waiters             []*slotWaiter
@@ -343,30 +345,6 @@ func slotHasCapacity(active int, limit int64) bool {
 
 func slotCanHandoff(active int, limit int64) bool {
 	return limit == 0 || int64(active) <= limit
-}
-
-func (pool *routerPool) wouldExceedTargetLocked(target float64) bool {
-	active := 1
-	slots := 0
-	for _, slot := range pool.slots {
-		if slot.dead {
-			continue
-		}
-		active += slot.active
-		slots++
-	}
-	return slots > 0 && float64(active) > target*float64(slots)
-}
-
-func (pool *routerPool) syncBusyLocked() int {
-	busy := 0
-	for _, s := range pool.slots {
-		if s.active > 0 || s.flight != nil {
-			busy++
-		}
-	}
-	pool.busy = busy
-	return busy
 }
 
 func (pool *routerPool) popWaiterLocked(slot *routerSlot, addingSeat bool) *slotWaiter {
@@ -1196,7 +1174,6 @@ func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 	clear(pool.slots[len(retained):])
 	pool.slots = retained
 	pruneWatchWatermarksLocked(pool)
-	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	for _, waiter := range waiters {
 		close(waiter.ch)
@@ -1354,7 +1331,6 @@ func (router *Router) RetireReuseSlotsByLeaf(namespace, revision string, retire 
 		pool.slots = kept
 		if len(idleReleases) > 0 {
 			pruneWatchWatermarksLocked(pool)
-			pool.syncBusyLocked()
 		}
 	}
 	pool.mu.Unlock()
@@ -1692,7 +1668,6 @@ func (router *Router) releaseAndWakeReplacement(pool *routerPool, destroyRel slo
 		}
 		cleanup = true
 	}
-	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	if cleanup {
 		router.observeReusePool(pool)
@@ -1744,7 +1719,6 @@ func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 			destroyStale = true
 			pruneWatchWatermarksLocked(pool)
 		}
-		pool.syncBusyLocked()
 	}
 	pool.mu.Unlock()
 	if !handoffDone {
@@ -1921,7 +1895,6 @@ func (router *Router) completeFlight(
 	}
 	errSession := selected.session
 	close(fl.done)
-	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	router.observeReusePool(pool)
 	if shouldRelease {
@@ -2006,6 +1979,7 @@ func (router *Router) clone(
 	pool := router.pools[poolKey]
 	if pool == nil {
 		pool = &routerPool{
+			key:         poolKey,
 			namespace:   namespace,
 			revision:    revision,
 			revisionUID: revUID,
@@ -2046,8 +2020,16 @@ selectSlot:
 			head.ch <- grown
 		}
 		selected = nil
+		// The soft target counts all live slots, even those that cannot
+		// take this request. Include the incoming request in the average.
+		active, live := 1, 0
 		for _, slot := range pool.slots {
-			if slot.dead || !slotHasCapacity(slot.active, slotCap) {
+			if slot.dead {
+				continue
+			}
+			active += slot.active
+			live++
+			if !slotHasCapacity(slot.active, slotCap) {
 				continue
 			}
 			if (slot.active > 0 || slot.flight != nil) && !sameHome(slot.client, grant.Client) {
@@ -2061,7 +2043,7 @@ selectSlot:
 			}
 		}
 		if selected != nil {
-			wouldExceedTarget := pool.wouldExceedTargetLocked(slotTarget)
+			wouldExceedTarget := float64(active) > slotTarget*float64(live)
 			preferFreshOverRetiring := selected.retireWhenIdle && len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers
 			if !preferFreshOverRetiring && (!wouldExceedTarget || len(pool.waiters) > 0 || len(pool.slots) >= grant.MaxFibers) {
 				selected.active++
@@ -2078,14 +2060,12 @@ selectSlot:
 		}
 		maxWaiters := max(grant.MaxFibers*16, 1024)
 		if len(pool.waiters) >= maxWaiters || !time.Now().Before(deadline) {
-			pool.syncBusyLocked()
 			pool.mu.Unlock()
 			drop(grant.Client)
 			return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 		}
 		waiter := &slotWaiter{ch: make(chan *routerSlot, 1), client: grant.Client}
 		pool.waiters = append(pool.waiters, waiter)
-		pool.syncBusyLocked()
 		pool.mu.Unlock()
 
 		waitCtx, cancelWait := context.WithDeadline(request, deadline)
@@ -2290,7 +2270,6 @@ selectSlot:
 			}
 			pruneWatchWatermarksLocked(pool)
 		}
-		pool.syncBusyLocked()
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
 		if shouldRelease {
@@ -2367,7 +2346,6 @@ selectSlot:
 		}
 		fl := selected.flight
 		fl.waiting++
-		pool.syncBusyLocked()
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
 		if held {
@@ -2425,7 +2403,6 @@ selectSlot:
 		cachedFiber.Kind = consumer.Attach
 		selected.proxying++
 		seatProxying = true
-		pool.syncBusyLocked()
 		pool.mu.Unlock()
 		router.observeReusePool(pool)
 		if held {
@@ -2540,7 +2517,6 @@ selectSlot:
 			}
 			fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 			selected.flight = fl
-			pool.syncBusyLocked()
 			pool.mu.Unlock()
 			router.observeReusePool(pool)
 
@@ -2645,7 +2621,6 @@ selectSlot:
 
 	fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 	selected.flight = fl
-	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	router.observeReusePool(pool)
 	if held {
@@ -2690,71 +2665,77 @@ selectSlot:
 }
 
 func (router *Router) observeReusePool(pool *routerPool) {
-	key := pool.namespace + "/" + pool.revision
-	finalDrain := false
+	key := pool.key
+	// The common path only reads the pool directory. Hold the lock through
+	// publication so a route reload cannot delete and recreate the series.
+	router.mu.RLock()
+	if _, tracked := router.drainingPools[key][pool]; !tracked {
+		defer router.mu.RUnlock()
+		if router.generations[key] != 0 && router.pools[key] == pool {
+			router.recordPoolMetricsLocked(pool, false)
+		}
+		return
+	}
+	router.mu.RUnlock()
+
 	router.mu.Lock()
-	generation := router.generations[key]
-	if draining := router.drainingPools[key]; draining != nil {
-		if _, tracked := draining[pool]; tracked {
-			pool.mu.Lock()
-			drained := len(pool.slots) == 0
-			pool.mu.Unlock()
-			if drained {
-				delete(draining, pool)
-				if len(draining) == 0 {
-					delete(router.drainingPools, key)
-				}
-				finalDrain = true
-			}
+	defer router.mu.Unlock()
+	draining := router.drainingPools[key]
+	if _, tracked := draining[pool]; !tracked {
+		return
+	}
+	pool.mu.Lock()
+	drained := len(pool.slots) == 0
+	pool.mu.Unlock()
+	if drained {
+		delete(draining, pool)
+		if len(draining) == 0 {
+			delete(router.drainingPools, key)
 		}
 	}
-	router.mu.Unlock()
+	router.recordPoolMetricsLocked(pool, drained)
+}
 
-	metrics := revisionMetrics{router: router, key: key, generation: generation}
-	metrics.record(func() {
-		current := router.pools[key]
-		draining := router.drainingPools[key]
-		_, detached := draining[pool]
-		if current != pool && !detached && !finalDrain {
-			return
-		}
-
-		if current == pool {
-			pool.mu.Lock()
-			busySlots := pool.syncBusyLocked()
-			reuseSlots.WithLabelValues(pool.namespace, pool.revision, "busy").Set(float64(busySlots))
-			reuseSlots.WithLabelValues(pool.namespace, pool.revision, "idle").Set(float64(len(pool.slots) - busySlots))
-			reuseSlotLimit.WithLabelValues(pool.namespace, pool.revision).Set(float64(pool.limit))
-			pool.mu.Unlock()
-		}
-
-		activeFibers := 0
-		concurrent := false
-		count := func(observed *routerPool) {
-			observed.mu.Lock()
-			defer observed.mu.Unlock()
-			if observed.slotCap == 1 {
-				return
-			}
+func (router *Router) recordPoolMetricsLocked(pool *routerPool, finalDrain bool) {
+	activeFibers := 0
+	concurrent := false
+	for draining := range router.drainingPools[pool.key] {
+		draining.mu.Lock()
+		if draining.slotCap != 1 {
 			concurrent = true
-			for _, slot := range observed.slots {
+			for _, slot := range draining.slots {
 				if slot.proxying > 0 && slot.fiber.ID != "" {
 					activeFibers++
 				}
 			}
 		}
-		if current != nil {
-			count(current)
+		draining.mu.Unlock()
+	}
+	if current := router.pools[pool.key]; current != nil {
+		current.mu.Lock()
+		defer current.mu.Unlock()
+		if current.gauges.busy == nil {
+			current.gauges = bindReusePoolGauges(current.namespace, current.revision)
 		}
-		for drainingPool := range draining {
-			if drainingPool != current {
-				count(drainingPool)
+		current.busy = 0
+		for _, slot := range current.slots {
+			if slot.active > 0 || slot.flight != nil {
+				current.busy++
+			}
+			if current.slotCap != 1 && slot.proxying > 0 && slot.fiber.ID != "" {
+				activeFibers++
 			}
 		}
+		concurrent = concurrent || current.slotCap != 1
+		current.gauges.busy.Set(float64(current.busy))
+		current.gauges.idle.Set(float64(len(current.slots) - current.busy))
+		current.gauges.limit.Set(float64(current.limit))
 		if concurrent || finalDrain {
-			fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(float64(activeFibers))
+			current.gauges.fibers.Set(float64(activeFibers))
 		}
-	})
+	} else if concurrent || finalDrain {
+		fibersBusy.WithLabelValues(pool.namespace, pool.revision).Set(float64(activeFibers))
+	}
 }
 
 // resolveHeld resolves a home and holds its connection. A refresh can
