@@ -9,11 +9,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 use anyhow::{Context, Result, bail};
+use rustix::fs::{Advice, Dir, FileType, Mode, OFlags, fadvise, fdatasync, open, openat};
 use serde::Deserialize;
 
 use crate::facts;
+use crate::log::log;
 
 const SCHEMA: &str = "lampyr.dev/artifact/v1alpha2";
 
@@ -25,6 +28,7 @@ pub struct Template {
     pub command: String,
     /// The project's service bindings, binding name to Service.
     pub bindings: BTreeMap<String, String>,
+    release_cache: Once,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +54,59 @@ struct Runtime {
 }
 
 impl Template {
+    /// Unpacking warms the whole OCI layout. Wait until the first clone has
+    /// faulted in the app's working set: DONTNEED leaves mapped pages alone.
+    pub fn release_snapshot_cache(&self) {
+        self.release_cache.call_once(|| {
+            let snapshot = self.snapshot.clone();
+            if let Err(e) = std::thread::Builder::new()
+                .name("snapshot-cache".into())
+                .spawn(move || {
+                    if let Err(e) = Self::release_blobs(&snapshot) {
+                        log!("helper: could not release snapshot cache: {e:#}");
+                    }
+                })
+            {
+                log!("helper: could not start snapshot cache release: {e}");
+            }
+        });
+    }
+
+    fn release_blobs(snapshot: &Path) -> Result<()> {
+        let read = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let dir = read | OFlags::DIRECTORY;
+        let snapshot = open(snapshot, dir, Mode::empty())?;
+        let blobs = openat(snapshot, "blobs", dir, Mode::empty())?;
+        let sha256 = openat(blobs, "sha256", dir, Mode::empty())?;
+        for entry in Dir::read_from(&sha256)? {
+            let entry = entry?;
+            if entry.file_type() != FileType::RegularFile {
+                continue;
+            }
+            let file = match openat(
+                &sha256,
+                entry.file_name(),
+                read | OFlags::NONBLOCK,
+                Mode::empty(),
+            ) {
+                Ok(file) => file,
+                Err(e) => {
+                    log!("helper: could not open snapshot blob for cache release: {e}");
+                    continue;
+                }
+            };
+            // DONTNEED skips dirty pages. Finish unpack's writes off the
+            // control and Fiber threads before advising the kernel.
+            if let Err(e) = fdatasync(&file) {
+                log!("helper: could not sync snapshot blob: {e}");
+            }
+            if let Err(e) = fadvise(file, 0, None, Advice::DontNeed) {
+                log!("helper: could not release snapshot blob cache: {e}");
+            }
+        }
+        Ok(())
+    }
+
     /// Read the template in `dir`. A snapshot made by another
     /// hyperlight-unikraft commit, or on another CPU vendor, cannot be
     /// restored here, so it is refused now rather than inside a clone.
@@ -90,6 +147,7 @@ impl Template {
             snapshot,
             command: metadata.project.command,
             bindings: metadata.project.bindings,
+            release_cache: Once::new(),
         })
     }
 }
@@ -113,6 +171,25 @@ mod tests {
             "project": { "command": command },
             "runtime": { "cpuVendor": cpu, "hyperlightUnikraft": commit },
         })
+    }
+
+    #[test]
+    fn cache_release_stays_in_the_read_only_blob_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let snapshot = tempfile::tempdir().unwrap();
+        let blobs = snapshot.path().join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let layer = blobs.join("layer");
+        std::fs::write(&layer, b"snapshot").unwrap();
+        std::fs::set_permissions(&layer, std::fs::Permissions::from_mode(0o400)).unwrap();
+        symlink("missing", blobs.join("link")).unwrap();
+        Template::release_blobs(snapshot.path()).unwrap();
+        assert_eq!(std::fs::read(layer).unwrap(), b"snapshot");
+
+        let other = tempfile::tempdir().unwrap();
+        symlink(snapshot.path().join("blobs"), other.path().join("blobs")).unwrap();
+        assert!(Template::release_blobs(other.path()).is_err());
     }
 
     #[test]

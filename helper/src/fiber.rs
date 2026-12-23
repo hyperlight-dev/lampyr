@@ -41,6 +41,7 @@ use crate::log::log;
 use crate::nudge::Nudge;
 use crate::ports::{Claim, Listeners, Ports};
 use crate::restores::{Outcome, Slot as RestoreSlot, Ticket, Waited, Waker};
+use crate::template::Template;
 use crate::warm::{self, WarmPool, WarmSlot};
 
 /// Where a guest finds its incarnation.
@@ -110,7 +111,7 @@ pub enum Origin {
     /// caller's payload for the guest.
     Clone {
         snapshot: Arc<Snapshot>,
-        command: String,
+        template: Arc<Template>,
         payload: Vec<u8>,
     },
     /// A park this helper wrote.
@@ -800,6 +801,9 @@ fn run(ctl: Ctl, mut spec: Spec, ticket: Ticket, cmds: Receiver<Msg>, shared: Ar
     let last = match born {
         Ok(Some((live, endpoint, bridge, w))) => {
             if publish(&ctl, &fence, &cmds, &shared.ended, w) {
+                if let Origin::Clone { template, .. } = &spec.origin {
+                    template.release_snapshot_cache();
+                }
                 let (end, recycle_live) =
                     serve(&ctl, &fence, endpoint, live, bridge, &cmds, &shared);
                 recyclable_live = recycle_live;
@@ -986,7 +990,7 @@ fn restore(
     let (mut sandbox, claim, command, dirtied_before, recycle, warm_hit) = match &spec.origin {
         Origin::Clone {
             snapshot,
-            command,
+            template,
             payload,
         } => {
             if let Some(pool) = &spec.warm
@@ -1022,7 +1026,7 @@ fn restore(
                 (
                     slot.sandbox,
                     slot.port,
-                    Some(command.clone()),
+                    Some(template.command.clone()),
                     0,
                     Some(recycle),
                     true,
@@ -1083,7 +1087,14 @@ fn restore(
                     }),
                     _ => None,
                 };
-                (sandbox, claim, Some(command.clone()), 0, recycle, false)
+                (
+                    sandbox,
+                    claim,
+                    Some(template.command.clone()),
+                    0,
+                    recycle,
+                    false,
+                )
             }
         }
         Origin::Resume { dir } => {

@@ -312,7 +312,7 @@ fn main() -> Result<()> {
         Err(e) => (Err(e), None),
     };
     let warm = early.and_then(|metrics| {
-        let t = Template::load(&args.template_dir)?;
+        let t = Arc::new(Template::load(&args.template_dir)?);
         // A binding's traffic leaves through the Pod's network, which a
         // namespace of the helper's own has no route to.
         if args.netns && !t.bindings.is_empty() {
@@ -426,7 +426,7 @@ fn main() -> Result<()> {
             } => {
                 let origin = Origin::Clone {
                     snapshot: snapshot.clone(),
-                    command: template.command.clone(),
+                    template: template.clone(),
                     payload,
                 };
                 let probing = probe;
