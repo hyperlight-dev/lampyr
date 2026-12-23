@@ -15,8 +15,7 @@
 //! Ed25519 server certificate—and splices plaintext bytes to the guest's
 //! loopback port so no TLS private key ever enters guest RAM or snapshots.
 
-use std::collections::VecDeque;
-use std::io::{self, IoSliceMut, Read, Write};
+use std::io::{self, BufRead, IoSliceMut, Write};
 use std::mem::MaybeUninit;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -76,9 +75,6 @@ const CIPHERTEXT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Wait budget for reading the initial `'i'` packet on a handoff channel.
 const RECORD_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Maximum plaintext buffered toward the guest before pausing `read_tls`.
-const MAX_TO_GUEST_BUF: usize = 64 << 10;
 
 /// Descriptors received alongside a single control line on `fd 3`.
 pub enum CtlFds {
@@ -1064,45 +1060,6 @@ enum SpliceOutcome {
     ResetGuest,
 }
 
-#[derive(Default)]
-struct PlaintextQueue {
-    buf: VecDeque<u8>,
-}
-
-impl PlaintextQueue {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            buf: VecDeque::with_capacity(cap),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
-    fn push(&mut self, data: &[u8]) {
-        self.buf.extend(data);
-    }
-
-    fn front_slice(&self) -> &[u8] {
-        let (a, b) = self.buf.as_slices();
-        if !a.is_empty() { a } else { b }
-    }
-
-    fn consume(&mut self, n: usize) {
-        self.buf.drain(..n);
-    }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.buf.capacity()
-    }
-}
-
 /// Nonblocking full-duplex pump between a completed `ServerConnection` and
 /// the guest's loopback `TcpStream`. Avoids mutex deadlocks on bidirectional
 /// streams (SSE, WebSockets, HTTP/1.1 keep-alives), bounds post-EOF outbound
@@ -1116,15 +1073,12 @@ fn pump_tls_splice(
     fiber_wake: &OwnedFd,
     drain_timeout: Duration,
 ) -> SpliceOutcome {
-    let mut to_guest = PlaintextQueue::with_capacity(16 << 10);
-    let mut scratch = [0u8; 16 << 10];
-    let mut tls_rx_closed = false;
-    let mut client_clean_eof = false;
-    let mut client_truncated = false;
+    let mut scratch = [MaybeUninit::<u8>::uninit(); 16 << 10];
+    let mut tls_readable = true;
+    let mut guest_readable = true;
     let mut guest_write_shut = false;
     let mut guest_eof = false;
     let mut guest_hup = false;
-    let mut close_notify_queued = false;
     let mut drain_deadline: Option<(Instant, Option<usize>)> = None;
 
     loop {
@@ -1135,122 +1089,64 @@ fn pump_tls_splice(
                 SpliceOutcome::ResetGuest
             };
         }
-        let mut progressed = false;
-        let client_done = client_clean_eof || client_truncated;
-        let mut rustls_plaintext_drained = client_done;
-
-        // 1. Drain any decrypted plaintext already in rustls into `to_guest`.
-        while !client_clean_eof && !client_truncated && to_guest.len() < MAX_TO_GUEST_BUF {
-            match tls_conn.reader().read(&mut scratch) {
-                Ok(0) => {
-                    client_clean_eof = true;
-                    rustls_plaintext_drained = true;
-                    progressed = true;
-                    break;
-                }
-                Ok(n) => {
-                    to_guest.push(&scratch[..n]);
-                    progressed = true;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    rustls_plaintext_drained = true;
-                    if tls_rx_closed {
-                        client_truncated = true;
-                        progressed = true;
+        // rustls stops wanting reads while it holds plaintext or has seen
+        // close_notify. A TCP EOF here would truncate the guest's upload.
+        if tls_readable && tls_conn.wants_read() {
+            match tls_conn.read_tls(tls_sock) {
+                Ok(0) => return SpliceOutcome::ResetGuest,
+                Ok(_) => {
+                    if tls_conn.process_new_packets().is_err() {
+                        flush_tls_alert(tls_sock, tls_conn);
+                        return SpliceOutcome::ResetGuest;
                     }
-                    break;
                 }
-                Err(_) => {
-                    client_truncated = true;
-                    rustls_plaintext_drained = true;
-                    progressed = true;
-                    break;
-                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return SpliceOutcome::ResetGuest,
             }
         }
 
-        // 2. Write buffered plaintext toward `guest_sock`.
-        while !to_guest.is_empty() {
-            match guest_sock.write(to_guest.front_slice()) {
-                Ok(0) => return SpliceOutcome::Clean,
-                Ok(n) => {
-                    to_guest.consume(n);
-                    progressed = true;
+        // Leave unwritten bytes in rustls until the guest is writable.
+        // The final handshake read may already have supplied the first chunk.
+        while !guest_write_shut && !tls_conn.wants_read() {
+            let mut reader = tls_conn.reader();
+            let chunk = match reader.fill_buf() {
+                Ok([]) => {
+                    let _ = guest_sock.shutdown(Shutdown::Write);
+                    guest_write_shut = true;
+                    break;
                 }
+                Ok(chunk) => chunk,
+                Err(_) => return SpliceOutcome::ResetGuest,
+            };
+            match guest_sock.write(chunk) {
+                Ok(0) => return SpliceOutcome::Clean,
+                Ok(n) => reader.consume(n),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return SpliceOutcome::Clean,
             }
         }
-        if to_guest.is_empty() {
-            if client_truncated {
-                // Unclean client disconnect without TLS `close_notify`: reset
-                // the guest socket rather than sending a graceful TCP FIN so
-                // EOF-delimited uploads never appear complete.
-                return SpliceOutcome::ResetGuest;
-            }
-            if client_clean_eof && !guest_write_shut {
-                let _ = guest_sock.shutdown(Shutdown::Write);
-                guest_write_shut = true;
-                progressed = true;
-            }
-        }
 
-        // 3. Flush encrypted TLS records toward `tls_sock`.
-        while tls_conn.wants_write() {
-            match tls_conn.write_tls(tls_sock) {
-                Ok(0) => {
-                    return if guest_write_shut || guest_eof || guest_hup {
-                        SpliceOutcome::Clean
-                    } else {
-                        SpliceOutcome::ResetGuest
-                    };
-                }
-                Ok(_) => {
-                    progressed = true;
-                    drain_deadline = None;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    return if guest_write_shut || guest_eof || guest_hup {
-                        SpliceOutcome::Clean
-                    } else {
-                        SpliceOutcome::ResetGuest
-                    };
-                }
-            }
-        }
-
-        // 4. Read plaintext response bytes from `guest_sock` when `tls_conn`
-        //    is not backpressured on outbound writes.
-        while !guest_eof && !tls_conn.wants_write() {
-            match guest_sock.read(&mut scratch) {
-                Ok(0) => {
+        if guest_readable && !guest_eof && !tls_conn.wants_write() {
+            match recv(&*guest_sock, &mut scratch[..], RecvFlags::empty()) {
+                Ok((_, 0)) => {
                     guest_eof = true;
-                    progressed = true;
-                    break;
+                    tls_conn.send_close_notify();
                 }
-                Ok(n) => {
-                    if tls_conn.writer().write_all(&scratch[..n]).is_err() {
+                Ok(((bytes, _), _)) => {
+                    if tls_conn.writer().write_all(bytes).is_err() {
                         return SpliceOutcome::Clean;
                     }
-                    progressed = true;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(rustix::io::Errno::AGAIN) => {}
+                Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => {
                     // Guest reset or errored: abort without sending TLS
                     // `close_notify` so the caller sees truncation.
                     return SpliceOutcome::Clean;
                 }
             }
-        }
-
-        if guest_eof && !close_notify_queued {
-            tls_conn.send_close_notify();
-            close_notify_queued = true;
-            progressed = true;
         }
 
         // Flush any newly queued ciphertext / close_notify immediately.
@@ -1264,7 +1160,6 @@ fn pump_tls_splice(
                     };
                 }
                 Ok(_) => {
-                    progressed = true;
                     drain_deadline = None;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -1304,42 +1199,8 @@ fn pump_tls_splice(
             drain_deadline = None;
         }
 
-        // 5. Read inbound TLS records only when rustls's plaintext buffer is
-        //    empty and `to_guest` has room, so rustls's internal buffer never
-        //    overflows and half-closed uploads are drained completely.
-        let can_read_tls = !client_clean_eof
-            && !client_truncated
-            && !tls_rx_closed
-            && rustls_plaintext_drained
-            && to_guest.len() < MAX_TO_GUEST_BUF;
-        if can_read_tls {
-            match tls_conn.read_tls(tls_sock) {
-                Ok(0) => {
-                    tls_rx_closed = true;
-                    progressed = true;
-                }
-                Ok(_) => {
-                    if tls_conn.process_new_packets().is_err() {
-                        flush_tls_alert(tls_sock, tls_conn);
-                        return SpliceOutcome::ResetGuest;
-                    }
-                    progressed = true;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    tls_rx_closed = true;
-                    progressed = true;
-                }
-            }
-        }
-
-        if progressed {
-            continue;
-        }
-
         let mut tls_events = PollFlags::empty();
-        if can_read_tls {
+        if tls_conn.wants_read() {
             tls_events |= PollFlags::IN;
         }
         if tls_conn.wants_write() {
@@ -1354,7 +1215,7 @@ fn pump_tls_splice(
             // backpressure pauses `PollFlags::IN` reads from `guest_sock`.
             guest_events |= PollFlags::RDHUP;
         }
-        if !to_guest.is_empty() {
+        if !guest_write_shut && !tls_conn.wants_read() {
             guest_events |= PollFlags::OUT;
         }
         if tls_events.is_empty() && (guest_events - PollFlags::RDHUP).is_empty() {
@@ -1383,47 +1244,51 @@ fn pump_tls_splice(
         };
         let timeout_ref = poll_timeout.as_ref();
 
-        let (wake_revents, guest_revents) = match (tls_events.is_empty(), guest_events.is_empty()) {
-            (true, true) => return SpliceOutcome::Clean,
-            (false, true) => {
-                let mut fds = [
-                    PollFd::new(&*tls_sock, tls_events),
-                    PollFd::new(fiber_wake, PollFlags::IN),
-                ];
-                match poll(&mut fds, timeout_ref) {
-                    Ok(0) => continue,
-                    Ok(_) => (fds[1].revents(), PollFlags::empty()),
-                    Err(e) if e == rustix::io::Errno::INTR => continue,
-                    Err(_) => return SpliceOutcome::Clean,
+        let (wake_revents, tls_revents, guest_revents) =
+            match (tls_events.is_empty(), guest_events.is_empty()) {
+                (true, true) => return SpliceOutcome::Clean,
+                (false, true) => {
+                    let mut fds = [
+                        PollFd::new(&*tls_sock, tls_events),
+                        PollFd::new(fiber_wake, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, timeout_ref) {
+                        Ok(0) => continue,
+                        Ok(_) => (fds[1].revents(), fds[0].revents(), PollFlags::empty()),
+                        Err(e) if e == rustix::io::Errno::INTR => continue,
+                        Err(_) => return SpliceOutcome::Clean,
+                    }
                 }
-            }
-            (true, false) => {
-                let mut fds = [
-                    PollFd::new(&*guest_sock, guest_events),
-                    PollFd::new(fiber_wake, PollFlags::IN),
-                ];
-                match poll(&mut fds, timeout_ref) {
-                    Ok(0) => continue,
-                    Ok(_) => (fds[1].revents(), fds[0].revents()),
-                    Err(e) if e == rustix::io::Errno::INTR => continue,
-                    Err(_) => return SpliceOutcome::Clean,
+                (true, false) => {
+                    let mut fds = [
+                        PollFd::new(&*guest_sock, guest_events),
+                        PollFd::new(fiber_wake, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, timeout_ref) {
+                        Ok(0) => continue,
+                        Ok(_) => (fds[1].revents(), PollFlags::empty(), fds[0].revents()),
+                        Err(e) if e == rustix::io::Errno::INTR => continue,
+                        Err(_) => return SpliceOutcome::Clean,
+                    }
                 }
-            }
-            (false, false) => {
-                let mut fds = [
-                    PollFd::new(&*tls_sock, tls_events),
-                    PollFd::new(&*guest_sock, guest_events),
-                    PollFd::new(fiber_wake, PollFlags::IN),
-                ];
-                match poll(&mut fds, timeout_ref) {
-                    Ok(0) => continue,
-                    Ok(_) => (fds[2].revents(), fds[1].revents()),
-                    Err(e) if e == rustix::io::Errno::INTR => continue,
-                    Err(_) => return SpliceOutcome::Clean,
+                (false, false) => {
+                    let mut fds = [
+                        PollFd::new(&*tls_sock, tls_events),
+                        PollFd::new(&*guest_sock, guest_events),
+                        PollFd::new(fiber_wake, PollFlags::IN),
+                    ];
+                    match poll(&mut fds, timeout_ref) {
+                        Ok(0) => continue,
+                        Ok(_) => (fds[2].revents(), fds[0].revents(), fds[1].revents()),
+                        Err(e) if e == rustix::io::Errno::INTR => continue,
+                        Err(_) => return SpliceOutcome::Clean,
+                    }
                 }
-            }
-        };
+            };
 
+        let readable = PollFlags::IN | PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR;
+        tls_readable = tls_revents.intersects(readable);
+        guest_readable = guest_revents.intersects(readable);
         if !guest_revents
             .intersection(PollFlags::RDHUP | PollFlags::HUP | PollFlags::ERR)
             .is_empty()
@@ -1488,7 +1353,7 @@ mod tests {
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-    use std::io::IoSlice;
+    use std::io::{IoSlice, Read};
     use std::net::{Ipv4Addr, TcpListener};
 
     const SEED_HEX: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -1909,16 +1774,15 @@ mod tests {
     fn large_upload_half_close_drains_without_truncation_and_stalled_peers_spare_splices() {
         let guest_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let guest_addr = guest_ln.local_addr().unwrap();
-        const UPLOAD_BYTES: usize = 256 * 1024;
+        const UPLOAD_BYTES: usize = 4 * 1024 * 1024;
         thread::spawn(move || {
             for mut s in guest_ln.incoming().flatten() {
                 thread::spawn(move || {
-                    // Pause briefly so `to_guest` hits `MAX_TO_GUEST_BUF` while
-                    // the client finishes uploading and half-closes.
+                    // Stall the guest long enough to backpressure the upload.
                     thread::sleep(Duration::from_millis(40));
                     let mut got = Vec::new();
                     s.read_to_end(&mut got).unwrap();
-                    let _ = s.write_all(format!("len={}", got.len()).as_bytes());
+                    let _ = s.write_all(&Sha256::digest(&got));
                 });
             }
         });
@@ -1965,7 +1829,7 @@ mod tests {
         let conn = ClientConnection::new(cfg, sni).unwrap();
         let mut tls = StreamOwned::new(conn, client_tcp);
 
-        let payload = vec![0x5au8; UPLOAD_BYTES];
+        let payload: Vec<u8> = (0..UPLOAD_BYTES).map(|i| (i % 251) as u8).collect();
         tls.write_all(&payload).unwrap();
         tls.conn.send_close_notify();
         tls.flush().unwrap();
@@ -1973,7 +1837,7 @@ mod tests {
 
         let mut reply = Vec::new();
         tls.read_to_end(&mut reply).unwrap();
-        assert_eq!(reply, format!("len={UPLOAD_BYTES}").as_bytes());
+        assert_eq!(reply, Sha256::digest(&payload).as_slice());
 
         drop(bridge);
         drop(endpoint);
@@ -2034,23 +1898,6 @@ mod tests {
             read_res.is_err(),
             "guest saw clean EOF {:?} on truncated TLS stream without close_notify",
             read_res
-        );
-    }
-
-    #[test]
-    fn plaintext_queue_bounds_capacity_under_partial_drains() {
-        let mut q = PlaintextQueue::with_capacity(16 << 10);
-        let chunk = [0x42u8; 8 << 10];
-        q.push(&chunk); // keep 8 KiB unconsumed so queue never hits empty
-        for _ in 0..128 {
-            q.push(&chunk);
-            q.consume(chunk.len());
-        }
-        assert!(
-            q.capacity() <= MAX_TO_GUEST_BUF * 2,
-            "PlaintextQueue capacity grew to {} bytes (> {}) under partial drains",
-            q.capacity(),
-            MAX_TO_GUEST_BUF * 2
         );
     }
 
