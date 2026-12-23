@@ -95,6 +95,30 @@ type extProcRecv struct {
 	err error
 }
 
+// Keep Recv off the handler so drain and deadline cancellation can interrupt
+// a stalled stream. Request EOS ends the upload, not the response.
+func receiveExtProc(stream extprocv3.ExternalProcessor_ProcessServer, out chan<- extProcRecv, stop <-chan struct{}) {
+	var streaming bool
+	for {
+		msg, err := stream.Recv()
+		final := err != nil
+		if streaming {
+			final = final || msg.GetResponseBody().GetEndOfStream() || msg.GetResponseTrailers() != nil
+		} else if headers := msg.GetResponseHeaders(); headers != nil {
+			final = final || headers.GetEndOfStream()
+			streaming = true
+		}
+		select {
+		case out <- extProcRecv{msg: msg, err: err}:
+		case <-stop:
+			return
+		}
+		if final {
+			return
+		}
+	}
+}
+
 type extProcSendReq struct {
 	resp *extprocv3.ProcessingResponse
 	done chan error
@@ -163,27 +187,22 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		reqCtx = merged
 	}
 
-	type firstMsg struct {
-		req *extprocv3.ProcessingRequest
-		err error
-	}
-	firstCh := make(chan firstMsg, 1)
-	go func() {
-		r, rErr := stream.Recv()
-		firstCh <- firstMsg{req: r, err: rErr}
-	}()
+	recvCh := make(chan extProcRecv, 1)
+	stopRecv := make(chan struct{})
+	defer close(stopRecv)
+	go receiveExtProc(stream, recvCh, stopRecv)
 	var first *extprocv3.ProcessingRequest
 	select {
 	case <-reqCtx.Done():
 		return reqCtx.Err()
-	case m := <-firstCh:
+	case m := <-recvCh:
 		if m.err != nil {
 			if errors.Is(m.err, io.EOF) {
 				return nil
 			}
 			return m.err
 		}
-		first = m.req
+		first = m.msg
 	}
 	reqHeaders := first.GetRequestHeaders()
 	if reqHeaders == nil {
@@ -473,7 +492,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		return err
 	}
 
-	return s.awaitResponse(stream, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
+	return s.awaitResponse(recvCh, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
 }
 
 func cloneHeaders(lease *fiberdintegration.Lease) []*corev3.HeaderValueOption {
@@ -485,7 +504,7 @@ func cloneHeaders(lease *fiberdintegration.Lease) []*corev3.HeaderValueOption {
 }
 
 func (s *ExtProcServer) awaitResponse(
-	stream extprocv3.ExternalProcessor_ProcessServer,
+	recvCh <-chan extProcRecv,
 	sender *extProcSender,
 	reqCtx context.Context,
 	lease *fiberdintegration.Lease,
@@ -495,23 +514,6 @@ func (s *ExtProcServer) awaitResponse(
 	recordedStatus *int,
 	outcome *fiberdintegration.LeaseOutcome,
 ) error {
-	recvCh := make(chan extProcRecv, 1)
-	stopRecv := make(chan struct{})
-	defer close(stopRecv)
-	go func() {
-		for {
-			m, rerr := stream.Recv()
-			select {
-			case recvCh <- extProcRecv{msg: m, err: rerr}:
-			case <-stopRecv:
-				return
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
-
 	timeoutOutcome := fiberdintegration.LeaseDestroySlot
 	if cachedRead && lease.AllowConcurrent {
 		timeoutOutcome = fiberdintegration.LeaseInvalidateEndpoint

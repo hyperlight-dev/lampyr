@@ -1237,6 +1237,40 @@ func (b *blockingSendServerStream) Send(resp *extprocv3.ProcessingResponse) erro
 	return nil
 }
 
+func TestExtProcReceiverStopsAtResponseEnd(t *testing.T) {
+	request := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+		RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true},
+	}}
+	headers := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+		ResponseHeaders: &extprocv3.HttpHeaders{},
+	}}
+	for name, response := range map[string][]*extprocv3.ProcessingRequest{
+		"headers": {{Request: &extprocv3.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HttpHeaders{EndOfStream: true},
+		}}},
+		"body": {headers, {Request: &extprocv3.ProcessingRequest_ResponseBody{
+			ResponseBody: &extprocv3.HttpBody{EndOfStream: true},
+		}}},
+		"trailers": {headers, {Request: &extprocv3.ProcessingRequest_ResponseTrailers{
+			ResponseTrailers: &extprocv3.HttpTrailers{},
+		}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pending := make(chan *extprocv3.ProcessingRequest, len(response)+1)
+			pending <- request
+			for _, msg := range response {
+				pending <- msg
+			}
+			close(pending)
+			out := make(chan extProcRecv, len(pending)+1)
+			receiveExtProc(&blockingSendServerStream{reqs: pending}, out, nil)
+			if len(out) != len(response)+1 {
+				t.Fatalf("received %d messages, want request and %d response frames without an extra EOF", len(out), len(response))
+			}
+		})
+	}
+}
+
 func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T) {
 	// 1. Service split exceeding rule.Timeout in WebSocketHandler must return 504 (not 502).
 	slowSvc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
