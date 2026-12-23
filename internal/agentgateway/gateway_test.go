@@ -22,6 +22,7 @@ import (
 
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/gorilla/websocket"
 	"github.com/hyperlight-dev/lampyr/internal/fiberdintegration"
@@ -173,11 +174,7 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "route-1"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{
-				"lampyr.route": routeMeta,
-			},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -230,6 +227,12 @@ func TestExtProcAcquiresEndpointAndReleasesFreshFiber(t *testing.T) {
 	}
 	if !sawCloneHeader {
 		t.Fatalf("missing x-fiberd-clone response header in %+v", respResp)
+	}
+	mode := respResp.GetModeOverride()
+	if mode.GetResponseBodyMode() != filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED ||
+		mode.GetRequestTrailerMode() != filterextprocv3.ProcessingMode_SEND ||
+		mode.GetResponseTrailerMode() != filterextprocv3.ProcessingMode_SEND {
+		t.Fatalf("full-duplex streaming requires SEND for both trailer directions: %v", mode)
 	}
 
 	// ResponseHeaders and a non-final gRPC body chunk must keep the lease
@@ -355,7 +358,7 @@ func TestExtProcMidStreamEOFDestroysSingleConcurrencyReuseSlot(t *testing.T) {
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "reuse-c1"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -505,9 +508,7 @@ func TestExtProcAndWebSocketIgnoreSpoofedKnativeRevisionHeaders(t *testing.T) {
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "public-route"})
 	if err := stream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta},
-		},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -926,7 +927,7 @@ func TestDataplaneServicePoliciesDuplexTimeoutAbortAndReusePoolSafety(t *testing
 	}
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "normal-route"})
 	if err := epStream.Send(&extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,
@@ -1321,7 +1322,7 @@ func TestExtProcBlockedSendServiceTimeoutAndAcquisitionRouteTimeout(t *testing.T
 	reqs := make(chan *extprocv3.ProcessingRequest, 4)
 	routeMeta, _ := structpb.NewStruct(map[string]any{"id": "acq-timeout"})
 	reqs <- &extprocv3.ProcessingRequest{
-		MetadataContext: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"lampyr.route": routeMeta}},
+		Attributes: map[string]*structpb.Struct{extProcAttributes: routeMeta},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{
 			RequestHeaders: &extprocv3.HttpHeaders{
 				EndOfStream: true,

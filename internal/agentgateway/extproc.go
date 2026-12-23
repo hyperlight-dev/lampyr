@@ -59,29 +59,7 @@ func headerOption(key, value string) *corev3.HeaderValueOption {
 	}
 }
 
-func extractRouteMetaString(req *extprocv3.ProcessingRequest, key string) string {
-	meta := req.GetMetadataContext()
-	if meta == nil {
-		return ""
-	}
-	ns, ok := meta.FilterMetadata["lampyr.route"]
-	if !ok || ns == nil {
-		return ""
-	}
-	field, ok := ns.Fields[key]
-	if !ok || field == nil {
-		return ""
-	}
-	return field.GetStringValue()
-}
-
-func extractRouteID(req *extprocv3.ProcessingRequest) string {
-	return extractRouteMetaString(req, "id")
-}
-
-func extractRouteTLSGen(req *extprocv3.ProcessingRequest) string {
-	return extractRouteMetaString(req, "tlsGen")
-}
+const extProcAttributes = "envoy.filters.http.ext_proc"
 
 func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
 	setHeaders := []*corev3.HeaderValueOption{
@@ -217,7 +195,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	var method, path, origHost string
-	retryPolicy := extractRouteMetaString(first, "retryRead")
+	attrs := first.GetAttributes()[extProcAttributes].GetFields()
+	retryPolicy := attrs["retryRead"].GetStringValue()
 	retryRead := retryPolicy == "1" && reqHeaders.GetEndOfStream()
 	inTrace := propagation.MapCarrier{}
 	if hm := reqHeaders.GetHeaders(); hm != nil {
@@ -253,8 +232,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
 
-	routeID := extractRouteID(first)
-	matchedTLSGen := extractRouteTLSGen(first)
+	routeID := attrs["id"].GetStringValue()
+	matchedTLSGen := attrs["tlsGen"].GetStringValue()
 	matchedTLS := s.HandoffTLS.matchedGeneration(matchedTLSGen)
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
@@ -642,7 +621,7 @@ func (s *ExtProcServer) awaitResponse(
 		if err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
 			ModeOverride: &filterextprocv3.ProcessingMode{
 				ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
-				RequestTrailerMode:  filterextprocv3.ProcessingMode_SKIP,
+				RequestTrailerMode:  filterextprocv3.ProcessingMode_SEND,
 				ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
 			},
 			Response: &extprocv3.ProcessingResponse_ResponseHeaders{

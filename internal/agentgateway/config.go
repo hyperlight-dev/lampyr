@@ -700,13 +700,13 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 
 		// 2. Direct HTTP / SSE / gRPC route: agentgateway dials the leased
 		// Home Pod Fiber port directly via extproc.fiberTarget.
-		// agentgateway evaluates metadataContext entries as CEL expressions,
-		// so rule.ID is formatted as a quoted CEL string literal.
-		routeMetaContext := map[string]any{
+		// Only the first message needs route selection. metadataContext
+		// repeats it on response headers and every streamed body chunk.
+		requestAttributes := map[string]any{
 			"id": fmt.Sprintf("%q", rule.ID),
 		}
 		if allFiberHandoff {
-			routeMetaContext["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
+			requestAttributes["tlsGen"] = fmt.Sprintf("%q", routeTLSGen)
 		}
 		routePolicies := map[string]any{
 			"transformations": map[string]any{
@@ -728,9 +728,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 					"responseTrailerMode": "skip",
 					"allowModeOverride":   true,
 				},
-				"metadataContext": map[string]any{
-					"lampyr.route": routeMetaContext,
-				},
+				"requestAttributes": requestAttributes,
 			},
 		}
 		if rule.RewriteHost != "" {
@@ -780,7 +778,7 @@ func RenderConfig(opts ConfigOptions, rules []RouteRule) ([]byte, error) {
 			routePolicies["buffer"] = map[string]any{"request": map[string]any{
 				"maxBytes": 0, "failureMode": "failOpen",
 			}}
-			routeMetaContext["retryRead"] = readRetryPrecondition + ` ? "1" : "0"`
+			requestAttributes["retryRead"] = readRetryPrecondition + ` ? "1" : "0"`
 			backendPolicies["extAuthz"] = readRetryPolicy(opts.ExtProcAddr, rule.Timeout)
 			backendPolicies["requestHeaderModifier"] = map[string]any{"remove": []string{"x-retry-attempt"}}
 			target = `default(extauthz.newTarget, extproc.fiberTarget)`
