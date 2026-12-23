@@ -95,17 +95,24 @@ certificates remain separate cluster configuration.
 
 ## Execution policy
 
-The default is a fresh fiber for each request, released when the response,
-stream, or WebSocket ends. Opt into live-fiber reuse in `lampyr.yaml`:
+`ly deploy` defaults to `reuse`. Requests to the same Revision can run
+concurrently in a Fiber and share its memory, even across users. The
+default idle timeout is 30 seconds. There is no hard per-Fiber concurrency
+limit. The Knative target is 16, or 11.2 concurrent requests per Fiber at
+the default 70% utilization.
+
+For a separate Fiber per request, set this in `lampyr.yaml`:
 
 ```yaml
 execution:
-  mode: reuse
-  idleTimeout: 30s
+  mode: fresh-per-request
 ```
 
-Reuse is scoped to an immutable service revision, not to an individual user.
-Idle fibers are released; the next request starts from the original snapshot.
+Rebuild with `ly build` if an artifact does not record its execution mode.
+Set the mode before rebuilding to retain per-request isolation.
+
+Fresh Fibers are released when the response, stream, or WebSocket ends.
+In reuse mode, `execution.idleTimeout` controls when idle Fibers are released.
 Application memory is neither durable nor guaranteed to follow a user between
 fibers. `idleAction: release` is accepted explicitly; park/resume is not supported
 and is rejected during manifest validation. Build and redeploy after changing

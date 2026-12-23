@@ -42,8 +42,10 @@ def kubectl(context, *args, namespace="default", timeout=60):
     ).strip()
 
 
-def grant(context, revision):
-    return json.loads(kubectl(context, "get", GRANTS, revision, "--output", "json"))
+def grant(context, revision, *, namespace="default"):
+    return json.loads(kubectl(
+        context, "get", GRANTS, revision, "--output", "json", namespace=namespace,
+    ))
 
 
 def grant_deployment(context, resource):

@@ -552,7 +552,7 @@ impl Project {
     pub fn effective_execution(&self) -> Result<Execution> {
         let mut execution = self.execution.clone().unwrap_or_default();
         if execution.mode.is_empty() {
-            execution.mode = "fresh-per-request".to_owned();
+            execution.mode = "reuse".to_owned();
         }
         match execution.mode.as_str() {
             "fresh-per-request" => {

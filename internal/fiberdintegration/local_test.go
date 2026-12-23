@@ -24,6 +24,24 @@ import (
 	"github.com/hyperlight-dev/lampyr/internal/project"
 )
 
+func TestLocalServiceUsesProjectConcurrencyPolicy(t *testing.T) {
+	for _, mode := range []string{"", project.ExecutionReuse, project.ExecutionFresh} {
+		service := LocalService{Name: "demo", Execution: project.ExecutionPolicy{Mode: mode}}
+		route, err := service.revisionRoute()
+		if err != nil {
+			t.Fatal(err)
+		}
+		limit, target := route.SlotConcurrency(route.Execution), route.SlotTarget(route.Execution)
+		if mode == project.ExecutionFresh {
+			if limit != 1 || target != 1 {
+				t.Fatalf("fresh: limit %d, target %g", limit, target)
+			}
+		} else if route.Execution.Mode != project.ExecutionReuse || limit != 0 || target != 11.2 {
+			t.Fatalf("mode %q: execution %q, limit %d, target %g", mode, route.Execution.Mode, limit, target)
+		}
+	}
+}
+
 func TestLocalBindingRequiresCapabilityBeforeAcquiringFiber(t *testing.T) {
 	router, client, route := routerFixture(t, project.ExecutionFresh)
 	handler := localHandler(router, route.Revision, "/_lampyr/private")

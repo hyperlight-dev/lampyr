@@ -15,7 +15,8 @@ func TestExecutionPolicyDefaultsAndValidation(t *testing.T) {
 		mode, idle string
 		err        string
 	}{
-		{"default", nil, ExecutionFresh, "", ""},
+		{"default", nil, ExecutionReuse, "30s", ""},
+		{"implicit-reuse", &ExecutionPolicy{IdleTimeout: "2s"}, ExecutionReuse, "2s", ""},
 		{"explicit-fresh", &ExecutionPolicy{Mode: ExecutionFresh}, ExecutionFresh, "", ""},
 		{"reuse-default", &ExecutionPolicy{Mode: ExecutionReuse}, ExecutionReuse, "30s", ""},
 		{"reuse-idle", &ExecutionPolicy{Mode: ExecutionReuse, IdleTimeout: "250ms"}, ExecutionReuse, "250ms", ""},

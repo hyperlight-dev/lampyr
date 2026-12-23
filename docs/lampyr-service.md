@@ -81,9 +81,10 @@ no process or address of its own, so fiberd relays that TCP endpoint to a unix
 socket the helper bridges to the guest's port: fiberd and the helper are in
 the request and response path as well as managing the fiber's lifecycle.
 
-Fresh-per-request execution is the default: the fiber ends with its request,
-stream, or WebSocket. A service can opt into reuse of live fibers until an idle
-timeout, after which they are released. Park/resume is not supported. See
+Lampyr projects reuse live Fibers by default. Concurrent requests can share
+state. Set `execution.mode: fresh-per-request` to end each Fiber with its
+request, stream, or WebSocket. Native Knative Services without an execution
+annotation still use fresh-per-request execution. See
 [`ly deploy`](cli/deploy.md#execution-policy) for the manifest policy.
 
 ## From source to request

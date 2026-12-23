@@ -53,11 +53,13 @@ pub struct Provenance {
 
 impl Metadata {
     pub fn create(
-        project: Project,
+        mut project: Project,
         source: String,
         artifacts: BTreeMap<String, String>,
         vendor: String,
     ) -> Result<Self> {
+        // A change of execution defaults must produce a distinct immutable Revision.
+        project.execution = Some(project.effective_execution()?);
         let mut metadata = Self {
             schema_version: SCHEMA.to_owned(),
             revision_id: String::new(),
@@ -156,6 +158,14 @@ pub fn verify(directory: &Path) -> Result<Metadata> {
         "unsupported artifact schema"
     );
     metadata.project.validate()?;
+    ensure!(
+        metadata
+            .project
+            .execution
+            .as_ref()
+            .is_some_and(|policy| !policy.mode.is_empty()),
+        "artifact has no recorded execution mode; rebuild with ly build"
+    );
     ensure!(
         metadata.target.os == "linux"
             && metadata.target.arch == "amd64"
