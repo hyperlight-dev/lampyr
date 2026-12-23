@@ -495,12 +495,43 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	return s.awaitResponse(recvCh, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cachedRead, &recordedStatus, &outcome)
 }
 
-func cloneHeaders(lease *fiberdintegration.Lease) []*corev3.HeaderValueOption {
-	kind, ms := lease.CloneResult()
+func cloneHeaders(kind string, ms int64) []*corev3.HeaderValueOption {
 	return []*corev3.HeaderValueOption{
 		headerOption("x-fiberd-clone-ms", strconv.FormatInt(ms, 10)),
 		headerOption("x-fiberd-clone", kind),
 	}
+}
+
+// The common warm reply contains no request data. Keep this protobuf
+// immutable: gRPC can still be marshaling it after Send returns.
+var warmResponseHeaders = newResponseHeaders("ATTACH", 0, false)
+
+func responseHeaders(lease *fiberdintegration.Lease, endOfStream bool) *extprocv3.ProcessingResponse {
+	kind, ms := lease.CloneResult()
+	if kind == "ATTACH" && ms == 0 && !endOfStream {
+		return warmResponseHeaders
+	}
+	return newResponseHeaders(kind, ms, endOfStream)
+}
+
+func newResponseHeaders(kind string, ms int64, endOfStream bool) *extprocv3.ProcessingResponse {
+	resp := &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+			ResponseHeaders: &extprocv3.HeadersResponse{
+				Response: &extprocv3.CommonResponse{
+					HeaderMutation: &extprocv3.HeaderMutation{SetHeaders: cloneHeaders(kind, ms)},
+				},
+			},
+		},
+	}
+	if !endOfStream {
+		resp.ModeOverride = &filterextprocv3.ProcessingMode{
+			ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
+			RequestTrailerMode:  filterextprocv3.ProcessingMode_SEND,
+			ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
+		}
+	}
+	return resp
 }
 
 func (s *ExtProcServer) awaitResponse(
@@ -532,7 +563,7 @@ func (s *ExtProcServer) awaitResponse(
 				http.StatusGatewayTimeout,
 				"the Revision's timeout passed before its Fiber answered\n",
 				"",
-				cloneHeaders(lease)...,
+				cloneHeaders(lease.CloneResult())...,
 			))
 			shortTimer.Stop()
 			return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
@@ -587,53 +618,8 @@ func (s *ExtProcServer) awaitResponse(
 		}
 
 		*recordedStatus = status
-		respMutation := &extprocv3.HeaderMutation{
-			SetHeaders: cloneHeaders(lease),
-		}
-
-		if respHeaders.GetEndOfStream() {
-			err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
-				Response: &extprocv3.ProcessingResponse_ResponseHeaders{
-					ResponseHeaders: &extprocv3.HeadersResponse{
-						Response: &extprocv3.CommonResponse{
-							HeaderMutation: respMutation,
-						},
-					},
-				},
-			})
-			if err != nil {
-				if errors.Is(err, errExtProcSendTimeout) || !time.Now().Before(effectiveDeadline) {
-					*recordedStatus = http.StatusGatewayTimeout
-					*outcome = timeoutOutcome
-					if errors.Is(err, errExtProcSendTimeout) {
-						return grpcstatus.Error(grpccodes.DeadlineExceeded, "revision timeout exceeded")
-					}
-				} else if reqCtx.Err() != nil {
-					*recordedStatus = 499
-					*outcome = cancelOutcome(lease)
-				} else {
-					*outcome = fiberdintegration.LeaseUpstreamFailed
-				}
-				return err
-			}
-			*outcome = fiberdintegration.LeaseOK
-			return nil
-		}
-
-		if err := sender.send(reqCtx, deadlineTimer.C, &extprocv3.ProcessingResponse{
-			ModeOverride: &filterextprocv3.ProcessingMode{
-				ResponseBodyMode:    filterextprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
-				RequestTrailerMode:  filterextprocv3.ProcessingMode_SEND,
-				ResponseTrailerMode: filterextprocv3.ProcessingMode_SEND,
-			},
-			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
-				ResponseHeaders: &extprocv3.HeadersResponse{
-					Response: &extprocv3.CommonResponse{
-						HeaderMutation: respMutation,
-					},
-				},
-			},
-		}); err != nil {
+		eos := respHeaders.GetEndOfStream()
+		if err := sender.send(reqCtx, deadlineTimer.C, responseHeaders(lease, eos)); err != nil {
 			if errors.Is(err, errExtProcSendTimeout) || !time.Now().Before(effectiveDeadline) {
 				*recordedStatus = http.StatusGatewayTimeout
 				*outcome = timeoutOutcome
@@ -649,6 +635,10 @@ func (s *ExtProcServer) awaitResponse(
 			return err
 		}
 
+		if eos {
+			*outcome = fiberdintegration.LeaseOK
+			return nil
+		}
 		return s.drainStreamedBodyWithChan(sender, reqCtx, lease, effectiveDeadline, deadlineTimer, recvCh, recordedStatus, outcome)
 	}
 }

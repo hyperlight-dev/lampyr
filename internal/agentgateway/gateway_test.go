@@ -1237,6 +1237,30 @@ func (b *blockingSendServerStream) Send(resp *extprocv3.ProcessingResponse) erro
 	return nil
 }
 
+func TestExtProcResponseHeadersPreserveAcquisitionAndStreamMode(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		ms   int64
+		eos  bool
+	}{
+		{"ATTACH", 0, false},
+		{"ATTACH", 0, true},
+		{"ATTACH", 7, false},
+		{"RESUME", 0, false},
+	} {
+		lease := &fiberdintegration.Lease{CloneKind: tc.kind, CloneMS: tc.ms}
+		resp := responseHeaders(lease, tc.eos)
+		values := make(map[string]string)
+		for _, h := range resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+			values[h.Header.Key] = headerVal(h.Header)
+		}
+		if values["x-fiberd-clone"] != tc.kind || values["x-fiberd-clone-ms"] != fmt.Sprint(tc.ms) ||
+			(resp.GetModeOverride() == nil) != tc.eos {
+			t.Fatalf("wrong response for %+v: %v", tc, resp)
+		}
+	}
+}
+
 func TestExtProcReceiverStopsAtResponseEnd(t *testing.T) {
 	request := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
 		RequestHeaders: &extprocv3.HttpHeaders{EndOfStream: true},
