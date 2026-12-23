@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	grantv1 "github.com/Azure/fiberd/api/grant/v1"
@@ -1419,6 +1420,53 @@ func TestHomeConnectionWatchDoesNotBlockGracefulStop(t *testing.T) {
 	case <-stopped:
 	case <-time.After(3 * time.Second):
 		t.Fatal("fiberd GracefulStop hung waiting on open homeConnection Watch stream")
+	}
+}
+
+type deadlineWatchClient struct {
+	FiberClient
+	duration time.Duration
+	empty    bool
+	starts   chan time.Time
+}
+
+func (c *deadlineWatchClient) Watch(ctx context.Context, onStatus func(consumer.Status)) error {
+	c.starts <- time.Now()
+	if !c.empty {
+		onStatus(consumer.Status{GrantUID: "grant-1"})
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(c.duration):
+	}
+	return status.Error(grpccodes.DeadlineExceeded, "watch deadline")
+}
+
+func TestWatchRenewsImmediatelyOnlyAfterAFullLiveCycle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		empty    bool
+		backoff  time.Duration
+	}{
+		{"server deadline", watchStreamCycle, false, 0},
+		{"just before deadline", watchStreamCycle - time.Millisecond, false, time.Millisecond},
+		{"early deadline", time.Millisecond, false, 250 * time.Millisecond},
+		{"no status", watchStreamCycle, true, 250 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := &deadlineWatchClient{duration: tc.duration, empty: tc.empty, starts: make(chan time.Time)}
+				conn := &homeConnection{FiberClient: client, grants: &CallerGrants{}}
+				conn.EnsureWatch()
+				defer conn.watchCancel()
+				start := <-client.starts
+				delay := (<-client.starts).Sub(start) - tc.duration
+				if delay != tc.backoff {
+					t.Fatalf("watch restarted after %s of backoff, want %s", delay, tc.backoff)
+				}
+			})
+		})
 	}
 }
 
