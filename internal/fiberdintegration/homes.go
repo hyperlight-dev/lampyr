@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +23,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	grantv1 "github.com/Azure/fiberd/api/grant/v1"
+	"github.com/Azure/fiberd/pkg/handoff"
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -29,6 +32,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -124,6 +128,12 @@ type CallerGrants struct {
 	// CertFile and KeyFile are the router's client certificate, and CAFile
 	// the fiberd CA that signs it, the controller's and every grant Pod's.
 	CertFile, KeyFile, CAFile string
+	// LoadClientCert optionally loads the active client certificate in a
+	// synchronized call (for example, returning the in-memory keypair
+	// already confirmed in agentgateway without racing file pruning).
+	LoadClientCert func() (tls.Certificate, error)
+	// Now overrides time.Now for bounded certificate cache expiry in tests.
+	Now func() time.Time
 	// HTTP overrides the client built from the files, for tests.
 	HTTP *http.Client
 	// Dial overrides how a home is dialled, for tests.
@@ -138,8 +148,23 @@ type CallerGrants struct {
 	draining map[*homeConnection]bool
 	client   *http.Client
 
-	tlsMu sync.Mutex
-	tls   *tls.Config
+	tlsMu                sync.Mutex
+	tls                  *tls.Config
+	certCacheMu          sync.Mutex
+	cachedClientCert     tls.Certificate
+	cachedCertExpires    time.Time
+	cachedCertErr        error
+	cachedCertErrExpires time.Time
+	certParseCount       atomic.Int64
+}
+
+const activeCertCacheTTL = time.Second
+
+func (grants *CallerGrants) now() time.Time {
+	if grants.Now != nil {
+		return grants.Now()
+	}
+	return time.Now()
 }
 
 func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string) (HomeGrant, error) {
@@ -170,7 +195,7 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 	asking := cache.asking
 	if home, failed, ok := cache.first(now); ok && (!failed || asking == nil) {
 		cache.mu.Unlock()
-		return home, nil
+		return grants.revalidateHome(ctx, cache, home)
 	}
 	cache.mu.Unlock()
 	if asking != nil {
@@ -187,10 +212,11 @@ func (grants *CallerGrants) Resolve(ctx context.Context, namespace, name string)
 		}
 	}
 	cache.mu.Lock()
-	defer cache.mu.Unlock()
 	if home, _, ok := cache.first(time.Now()); ok {
-		return home, nil
+		cache.mu.Unlock()
+		return grants.revalidateHome(ctx, cache, home)
 	}
+	defer cache.mu.Unlock()
 	// Clients are told to retry when the backoff the refusal set ends, in
 	// whole seconds rounded up, not after the whole of it again.
 	var refused *GrantsRefused
@@ -407,6 +433,7 @@ const watchStreamCycle = 2 * time.Second
 type homeConnection struct {
 	FiberClient
 	grants *CallerGrants
+	home   homeAddress
 	refs   int
 	closed bool
 
@@ -767,18 +794,95 @@ func (grants *CallerGrants) httpClient() (*http.Client, error) {
 	if grants.HTTP != nil {
 		return grants.HTTP, nil
 	}
-	config, err := grants.tlsConfig()
+	baseCfg, err := grants.tlsConfig()
 	if err != nil {
 		return nil, err
 	}
 	grants.mu.Lock()
 	defer grants.mu.Unlock()
 	if grants.client == nil {
+		// Controller /v1/caller-grants calls never touch agentgateway's
+		// backendTLS, so always present the freshest disk certificate even if
+		// agentgateway has not yet confirmed a reload.
+		certFile, keyFile := grants.CertFile, grants.KeyFile
+		issuerTLS := baseCfg.Clone()
+		issuerTLS.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			certificate, loadErr := tls.LoadX509KeyPair(certFile, keyFile)
+			if loadErr != nil {
+				return nil, fmt.Errorf("load client certificate: %w", loadErr)
+			}
+			return &certificate, nil
+		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = config
+		transport.TLSClientConfig = issuerTLS
 		grants.client = &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	}
 	return grants.client, nil
+}
+
+func (grants *CallerGrants) revalidateHome(ctx context.Context, cache *homeCache, home HomeGrant) (HomeGrant, error) {
+	conn, ok := home.Client.(*homeConnection)
+	if !ok || conn == nil || !grants.connectionLeafStale(conn) {
+		return home, nil
+	}
+	grants.mu.Lock()
+	freshClient, err := grants.connect(ctx, conn.home)
+	grants.mu.Unlock()
+	if err != nil {
+		return HomeGrant{}, err
+	}
+	cache.mu.Lock()
+	for i := range cache.homes {
+		if cache.homes[i].UID == home.UID && cache.homes[i].Client == conn {
+			cache.homes[i].Client = freshClient
+		}
+	}
+	cache.mu.Unlock()
+	home.Client = freshClient
+	return home, nil
+}
+
+func (grants *CallerGrants) loadActiveClientCert() (tls.Certificate, error) {
+	if grants.LoadClientCert != nil {
+		return grants.LoadClientCert()
+	}
+	return grants.loadDiskClientCert(true)
+}
+
+func (grants *CallerGrants) loadDiskClientCert(useCache bool) (tls.Certificate, error) {
+	if grants.CertFile == "" || grants.KeyFile == "" {
+		return tls.Certificate{}, errors.New("router client certificate files are not configured")
+	}
+	grants.certCacheMu.Lock()
+	defer grants.certCacheMu.Unlock()
+	if useCache {
+		now := grants.now()
+		if len(grants.cachedClientCert.Certificate) > 0 && now.Before(grants.cachedCertExpires) {
+			return grants.cachedClientCert, nil
+		}
+		if grants.cachedCertErr != nil && now.Before(grants.cachedCertErrExpires) {
+			return tls.Certificate{}, grants.cachedCertErr
+		}
+	}
+	cert, err := tls.LoadX509KeyPair(grants.CertFile, grants.KeyFile)
+	grants.certParseCount.Add(1)
+	if err != nil {
+		wrapped := fmt.Errorf("load client certificate: %w", err)
+		grants.cachedCertErr = wrapped
+		grants.cachedCertErrExpires = grants.now().Add(activeCertCacheTTL)
+		return tls.Certificate{}, wrapped
+	}
+	grants.cachedClientCert = cert
+	grants.cachedCertExpires = grants.now().Add(activeCertCacheTTL)
+	grants.cachedCertErr = nil
+	grants.cachedCertErrExpires = time.Time{}
+	return cert, nil
+}
+
+// ClientCertificate loads the router's current mTLS client certificate and
+// private key for handoff data-plane connections.
+func (grants *CallerGrants) ClientCertificate() (tls.Certificate, error) {
+	return grants.loadActiveClientCert()
 }
 
 // tlsConfig is the router's mutual TLS to the controller and to grant Pods.
@@ -797,7 +901,6 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, fmt.Errorf("fiberd CA %s holds no certificate", grants.CAFile)
 	}
-	certFile, keyFile := grants.CertFile, grants.KeyFile
 	grants.tls = &tls.Config{
 		RootCAs:    roots,
 		MinVersion: tls.VersionTLS13,
@@ -805,9 +908,17 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 		// the mounted Secret is presented without a restart. The renewal
 		// keeps the key, which is what the grants are bound to.
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			certificate, err := tls.LoadX509KeyPair(certFile, keyFile)
-			if err != nil {
-				return nil, fmt.Errorf("load client certificate: %w", err)
+			var (
+				certificate tls.Certificate
+				loadErr     error
+			)
+			if grants.LoadClientCert != nil {
+				certificate, loadErr = grants.LoadClientCert()
+			} else {
+				certificate, loadErr = grants.loadDiskClientCert(false)
+			}
+			if loadErr != nil {
+				return nil, loadErr
 			}
 			return &certificate, nil
 		},
@@ -815,11 +926,26 @@ func (grants *CallerGrants) tlsConfig() (*tls.Config, error) {
 	return grants.tls, nil
 }
 
-// connect returns the connection to home, dialling it once. grants.mu must
-// be held.
+// connect returns the connection to home, dialling it once. If the router's
+// client certificate on disk has rotated to a new leaf since an existing
+// connection handshook, the old connection moves to draining (so in-flight
+// fibers keep their captured caller certificate and Release channel) and a
+// fresh connection is dialled with the renewed certificate. grants.mu must be
+// held.
 func (grants *CallerGrants) connect(ctx context.Context, home homeAddress) (FiberClient, error) {
 	if connection := grants.connections[home]; connection != nil {
-		return connection, nil
+		if !grants.connectionLeafStale(connection) {
+			return connection, nil
+		}
+		delete(grants.connections, home)
+		if connection.refs == 0 {
+			_ = connection.close()
+		} else {
+			if grants.draining == nil {
+				grants.draining = make(map[*homeConnection]bool)
+			}
+			grants.draining[connection] = true
+		}
 	}
 	dial := grants.Dial
 	if dial == nil {
@@ -832,9 +958,88 @@ func (grants *CallerGrants) connect(ctx context.Context, home homeAddress) (Fibe
 	if grants.connections == nil {
 		grants.connections = make(map[homeAddress]*homeConnection)
 	}
-	connection := &homeConnection{FiberClient: client, grants: grants}
+	connection := &homeConnection{FiberClient: client, grants: grants, home: home}
 	grants.connections[home] = connection
 	return connection, nil
+}
+
+func (grants *CallerGrants) connectionLeafStale(connection *homeConnection) bool {
+	hc, ok := connection.FiberClient.(*homeClient)
+	if !ok || !hc.sawHandoff.Load() {
+		return false
+	}
+	presented := hc.presentedCert.Load()
+	if presented == nil || len(presented.Certificate) == 0 {
+		return false
+	}
+	current, err := grants.loadActiveClientCert()
+	if err != nil || len(current.Certificate) == 0 {
+		return false
+	}
+	return !bytes.Equal(presented.Certificate[0], current.Certificate[0])
+}
+
+type localCertAuthInfo struct {
+	credentials.AuthInfo
+	localCert *tls.Certificate
+}
+
+type clientCertTrackingCreds struct {
+	base            *tls.Config
+	latestPresented *atomic.Pointer[tls.Certificate]
+}
+
+func newClientCertTrackingCreds(base *tls.Config, latest *atomic.Pointer[tls.Certificate]) credentials.TransportCredentials {
+	return &clientCertTrackingCreds{base: base.Clone(), latestPresented: latest}
+}
+
+func (c *clientCertTrackingCreds) ClientHandshake(ctx context.Context, authority string, rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	cfg := c.base.Clone()
+	var handshakeCert *tls.Certificate
+	if baseGet := cfg.GetClientCertificate; baseGet != nil {
+		cfg.GetClientCertificate = func(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			cert, err := baseGet(info)
+			if err != nil {
+				return nil, err
+			}
+			if cert != nil {
+				copied := *cert
+				handshakeCert = &copied
+				if c.latestPresented != nil {
+					c.latestPresented.Store(&copied)
+				}
+			}
+			return cert, nil
+		}
+	} else if len(cfg.Certificates) > 0 {
+		copied := cfg.Certificates[0]
+		handshakeCert = &copied
+		if c.latestPresented != nil {
+			c.latestPresented.Store(&copied)
+		}
+	}
+	conn, authInfo, err := credentials.NewTLS(cfg).ClientHandshake(ctx, authority, rawConn)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, localCertAuthInfo{AuthInfo: authInfo, localCert: handshakeCert}, nil
+}
+
+func (c *clientCertTrackingCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	return credentials.NewTLS(c.base).ServerHandshake(rawConn)
+}
+
+func (c *clientCertTrackingCreds) Info() credentials.ProtocolInfo {
+	return credentials.NewTLS(c.base).Info()
+}
+
+func (c *clientCertTrackingCreds) Clone() credentials.TransportCredentials {
+	return &clientCertTrackingCreds{base: c.base.Clone(), latestPresented: c.latestPresented}
+}
+
+func (c *clientCertTrackingCreds) OverrideServerName(serverNameOverride string) error {
+	c.base.ServerName = serverNameOverride
+	return nil
 }
 
 // dialTLS dials a grant Pod by its IP, verifying the name its certificate
@@ -846,7 +1051,8 @@ func (grants *CallerGrants) dialTLS(_ context.Context, address, serverName strin
 	}
 	config = config.Clone()
 	config.ServerName = serverName
-	return dialHome(address, credentials.NewTLS(config))
+	var presented atomic.Pointer[tls.Certificate]
+	return dialHomeWithCert(address, newClientCertTrackingCreds(config, &presented), &presented)
 }
 
 // homeDialTimeout bounds the TCP connect to a grant Pod, after which a
@@ -883,22 +1089,48 @@ var homeReconnectBackoff = backoff.Config{
 // hold it on a dead IP for its whole budget. Its own dialer reaches Pod IPs
 // directly, never through a proxy from the environment.
 func dialHome(address string, transport credentials.TransportCredentials) (FiberClient, error) {
-	connection, err := grpc.NewClient(address,
+	return dialHomeWithCert(address, transport, nil)
+}
+
+func dialHomeWithCert(address string, transport credentials.TransportCredentials, presented *atomic.Pointer[tls.Certificate]) (FiberClient, error) {
+	return dialHomeWithOptions(address, transport, presented, grpc.WithContextDialer(dialPod))
+}
+
+func dialHomeWithOptions(
+	address string,
+	transport credentials.TransportCredentials,
+	presented *atomic.Pointer[tls.Certificate],
+	extraOpts ...grpc.DialOption,
+) (FiberClient, error) {
+	if presented == nil {
+		presented = new(atomic.Pointer[tls.Certificate])
+	}
+	sawHandoff := new(atomic.Bool)
+	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(transport),
-		grpc.WithContextDialer(dialPod),
 		grpc.WithConnectParams(grpc.ConnectParams{Backoff: homeReconnectBackoff, MinConnectTimeout: homeConnectTimeout}),
-		grpc.WithChainUnaryInterceptor(markNotSent))
+		grpc.WithChainUnaryInterceptor(makeHomeUnaryInterceptor(presented, sawHandoff)),
+	}
+	opts = append(opts, extraOpts...)
+	connection, err := grpc.NewClient(address, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return &homeClient{Client: consumer.New(connection), connection: connection}, nil
+	return &homeClient{
+		Client:        consumer.New(connection),
+		connection:    connection,
+		presentedCert: presented,
+		sawHandoff:    sawHandoff,
+	}, nil
 }
 
 // homeClient is a grant Pod's fiberd client that can also cut short its
 // connection's wait before the next connect.
 type homeClient struct {
 	*consumer.Client
-	connection *grpc.ClientConn
+	connection    *grpc.ClientConn
+	presentedCert *atomic.Pointer[tls.Certificate]
+	sawHandoff    *atomic.Bool
 }
 
 func (client *homeClient) ResetConnectBackoff() { client.connection.ResetConnectBackoff() }
@@ -920,15 +1152,97 @@ func (e *notSent) Unwrap() error { return e.err }
 // fiberd client still classifies it.
 func (e *notSent) GRPCStatus() *status.Status { return status.Convert(e.err) }
 
-// markNotSent tells a call no home received from one that reached a home:
-// gRPC fills in the call's peer only once the call has a stream.
-func markNotSent(ctx context.Context, method string, request, reply any, connection *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
-	var reached peer.Peer
-	err := invoke(ctx, method, request, reply, connection, append(options, grpc.Peer(&reached))...)
-	if err != nil && reached.Addr == nil {
-		return &notSent{err: err}
+type cloneHandoffCapture struct {
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
+	attachFiberID    string
+}
+
+type serverCertCaptureKey struct{}
+
+func recordCloneAttachFiberID(ctx context.Context, fiberID string) {
+	if dst, ok := ctx.Value(serverCertCaptureKey{}).(*cloneHandoffCapture); ok && dst != nil && fiberID != "" {
+		dst.attachFiberID = fiberID
 	}
-	return err
+}
+
+// RecordCloneServerPubCertPEM records a handoff grant's PEM-encoded public
+// X.509 server certificate onto a Clone call's context when present.
+func RecordCloneServerPubCertPEM(ctx context.Context, pubCertPEM string) {
+	if dst, ok := ctx.Value(serverCertCaptureKey{}).(*cloneHandoffCapture); ok && dst != nil {
+		dst.serverPubCertPEM = pubCertPEM
+	}
+}
+
+// RecordCloneCallerCert records the exact client TLS certificate that the
+// home's gRPC connection presented when cloning a handoff Fiber so data-plane
+// handoff dials match the Fiber's x5t#S256 caller pin across renewals.
+func RecordCloneCallerCert(ctx context.Context, cert *tls.Certificate) {
+	if dst, ok := ctx.Value(serverCertCaptureKey{}).(*cloneHandoffCapture); ok && dst != nil && cert != nil {
+		copied := *cert
+		dst.callerCert = &copied
+	}
+}
+
+func withCloneHandoffCapture(ctx context.Context, dst *cloneHandoffCapture) context.Context {
+	return context.WithValue(ctx, serverCertCaptureKey{}, dst)
+}
+
+func makeHomeUnaryInterceptor(presented *atomic.Pointer[tls.Certificate], sawHandoff *atomic.Bool) grpc.UnaryClientInterceptor {
+	return func(ctx context.Context, method string, request, reply any, connection *grpc.ClientConn, invoke grpc.UnaryInvoker, options ...grpc.CallOption) error {
+		var reached peer.Peer
+		err := invoke(ctx, method, request, reply, connection, append(options, grpc.Peer(&reached))...)
+		if err != nil && reached.Addr == nil {
+			return &notSent{err: err}
+		}
+		if err == nil {
+			if resp, ok := reply.(*grantv1.CloneResponse); ok {
+				reqClone, _ := request.(*grantv1.CloneRequest)
+				releaseLeaked := func() {
+					if resp.GetKind() == grantv1.CloneKind_ATTACH && reqClone.GetSession() != "" {
+						recordCloneAttachFiberID(ctx, resp.GetFiberId())
+						return
+					}
+					if fid := resp.GetFiberId(); fid != "" && connection != nil {
+						relCtx, cancelRel := context.WithTimeout(context.Background(), 2*time.Second)
+						_ = connection.Invoke(relCtx, grantv1.Fibers_Release_FullMethodName, &grantv1.ReleaseRequest{FiberId: fid}, &emptypb.Empty{})
+						cancelRel()
+					}
+				}
+				if rawCert := resp.GetServerCert(); len(rawCert) > 0 {
+					parsed, parseErr := x509.ParseCertificate(rawCert)
+					if parseErr != nil {
+						releaseLeaked()
+						return fmt.Errorf("parse handoff server public certificate: %w", parseErr)
+					}
+					if wantPin := resp.GetServerKeySha256(); wantPin != "" && handoff.KeyPin(parsed.RawSubjectPublicKeyInfo) != wantPin {
+						releaseLeaked()
+						return fmt.Errorf("handoff server public certificate SPKI does not match server_key_sha256")
+					}
+					RecordCloneServerPubCertPEM(ctx, string(pem.EncodeToMemory(&pem.Block{
+						Type:  "CERTIFICATE",
+						Bytes: rawCert,
+					})))
+				} else if resp.GetRoutingKey() != "" {
+					releaseLeaked()
+					return errors.New("handoff CloneResponse missing server_cert public certificate")
+				}
+				if resp.GetRoutingKey() != "" {
+					if sawHandoff != nil {
+						sawHandoff.Store(true)
+					}
+					if info, ok := reached.AuthInfo.(localCertAuthInfo); ok && info.localCert != nil {
+						RecordCloneCallerCert(ctx, info.localCert)
+					} else if presented != nil {
+						if cert := presented.Load(); cert != nil {
+							RecordCloneCallerCert(ctx, cert)
+						}
+					}
+				}
+			}
+		}
+		return err
+	}
 }
 
 func (grants *CallerGrants) Close() error {

@@ -4,10 +4,14 @@
 package fiberdintegration
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +31,7 @@ import (
 	"time"
 
 	"github.com/Azure/fiberd/pkg/core"
+	"github.com/Azure/fiberd/pkg/handoff"
 	consumer "github.com/Azure/fiberd/sdk/go/client"
 	"github.com/hyperlight-dev/lampyr/internal/project"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -88,6 +93,7 @@ type RevisionRoute struct {
 	ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
 	TargetConcurrency    *float64                `json:"targetConcurrency,omitempty"`
 	H2C                  bool                    `json:"h2c,omitempty"`
+	Handoff              bool                    `json:"handoff,omitempty"`
 	Unready              bool                    `json:"-"`
 	ActiveState          *bool                   `json:"-"`
 	Timeout              string                  `json:"timeout"`
@@ -105,6 +111,7 @@ func (revision RevisionRoute) Version() string {
 		Revision             string                  `json:"revision"`
 		Execution            project.ExecutionPolicy `json:"execution"`
 		ContainerConcurrency *int64                  `json:"containerConcurrency,omitempty"`
+		Handoff              bool                    `json:"handoff,omitempty"`
 		Timeout              string                  `json:"timeout"`
 		Routed               bool                    `json:"routed"`
 	}{
@@ -113,6 +120,7 @@ func (revision RevisionRoute) Version() string {
 		Revision:             revision.Revision,
 		Execution:            revision.Execution,
 		ContainerConcurrency: revision.ContainerConcurrency,
+		Handoff:              revision.Handoff,
 		Timeout:              revision.Timeout,
 		Routed:               routed,
 	})
@@ -198,11 +206,37 @@ const (
 	LeaseDestroySlot
 )
 
+type clonedFiber struct {
+	consumer.Fiber
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
+}
+
+func cloneWithCert(ctx context.Context, client FiberClient, token, session string, deadline time.Duration, payload []byte) (clonedFiber, error) {
+	var cap cloneHandoffCapture
+	f, err := client.Clone(withCloneHandoffCapture(ctx, &cap), token, session, deadline, payload)
+	if err != nil {
+		return clonedFiber{Fiber: consumer.Fiber{ID: cap.attachFiberID}}, err
+	}
+	return clonedFiber{
+		Fiber:            f,
+		serverPubCertPEM: cap.serverPubCertPEM,
+		callerCert:       cap.callerCert,
+	}, nil
+}
+
+func sameEndpointTarget(a, b consumer.Fiber) bool {
+	if a.Endpoint != b.Endpoint {
+		return false
+	}
+	return a.RoutingKey == b.RoutingKey
+}
+
 type cloneFlight struct {
 	done     chan struct{}
 	waiting  int
 	promoted bool
-	fiber    consumer.Fiber
+	fiber    clonedFiber
 	err      error
 	keep     bool
 }
@@ -210,7 +244,7 @@ type cloneFlight struct {
 type routerSlot struct {
 	session          string
 	grantUID         string
-	fiber            consumer.Fiber
+	fiber            clonedFiber
 	client           FiberClient
 	token            string
 	expiresAt        time.Time
@@ -257,8 +291,27 @@ type slotWaiter struct {
 	client FiberClient
 }
 
+type homeIdentity struct {
+	grants *CallerGrants
+	home   homeAddress
+}
+
+func homeIdentityKey(client FiberClient) any {
+	if conn, ok := client.(*homeConnection); ok && conn != nil && conn.grants != nil && conn.home != (homeAddress{}) {
+		return homeIdentity{grants: conn.grants, home: conn.home}
+	}
+	return client
+}
+
+func sameHome(a, b FiberClient) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return homeIdentityKey(a) == homeIdentityKey(b)
+}
+
 type watchSeqKey struct {
-	client   FiberClient
+	client   any
 	grantUID string
 	epoch    uint64
 }
@@ -312,7 +365,7 @@ func (pool *routerPool) syncBusyLocked() int {
 func (pool *routerPool) popWaiterLocked(slot *routerSlot, addingSeat bool) *slotWaiter {
 	requireSameHome := addingSeat || slot.active > 1 || slot.flight != nil
 	for i, w := range pool.waiters {
-		if !requireSameHome || (slot.client != nil && w.client == slot.client) {
+		if !requireSameHome || (slot.client != nil && sameHome(w.client, slot.client)) {
 			pool.waiters = append(pool.waiters[:i], pool.waiters[i+1:]...)
 			return w
 		}
@@ -355,9 +408,18 @@ type Router struct {
 	// slots while the slot's home connection, caller grant, and Watch
 	// departure invariant remain valid.
 	CacheReuseEndpoints bool
-	readyGate           atomic.Bool
-	observer            func(RequestMetric)
-	requests            *requestTracker
+	// ClientCert loads the router's mTLS client certificate for handoff
+	// data-plane connections (defaults to homes.ClientCertificate when
+	// available).
+	ClientCert func() (tls.Certificate, error)
+	// OnHandoffPubCert is notified whenever a handoff Fiber is cloned with a
+	// verified public X.509 server certificate (alongside the Fiber's pinned
+	// callerCert) so external proxies such as agentgateway can materialize
+	// per-Revision backendTLS trust files once any pre-rotation slots drain.
+	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate)
+	readyGate        atomic.Bool
+	observer   func(RequestMetric)
+	requests   *requestTracker
 }
 
 // SetReady controls whether ProbeHandler answers 200 on /readyz.
@@ -479,6 +541,106 @@ var errCachedEndpointNeedsVerify = errors.New("cached reuse endpoint has no idle
 
 type idleOnlyDialKey struct{}
 type fiberPoolIDKey struct{}
+type fiberHandoffKey struct{}
+
+type handoffDialTarget struct {
+	routingKey       string
+	serverPubCertPEM string
+	callerCert       *tls.Certificate
+}
+
+// WithFiberHandoffContext tags ctx with a handoff Fiber's SNI routing key and
+// public X.509 server certificate PEM so Router transports and DialFiber
+// connect over mutual TLS.
+func WithFiberHandoffContext(ctx context.Context, routingKey, serverPubCertPEM string) context.Context {
+	return WithFiberHandoffCertContext(ctx, routingKey, serverPubCertPEM, nil)
+}
+
+// WithFiberHandoffCertContext tags ctx with a handoff Fiber's SNI routing key,
+// public X.509 server certificate PEM, and optional captured caller client
+// certificate (pinned at Clone time so cert-manager renewals do not break
+// in-flight handoff fibers).
+func WithFiberHandoffCertContext(
+	ctx context.Context,
+	routingKey, serverPubCertPEM string,
+	callerCert *tls.Certificate,
+) context.Context {
+	if routingKey == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, fiberHandoffKey{}, handoffDialTarget{
+		routingKey:       routingKey,
+		serverPubCertPEM: serverPubCertPEM,
+		callerCert:       callerCert,
+	})
+}
+
+// DialFiber opens a connection to endpointHostPort, using plaintext TCP for
+// direct grants (routingKey == "") and SNI-routed TLS 1.3 mTLS verified
+// against serverPubCertPEM for handoff grants.
+func (router *Router) DialFiber(
+	ctx context.Context,
+	endpointHostPort, routingKey, serverPubCertPEM string,
+) (net.Conn, error) {
+	return router.DialFiberWithCert(ctx, endpointHostPort, routingKey, serverPubCertPEM, nil)
+}
+
+// DialFiberWithCert is DialFiber using callerCert when non-nil and falling
+// back to router.ClientCert otherwise.
+func (router *Router) DialFiberWithCert(
+	ctx context.Context,
+	endpointHostPort, routingKey, serverPubCertPEM string,
+	callerCert *tls.Certificate,
+) (net.Conn, error) {
+	base := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	if routingKey == "" {
+		return base.DialContext(ctx, "tcp", endpointHostPort)
+	}
+	var cert tls.Certificate
+	switch {
+	case callerCert != nil && len(callerCert.Certificate) > 0:
+		cert = *callerCert
+	case router != nil && router.ClientCert != nil:
+		var err error
+		cert, err = router.ClientCert()
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, errors.New("router handoff client certificate is not configured")
+	}
+	block, _ := pem.Decode([]byte(serverPubCertPEM))
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Bytes) == 0 {
+		return nil, errors.New("handoff fiber is missing valid server public certificate")
+	}
+	pubCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse handoff server public certificate: %w", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(pubCert)
+	expectedDER := pubCert.Raw
+	d := tls.Dialer{
+		NetDialer: base,
+		Config: &tls.Config{
+			ServerName:   routingKey + handoff.Suffix,
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
+				if len(raw) == 0 || !bytes.Equal(raw[0], expectedDER) {
+					return handoff.ErrKeyMismatch
+				}
+				return nil
+			},
+		},
+	}
+	return d.DialContext(ctx, "tcp", endpointHostPort)
+}
 
 const fiberPoolSuffix = ".fiber.invalid:80"
 
@@ -516,7 +678,7 @@ func decodeFiberPoolAddr(addr string) string {
 	return string(raw)
 }
 
-func newCachedSafeDialer() func(context.Context, string, string) (net.Conn, error) {
+func newCachedSafeDialer(router *Router) func(context.Context, string, string) (net.Conn, error) {
 	base := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -525,7 +687,11 @@ func newCachedSafeDialer() func(context.Context, string, string) (net.Conn, erro
 		if idleOnly, _ := ctx.Value(idleOnlyDialKey{}).(bool); idleOnly {
 			return nil, errCachedEndpointNeedsVerify
 		}
-		return base.DialContext(ctx, network, decodeFiberPoolAddr(addr))
+		actualAddr := decodeFiberPoolAddr(addr)
+		if target, ok := ctx.Value(fiberHandoffKey{}).(handoffDialTarget); ok && target.routingKey != "" {
+			return router.DialFiberWithCert(ctx, actualAddr, target.routingKey, target.serverPubCertPEM, target.callerCert)
+		}
+		return base.DialContext(ctx, network, actualAddr)
 	}
 }
 
@@ -543,33 +709,40 @@ func (b *preserveOnVerifyBody) Close() error {
 	return nil
 }
 
-func newHTTP1Transport() http.RoundTripper {
+func newHTTP1Transport(router *Router) http.RoundTripper {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = newCachedSafeDialer()
+	transport.DialContext = newCachedSafeDialer(router)
 	transport.MaxIdleConns = 2048
 	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerFiber
 	transport.IdleConnTimeout = 90 * time.Second
 	return transport
 }
 
+type clientCertProvider interface {
+	ClientCertificate() (tls.Certificate, error)
+}
+
 func NewRouter(homes HomeResolver, routesDir string) (*Router, error) {
 	router := &Router{
 		homes: homes, routesDir: routesDir,
-		revisions:     make(map[string]RevisionRoute),
-		generations:   make(map[string]uint64),
-		pools:         make(map[string]*routerPool),
-		drainingPools: make(map[string]map[*routerPool]struct{}),
-		transport:     tracedTransport(newHTTP1Transport()),
-		h2cTransport: tracedTransport(
-			newH2CTransport(),
-			otelhttp.WithSpanNameFormatter(func(_ string, request *http.Request) string {
-				return request.Method + " Fiber"
-			}),
-		),
+		revisions:      make(map[string]RevisionRoute),
+		generations:    make(map[string]uint64),
+		pools:          make(map[string]*routerPool),
+		drainingPools:  make(map[string]map[*routerPool]struct{}),
 		AcquireTimeout: DefaultAcquireTimeout,
 		requests:       newRequestTracker(),
 	}
+	if certSource, ok := homes.(clientCertProvider); ok {
+		router.ClientCert = certSource.ClientCertificate
+	}
+	router.transport = tracedTransport(newHTTP1Transport(router))
+	router.h2cTransport = tracedTransport(
+		newH2CTransport(router),
+		otelhttp.WithSpanNameFormatter(func(_ string, request *http.Request) string {
+			return request.Method + " Fiber"
+		}),
+	)
 	router.readyGate.Store(routesDir != "")
 	if routesDir != "" {
 		if err := router.Reload(); err != nil {
@@ -595,13 +768,24 @@ type upgradeCloseWriteTransport struct {
 }
 
 func (transport upgradeCloseWriteTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	if fiberID, _ := request.Context().Value(fiberPoolIDKey{}).(string); fiberID != "" && request.URL != nil && request.URL.Host != "" {
+	fiberID, _ := request.Context().Value(fiberPoolIDKey{}).(string)
+	handoffTarget, hasHandoff := request.Context().Value(fiberHandoffKey{}).(handoffDialTarget)
+	if (fiberID != "" || (hasHandoff && handoffTarget.routingKey != "")) && request.URL != nil && request.URL.Host != "" {
+		poolKey := fiberID
+		if hasHandoff && handoffTarget.routingKey != "" {
+			pubSum := sha256.Sum256([]byte(handoffTarget.serverPubCertPEM))
+			poolKey = fmt.Sprintf("%s\x00%s\x00%x", fiberID, handoffTarget.routingKey, pubSum[:8])
+			if handoffTarget.callerCert != nil && len(handoffTarget.callerCert.Certificate) > 0 {
+				certSum := sha256.Sum256(handoffTarget.callerCert.Certificate[0])
+				poolKey += fmt.Sprintf("\x00%x", certSum[:8])
+			}
+		}
 		actualHost := request.URL.Host
 		cloned := request.Clone(request.Context())
 		if cloned.Host == "" {
 			cloned.Host = actualHost
 		}
-		cloned.URL.Host = encodeFiberPoolHost(fiberID, actualHost)
+		cloned.URL.Host = encodeFiberPoolHost(poolKey, actualHost)
 		request = cloned
 	}
 	response, err := transport.transport.RoundTrip(request)
@@ -671,10 +855,10 @@ func tracedTransport(transport http.RoundTripper, options ...otelhttp.Option) ht
 	}
 }
 
-func newH2CTransport() http.RoundTripper {
+func newH2CTransport(router *Router) http.RoundTripper {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = newCachedSafeDialer()
+	transport.DialContext = newCachedSafeDialer(router)
 	transport.MaxIdleConns = 2048
 	transport.MaxIdleConnsPerHost = maxIdleConnectionsPerFiber
 	transport.IdleConnTimeout = 90 * time.Second
@@ -958,7 +1142,7 @@ func pruneWatchWatermarksLocked(pool *routerPool) {
 	for key := range pool.minWatchSeq {
 		needed := false
 		for _, slot := range pool.slots {
-			if slot.client == key.client && slot.grantUID == key.grantUID && slot.watchEpoch == key.epoch {
+			if homeIdentityKey(slot.client) == key.client && slot.grantUID == key.grantUID && slot.watchEpoch == key.epoch {
 				needed = true
 				break
 			}
@@ -1088,7 +1272,7 @@ func (router *Router) release(rel slotRelease) {
 		(tok == "" || (!rel.expiresAt.IsZero() && !time.Now().Before(rel.expiresAt))) &&
 		rel.namespace != "" && rel.revision != "" {
 		if fresh, err := router.resolveHeld(ctx, rel.namespace, rel.revision); err == nil {
-			if fresh.Client == rel.client && fresh.Token != "" {
+			if sameHome(fresh.Client, rel.client) && fresh.Token != "" {
 				tok = fresh.Token
 			}
 			drop(fresh.Client)
@@ -1131,13 +1315,13 @@ func (router *Router) Close() error {
 // tries again, and one no home received, as when a rollout has replaced the
 // grant's Pod, asks for the grant's homes again and tries the one named.
 // retried, if set, is told of each retry.
-type reverifyFunc func(context.Context, func(string)) (consumer.Fiber, bool, error)
+type reverifyFunc func(context.Context, func(string)) (clonedFiber, bool, error)
 
 var errRevisionChanged = errors.New("Revision changed during Fiber acquisition")
 
 func (router *Router) acquire(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string)) (consumer.Fiber, func(LeaseOutcome), error) {
 	fiber, finish, _, err := router.acquireSlot(ctx, request, namespace, revision, execution, retried, nil)
-	return fiber, finish, err
+	return fiber.Fiber, finish, err
 }
 
 func (router *Router) nextRetryGrant(
@@ -1186,7 +1370,7 @@ func (router *Router) nextRetryGrant(
 	return fresh, nil, true
 }
 
-func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+func (router *Router) acquireSlot(ctx, request context.Context, namespace, revision string, execution project.ExecutionPolicy, retried func(reason string), onCache func(result string)) (clonedFiber, func(LeaseOutcome), reverifyFunc, error) {
 	return router.acquireSlotAtGeneration(
 		ctx,
 		request,
@@ -1206,13 +1390,13 @@ func (router *Router) acquireSlotAtGeneration(
 	execution project.ExecutionPolicy,
 	retried func(reason string),
 	onCache func(result string),
-) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+) (clonedFiber, func(LeaseOutcome), reverifyFunc, error) {
 	// The request holds the connection from before its clone until its
 	// fiber is released, or hands the hold to its pooled slot, so a prune
 	// never closes it in between.
 	grant, err := router.resolveHeld(ctx, namespace, revision)
 	if err != nil {
-		return consumer.Fiber{}, nil, nil, err
+		return clonedFiber{}, nil, nil, err
 	}
 	deadline := time.Now().Add(router.AcquireTimeout)
 	for attempt := 0; ; attempt++ {
@@ -1232,7 +1416,7 @@ func (router *Router) acquireSlotAtGeneration(
 		}
 		nextGrant, finalErr, ok := router.nextRetryGrant(request, deadline, namespace, revision, grant, err, retried)
 		if !ok {
-			return consumer.Fiber{}, nil, nil, finalErr
+			return clonedFiber{}, nil, nil, finalErr
 		}
 		grant = nextGrant
 	}
@@ -1409,7 +1593,7 @@ func (router *Router) cloneReuseSlot(
 	grant HomeGrant,
 	pool *routerPool,
 	selected *routerSlot,
-) (consumer.Fiber, bool, error) {
+) (clonedFiber, bool, error) {
 	var preEpoch, preDepartures uint64
 	var preOK bool
 	if snapper, ok := grant.Client.(watchSnapshotter); ok {
@@ -1426,33 +1610,51 @@ func (router *Router) cloneReuseSlot(
 		cloneParent = context.Background()
 	}
 	cloneCtx, cancel := context.WithDeadline(cloneParent, deadline)
-	fiber, cloneErr := grant.Client.Clone(cloneCtx, grant.Token, selected.session, time.Until(deadline), nil)
+	fiber, cloneErr := cloneWithCert(cloneCtx, grant.Client, grant.Token, selected.session, time.Until(deadline), nil)
 	waitExhausted := waited && cloneCtx.Err() != nil
 	cut := (!whole || waited || request.Err() != nil) && (cloneCtx.Err() != nil || request.Err() != nil)
 	cancel()
 	if cloneErr != nil {
 		pool.mu.Lock()
 		hasExistingFiber := selected.fiber.ID != ""
+		if !hasExistingFiber && fiber.ID != "" {
+			selected.fiber.ID = fiber.ID
+			selected.grantUID = grant.UID
+			selected.token = grant.Token
+			selected.expiresAt = grant.ExpiresAt
+		}
 		pruneWatchWatermarksLocked(pool)
 		pool.mu.Unlock()
 		if !cut {
 			router.forgetHome(request, namespace, revision, grant.UID, cloneErr)
 		}
 		keepRunning := backpressure(cloneErr) || (waitExhausted && hasExistingFiber)
-		return consumer.Fiber{}, keepRunning, cloneErr
+		return clonedFiber{}, keepRunning, cloneErr
 	}
 	pool.mu.Lock()
 	if pool.minWatchSeq == nil {
 		pool.minWatchSeq = make(map[watchSeqKey]uint64)
 	}
-	seqKey := watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: fiber.Fence.Epoch}
+	seqKey := watchSeqKey{client: homeIdentityKey(grant.Client), grantUID: grant.UID, epoch: fiber.Fence.Epoch}
 	if fiber.Fence.Seq > pool.minWatchSeq[seqKey] {
 		pool.minWatchSeq[seqKey] = fiber.Fence.Seq
 	}
 	for _, other := range pool.slots {
-		if other != selected && other.grantUID == grant.UID && other.fiber.Endpoint == fiber.Endpoint {
+		if other != selected && other.grantUID == grant.UID && sameEndpointTarget(other.fiber.Fiber, fiber.Fiber) {
 			other.endpointVerified = false
 		}
+	}
+	if fiber.serverPubCertPEM == "" &&
+		selected.fiber.serverPubCertPEM != "" &&
+		(fiber.ServerKeySHA256 == "" || selected.fiber.ServerKeySHA256 == fiber.ServerKeySHA256) {
+		fiber.serverPubCertPEM = selected.fiber.serverPubCertPEM
+	}
+	if fiber.Kind == consumer.Attach &&
+		selected.fiber.callerCert != nil &&
+		selected.fiber.ID == fiber.ID &&
+		selected.fiber.RoutingKey != "" &&
+		selected.fiber.RoutingKey == fiber.RoutingKey {
+		fiber.callerCert = selected.fiber.callerCert
 	}
 	selected.grantUID = grant.UID
 	selected.fiber = fiber
@@ -1465,6 +1667,9 @@ func (router *Router) cloneReuseSlot(
 	selected.endpointVerified = true
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
+	if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
+		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
+	}
 	return fiber, true, nil
 }
 
@@ -1474,7 +1679,7 @@ func (router *Router) completeFlight(
 	fl *cloneFlight,
 	slotCap int64,
 	fallbackPrefix string,
-	fiber consumer.Fiber,
+	fiber clonedFiber,
 	keep bool,
 	err error,
 ) {
@@ -1498,7 +1703,7 @@ func (router *Router) completeFlight(
 			}
 			selected.active++
 			w.ch <- selected
-			if wasIdle && w.client != selected.client {
+			if wasIdle && !sameHome(w.client, selected.client) {
 				break
 			}
 		}
@@ -1557,7 +1762,7 @@ func (router *Router) clone(
 	execution project.ExecutionPolicy,
 	grant HomeGrant,
 	onCache func(string),
-) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+) (clonedFiber, func(LeaseOutcome), reverifyFunc, error) {
 	poolKey := namespace + "/" + revision
 	if execution.Mode == project.ExecutionFresh {
 		router.mu.RLock()
@@ -1565,10 +1770,10 @@ func (router *Router) clone(
 		router.mu.RUnlock()
 		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
 			drop(grant.Client)
-			return consumer.Fiber{}, nil, nil, errRevisionChanged
+			return clonedFiber{}, nil, nil, errRevisionChanged
 		}
 		cloneCtx, cancel := context.WithDeadline(request, deadline)
-		fiber, err := grant.Client.Clone(cloneCtx, grant.Token, "", time.Until(deadline), nil)
+		fiber, err := cloneWithCert(cloneCtx, grant.Client, grant.Token, "", time.Until(deadline), nil)
 		cut := !whole && cloneCtx.Err() != nil
 		cancel()
 		if err != nil {
@@ -1576,21 +1781,24 @@ func (router *Router) clone(
 			if !cut {
 				router.forgetHome(request, namespace, revision, grant.UID, err)
 			}
-			return consumer.Fiber{}, nil, nil, err
+			return clonedFiber{}, nil, nil, err
 		}
 		router.mu.RLock()
 		currentGeneration = router.generations[poolKey]
 		router.mu.RUnlock()
 		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
 			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
-			return consumer.Fiber{}, nil, nil, errRevisionChanged
+			return clonedFiber{}, nil, nil, errRevisionChanged
+		}
+		if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
+			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
 	idle, err := time.ParseDuration(execution.IdleTimeout)
 	if err != nil {
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, nil, err
+		return clonedFiber{}, nil, nil, err
 	}
 	if router.CacheReuseEndpoints {
 		if starter, ok := grant.Client.(watchStarter); ok {
@@ -1601,7 +1809,7 @@ func (router *Router) clone(
 	if revisionGeneration != 0 && router.generations[poolKey] != revisionGeneration {
 		router.mu.Unlock()
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, nil, errRevisionChanged
+		return clonedFiber{}, nil, nil, errRevisionChanged
 	}
 	slotCap := int64(1)
 	slotTarget := 1.0
@@ -1625,7 +1833,7 @@ func (router *Router) clone(
 	if pool.closed {
 		pool.mu.Unlock()
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
+		return clonedFiber{}, nil, nil, fmt.Errorf("revision is draining")
 	}
 	var selected *routerSlot
 	waited := false
@@ -1634,7 +1842,7 @@ selectSlot:
 		if pool.closed {
 			pool.mu.Unlock()
 			drop(grant.Client)
-			return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
+			return clonedFiber{}, nil, nil, fmt.Errorf("revision is draining")
 		}
 		pool.limit = grant.MaxFibers
 		pool.slotCap = slotCap
@@ -1654,7 +1862,7 @@ selectSlot:
 			if slot.dead || !slotHasCapacity(slot.active, slotCap) {
 				continue
 			}
-			if (slot.active > 0 || slot.flight != nil) && slot.client != grant.Client {
+			if (slot.active > 0 || slot.flight != nil) && !sameHome(slot.client, grant.Client) {
 				continue
 			}
 			if selected == nil || slot.active < selected.active ||
@@ -1682,7 +1890,7 @@ selectSlot:
 			pool.syncBusyLocked()
 			pool.mu.Unlock()
 			drop(grant.Client)
-			return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+			return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 		}
 		waiter := &slotWaiter{ch: make(chan *routerSlot, 1), client: grant.Client}
 		pool.waiters = append(pool.waiters, waiter)
@@ -1696,15 +1904,15 @@ selectSlot:
 			cancelWait()
 			if !ok || slot == nil {
 				drop(grant.Client)
-				return consumer.Fiber{}, nil, nil, fmt.Errorf("revision is draining")
+				return clonedFiber{}, nil, nil, fmt.Errorf("revision is draining")
 			}
 			if expired {
 				router.returnHandedSlot(pool, slot)
 				drop(grant.Client)
 				if request.Err() != nil {
-					return consumer.Fiber{}, nil, nil, request.Err()
+					return clonedFiber{}, nil, nil, request.Err()
 				}
-				return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+				return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 			}
 			selected = slot
 			waited = true
@@ -1718,21 +1926,21 @@ selectSlot:
 				router.returnHandedSlot(pool, selected)
 				drop(grant.Client)
 				if request.Err() != nil {
-					return consumer.Fiber{}, nil, nil, request.Err()
+					return clonedFiber{}, nil, nil, request.Err()
 				}
 				if refreshExpired {
-					return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+					return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 				}
-				return consumer.Fiber{}, nil, nil, refreshErr
+				return clonedFiber{}, nil, nil, refreshErr
 			}
 			if request.Err() != nil || !time.Now().Before(deadline) {
 				router.returnHandedSlot(pool, selected)
 				drop(freshGrant.Client)
 				drop(grant.Client)
 				if request.Err() != nil {
-					return consumer.Fiber{}, nil, nil, request.Err()
+					return clonedFiber{}, nil, nil, request.Err()
 				}
-				return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+				return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 			}
 			if router.CacheReuseEndpoints {
 				if starter, ok := freshGrant.Client.(watchStarter); ok {
@@ -1748,7 +1956,7 @@ selectSlot:
 				pool.mu.Lock()
 				continue selectSlot
 			}
-			if selected.client == nil || selected.client == freshGrant.Client || (selected.active == 1 && selected.flight == nil) {
+			if selected.client == nil || sameHome(selected.client, freshGrant.Client) || (selected.active == 1 && selected.flight == nil) {
 				drop(grant.Client)
 				grant = freshGrant
 				break selectSlot
@@ -1782,9 +1990,9 @@ selectSlot:
 			router.returnHandedSlot(pool, handed)
 			drop(grant.Client)
 			if request.Err() != nil {
-				return consumer.Fiber{}, nil, nil, request.Err()
+				return clonedFiber{}, nil, nil, request.Err()
 			}
-			return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+			return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 		}
 	}
 	// A slot's session lives on the home it was first cloned on, and the
@@ -1793,27 +2001,37 @@ selectSlot:
 	// released there and the slot starts a new session, so no session runs
 	// on two homes.
 	var staleRel slotRelease
-	if selected.client != nil && selected.client != grant.Client && selected.active == 1 && selected.flight == nil {
+	if selected.client != nil && !sameHome(selected.client, grant.Client) && selected.active == 1 && selected.flight == nil {
 		staleRel = pool.releaseForLocked(selected)
 		selected.session = fmt.Sprintf("%s-%d", grant.UID, router.sequence.Add(1))
 		selected.grantUID = ""
-		selected.fiber, selected.client = consumer.Fiber{}, nil
+		selected.fiber, selected.client = clonedFiber{}, nil
 		selected.token, selected.expiresAt = "", time.Time{}
 		selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
 		selected.departuresKnown, selected.endpointVerified = false, false
 	}
-	if selected.client != nil && selected.client != grant.Client {
+	if selected.client != nil && !sameHome(selected.client, grant.Client) {
 		pool.mu.Unlock()
 		router.returnHandedSlot(pool, selected)
 		drop(grant.Client)
-		return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+		return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 	}
 	// The slot keeps one hold on its home's connection: one that already
-	// holds it lets go of the request's, and an empty one takes it.
+	// holds it lets go of the request's, and an empty one takes it. When
+	// the same home rolled over to a renewed connection and no other seat
+	// or flight is active on the slot, adopt the new connection without
+	// resetting the session so the draining connection closes once idle.
+	var replacedSameHome FiberClient
 	held := selected.client != nil
 	if !held {
 		selected.client = grant.Client
+	} else if selected.client != grant.Client && selected.active == 1 && selected.flight == nil {
+		replacedSameHome = selected.client
+		selected.client = grant.Client
+		held = false
 	}
+	slotGrant := grant
+	slotGrant.Client = selected.client
 	grantUID := grant.UID
 	var cachedAttempt atomic.Bool
 	var seatProxying bool
@@ -1884,7 +2102,7 @@ selectSlot:
 		}
 	}
 
-	waitCloneFlight := func(fl *cloneFlight, initiator bool) (consumer.Fiber, func(LeaseOutcome), reverifyFunc, error) {
+	waitCloneFlight := func(fl *cloneFlight, initiator bool) (clonedFiber, func(LeaseOutcome), reverifyFunc, error) {
 		select {
 		case <-fl.done:
 		default:
@@ -1903,9 +2121,9 @@ selectSlot:
 				pool.mu.Unlock()
 				finish(LeaseOK)
 				if request.Err() != nil {
-					return consumer.Fiber{}, nil, nil, request.Err()
+					return clonedFiber{}, nil, nil, request.Err()
 				}
-				return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
+				return clonedFiber{}, nil, nil, context.DeadlineExceeded
 			}
 		}
 		if fl.promoted {
@@ -1921,9 +2139,9 @@ selectSlot:
 			}
 			finish(outcome)
 			if fl.err != nil {
-				return consumer.Fiber{}, nil, nil, fl.err
+				return clonedFiber{}, nil, nil, fl.err
 			}
-			return consumer.Fiber{}, nil, nil, fmt.Errorf("reuse slot closed during clone")
+			return clonedFiber{}, nil, nil, fmt.Errorf("reuse slot closed during clone")
 		}
 		router.observeReusePool(pool)
 		f := fl.fiber
@@ -1943,12 +2161,13 @@ selectSlot:
 			if held {
 				drop(grant.Client)
 			}
+			drop(replacedSameHome)
 			router.endSlotLater(staleRel)
 			finish(LeaseOK)
 			if request.Err() != nil {
-				return consumer.Fiber{}, nil, nil, request.Err()
+				return clonedFiber{}, nil, nil, request.Err()
 			}
-			return consumer.Fiber{}, nil, nil, context.DeadlineExceeded
+			return clonedFiber{}, nil, nil, context.DeadlineExceeded
 		}
 		fl := selected.flight
 		fl.waiting++
@@ -1958,27 +2177,36 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		return waitCloneFlight(fl, false)
 	}
 
 	now := time.Now()
 	watchAllows := false
+	var watchSt consumer.Status
+	var watchLive bool
 	if snapper, ok := grant.Client.(watchSnapshotter); ok {
+		watchSt, watchLive = snapper.WatchSnapshot(grant.UID)
+	}
+	if !watchLive && selected.client != nil && selected.client != grant.Client {
+		if snapper, ok := selected.client.(watchSnapshotter); ok {
+			watchSt, watchLive = snapper.WatchSnapshot(grant.UID)
+		}
+	}
+	if watchLive {
 		// In fiberd's ledger within one epoch, Latest.Seq - Running is
 		// invariant across every committed birth/attach/resume and strictly
 		// increases by +1 on every exit, park, release, or failed birth.
 		// fiberd never parks a grant's slots to admit births within MaxFibers
 		// (parking is asynchronous cgroup memory pressure only), so already-
 		// verified warm slots stay cached while sibling slots cold-clone.
-		st, live := snapper.WatchSnapshot(grant.UID)
-		minSeq := pool.minWatchSeq[watchSeqKey{client: grant.Client, grantUID: grant.UID, epoch: st.Latest.Epoch}]
-		if live &&
-			st.Parked == 0 &&
-			st.Latest.Epoch == selected.watchEpoch &&
-			st.Latest.Seq >= max(selected.watchSeq, minSeq) &&
-			st.Latest.Seq >= uint64(st.Running) {
-			curDepartures := st.Latest.Seq - uint64(st.Running)
+		minSeq := pool.minWatchSeq[watchSeqKey{client: homeIdentityKey(grant.Client), grantUID: grant.UID, epoch: watchSt.Latest.Epoch}]
+		if watchSt.Parked == 0 &&
+			watchSt.Latest.Epoch == selected.watchEpoch &&
+			watchSt.Latest.Seq >= max(selected.watchSeq, minSeq) &&
+			watchSt.Latest.Seq >= uint64(watchSt.Running) {
+			curDepartures := watchSt.Latest.Seq - uint64(watchSt.Running)
 			if selected.departuresKnown {
 				watchAllows = curDepartures == selected.departures
 			} else {
@@ -2007,11 +2235,12 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		acquiredAt := time.Now()
-		reverify := func(reqCtx context.Context, retried func(string)) (consumer.Fiber, bool, error) {
+		reverify := func(reqCtx context.Context, retried func(string)) (clonedFiber, bool, error) {
 			cachedAttempt.Store(false)
-			waitReverifyFlight := func(fl *cloneFlight, hasLiveFiber bool, initiator bool) (consumer.Fiber, bool, error) {
+			waitReverifyFlight := func(fl *cloneFlight, hasLiveFiber bool, initiator bool) (clonedFiber, bool, error) {
 				select {
 				case <-fl.done:
 				default:
@@ -2030,9 +2259,9 @@ selectSlot:
 						pool.mu.Unlock()
 						router.observeReusePool(pool)
 						if reqCtx.Err() != nil {
-							return consumer.Fiber{}, true, reqCtx.Err()
+							return clonedFiber{}, true, reqCtx.Err()
 						}
-						return consumer.Fiber{}, hasLiveFiber || slotCap != 1, context.DeadlineExceeded
+						return clonedFiber{}, hasLiveFiber || slotCap != 1, context.DeadlineExceeded
 					}
 				}
 				if fl.promoted {
@@ -2048,9 +2277,9 @@ selectSlot:
 				router.observeReusePool(pool)
 				if fl.err != nil || dead || fl.fiber.Endpoint == "" {
 					if fl.err != nil {
-						return consumer.Fiber{}, fl.keep && !dead, fl.err
+						return clonedFiber{}, fl.keep && !dead, fl.err
 					}
-					return consumer.Fiber{}, false, fmt.Errorf("reuse slot closed during reverify")
+					return clonedFiber{}, false, fmt.Errorf("reuse slot closed during reverify")
 				}
 				f := fl.fiber
 				if !initiator {
@@ -2067,7 +2296,7 @@ selectSlot:
 				}
 				pool.mu.Unlock()
 				router.observeReusePool(pool)
-				return consumer.Fiber{}, false, fmt.Errorf("revision is draining")
+				return clonedFiber{}, false, fmt.Errorf("revision is draining")
 			}
 			if seatProxying && selected.proxying > 0 {
 				selected.proxying--
@@ -2079,9 +2308,9 @@ selectSlot:
 					pool.mu.Unlock()
 					router.observeReusePool(pool)
 					if reqCtx.Err() != nil {
-						return consumer.Fiber{}, true, reqCtx.Err()
+						return clonedFiber{}, true, reqCtx.Err()
 					}
-					return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+					return clonedFiber{}, hasLiveFiber, context.DeadlineExceeded
 				}
 				fl := selected.flight
 				fl.waiting++
@@ -2094,15 +2323,15 @@ selectSlot:
 			if reqCtx.Err() != nil {
 				pool.mu.Unlock()
 				router.observeReusePool(pool)
-				return consumer.Fiber{}, hasLiveFiber, reqCtx.Err()
+				return clonedFiber{}, hasLiveFiber, reqCtx.Err()
 			}
 			if !time.Now().Before(deadline) {
 				pool.mu.Unlock()
 				router.observeReusePool(pool)
-				return consumer.Fiber{}, hasLiveFiber, context.DeadlineExceeded
+				return clonedFiber{}, hasLiveFiber, context.DeadlineExceeded
 			}
-			startGrant := grant
-			if selected.client != nil && selected.client != grant.Client {
+			startGrant := slotGrant
+			if selected.client != nil && !sameHome(selected.client, slotGrant.Client) {
 				startGrant = HomeGrant{
 					UID:       selected.grantUID,
 					Token:     selected.token,
@@ -2110,6 +2339,8 @@ selectSlot:
 					MaxFibers: pool.limit,
 					Client:    selected.client,
 				}
+			} else if selected.client != nil {
+				startGrant.Client = selected.client
 			}
 			fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
 			selected.flight = fl
@@ -2135,7 +2366,7 @@ selectSlot:
 					}
 					nextGrant, finalErr, ok := router.nextRetryGrant(flightCtx, deadline, namespace, revision, curGrant, revErr, retried)
 					if !ok {
-						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, consumer.Fiber{}, keepRunning, finalErr)
+						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, clonedFiber{}, keepRunning, finalErr)
 						return
 					}
 					if curHeld {
@@ -2144,29 +2375,35 @@ selectSlot:
 					curGrant = nextGrant
 					curHeld = true
 					var switched slotRelease
+					var replacedConn FiberClient
 					var cannotSwitchShared bool
 					pool.mu.Lock()
-					if selected.client != nil && selected.client != curGrant.Client {
+					if selected.client != nil && !sameHome(selected.client, curGrant.Client) {
 						if selected.proxying > 0 {
 							cannotSwitchShared = true
 						} else {
 							switched = pool.releaseForLocked(selected)
 							selected.session = fmt.Sprintf("%s-%d", curGrant.UID, router.sequence.Add(1))
 							selected.grantUID = ""
-							selected.fiber = consumer.Fiber{}
+							selected.fiber = clonedFiber{}
 							selected.client = curGrant.Client
 							selected.token, selected.expiresAt = "", time.Time{}
 							selected.watchEpoch, selected.watchSeq, selected.departures = 0, 0, 0
 							selected.departuresKnown, selected.endpointVerified = false, false
 							curHeld = false
 						}
+					} else if selected.client != nil && selected.client != curGrant.Client && selected.proxying == 0 {
+						replacedConn = selected.client
+						selected.client = curGrant.Client
+						curHeld = false
 					} else if selected.client == nil {
 						selected.client = curGrant.Client
 						curHeld = false
 					}
 					pool.mu.Unlock()
+					drop(replacedConn)
 					if cannotSwitchShared {
-						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, consumer.Fiber{}, false, revErr)
+						router.completeFlight(pool, selected, fl, slotCap, curGrant.UID, clonedFiber{}, false, revErr)
 						return
 					}
 					router.endSlotLater(switched)
@@ -2178,13 +2415,13 @@ selectSlot:
 			} else {
 				if !router.enter() {
 					shutErr := fmt.Errorf("fiber-router is shutting down")
-					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, consumer.Fiber{}, false, shutErr)
-					return consumer.Fiber{}, false, shutErr
+					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, clonedFiber{}, false, shutErr)
+					return clonedFiber{}, false, shutErr
 				}
 				if err := hold(startGrant.Client); err != nil {
 					router.releases.Done()
-					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, consumer.Fiber{}, false, err)
-					return consumer.Fiber{}, false, err
+					router.completeFlight(pool, selected, fl, slotCap, startGrant.UID, clonedFiber{}, false, err)
+					return clonedFiber{}, false, err
 				}
 				go func() {
 					defer router.releases.Done()
@@ -2201,12 +2438,13 @@ selectSlot:
 		if held {
 			drop(grant.Client)
 		}
+		drop(replacedSameHome)
 		router.endSlotLater(staleRel)
 		finish(LeaseOK)
 		if request.Err() != nil {
-			return consumer.Fiber{}, nil, nil, request.Err()
+			return clonedFiber{}, nil, nil, request.Err()
 		}
-		return consumer.Fiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
+		return clonedFiber{}, nil, nil, &consumer.Shed{RetryAfter: time.Second}
 	}
 
 	fl := &cloneFlight{done: make(chan struct{}), waiting: 1}
@@ -2217,6 +2455,7 @@ selectSlot:
 	if held {
 		drop(grant.Client)
 	}
+	drop(replacedSameHome)
 	// Off the request path, since a hung home would hold it for the whole
 	// release timeout. The stale slot's hold keeps that connection open
 	// until the release ends, and the new session has a name of its own.
@@ -2226,27 +2465,27 @@ selectSlot:
 	}
 	if slotCap == 1 {
 		fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-			request, deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+			request, deadline, whole, waited, slotCap, namespace, revision, slotGrant, pool, selected,
 		)
 		router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
 	} else {
 		if !router.enter() {
 			shutErr := fmt.Errorf("fiber-router is shutting down")
-			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, shutErr)
+			router.completeFlight(pool, selected, fl, slotCap, grantUID, clonedFiber{}, false, shutErr)
 			finish(LeaseDestroySlot)
-			return consumer.Fiber{}, nil, nil, shutErr
+			return clonedFiber{}, nil, nil, shutErr
 		}
-		if err := hold(grant.Client); err != nil {
+		if err := hold(slotGrant.Client); err != nil {
 			router.releases.Done()
-			router.completeFlight(pool, selected, fl, slotCap, grantUID, consumer.Fiber{}, false, err)
+			router.completeFlight(pool, selected, fl, slotCap, grantUID, clonedFiber{}, false, err)
 			finish(LeaseDestroySlot)
-			return consumer.Fiber{}, nil, nil, err
+			return clonedFiber{}, nil, nil, err
 		}
 		go func() {
 			defer router.releases.Done()
-			defer drop(grant.Client)
+			defer drop(slotGrant.Client)
 			fiber, keepRunning, cloneErr := router.cloneReuseSlot(
-				context.Background(), deadline, whole, waited, slotCap, namespace, revision, grant, pool, selected,
+				context.Background(), deadline, whole, waited, slotCap, namespace, revision, slotGrant, pool, selected,
 			)
 			router.completeFlight(pool, selected, fl, slotCap, grantUID, fiber, keepRunning, cloneErr)
 		}()
@@ -2601,7 +2840,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 	cachedReadyAt := start.Add(initialAcquired)
 	cloneMS := initialAcquired.Milliseconds()
 	if reverify == nil {
-		recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
+		recordAcquireSuccess(fiber.Fiber, initialAcquired, cachedReadyAt)
 	}
 	transitionStage("proxy")
 	if !allowConcurrent {
@@ -2652,7 +2891,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 				if reverify != nil {
 					recordReuseCache("hit")
 				}
-				recordAcquireSuccess(fiber, initialAcquired, cachedReadyAt)
+				recordAcquireSuccess(fiber.Fiber, initialAcquired, cachedReadyAt)
 				if allowConcurrent {
 					if clientCtx.Err() != nil && !errors.Is(revisionCtx.Err(), context.DeadlineExceeded) {
 						outcome = LeaseClientCanceled
@@ -2668,10 +2907,10 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			panic(failure)
 		}
 	}()
-	serveProxy := func(currentFiber consumer.Fiber, idleOnly bool) bool {
+	serveProxy := func(currentFiber clonedFiber, idleOnly bool) bool {
 		target, parseErr := url.Parse(strings.Replace(currentFiber.Endpoint, "tcp://", "http://", 1))
 		if parseErr != nil || target.Scheme != "http" || target.Host == "" {
-			recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+			recordAcquireSuccess(currentFiber.Fiber, initialAcquired, cachedReadyAt)
 			outcome = LeaseDestroySlot
 			http.Error(w, "Fiberd returned an invalid HTTP fiber endpoint", http.StatusBadGateway)
 			return false
@@ -2686,7 +2925,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		proxy.FlushInterval = -1
 		proxy.ModifyResponse = func(response *http.Response) error {
 			if idleOnly {
-				recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+				recordAcquireSuccess(currentFiber.Fiber, initialAcquired, cachedReadyAt)
 			}
 			if response.StatusCode == http.StatusSwitchingProtocols {
 				if connection, ok := response.Body.(io.ReadWriteCloser); ok {
@@ -2711,7 +2950,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 				return
 			}
 			if idleOnly {
-				recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+				recordAcquireSuccess(currentFiber.Fiber, initialAcquired, cachedReadyAt)
 			}
 			recorder.fail()
 			log.Printf("proxy revision %s fiber %s endpoint %s: %v", revision.Revision, currentFiber.ID, currentFiber.Endpoint, proxyErr)
@@ -2737,6 +2976,12 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			http.Error(w, "the Revision's Fiber did not answer", http.StatusBadGateway)
 		}
 		reqCtx := context.WithValue(ctx, fiberPoolIDKey{}, currentFiber.ID)
+		reqCtx = WithFiberHandoffCertContext(
+			reqCtx,
+			currentFiber.RoutingKey,
+			currentFiber.serverPubCertPEM,
+			currentFiber.callerCert,
+		)
 		origBody := request.Body
 		if idleOnly {
 			reqCtx = context.WithValue(reqCtx, idleOnlyDialKey{}, true)
@@ -2749,7 +2994,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 		proxy.ServeHTTP(w, proxyReq)
 		if idleOnly && !needsReverify {
 			recordReuseCache("hit")
-			recordAcquireSuccess(currentFiber, initialAcquired, cachedReadyAt)
+			recordAcquireSuccess(currentFiber.Fiber, initialAcquired, cachedReadyAt)
 		}
 		return needsReverify
 	}
@@ -2768,7 +3013,7 @@ func (router *Router) ServeHTTP(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		fiber = reverified
-		recordAcquireSuccess(fiber, totalAcquired, time.Time{})
+		recordAcquireSuccess(fiber.Fiber, totalAcquired, time.Time{})
 		transitionStage("proxy")
 		serveProxy(fiber, false)
 	}
