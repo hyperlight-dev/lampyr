@@ -3,19 +3,60 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs::File, io::Read};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use hyperlight_unikraft::{AllowList, NetworkPolicy};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::artifact::{Artifact, Capability, Operation};
 use crate::host::Host;
 use crate::provider::{Authorization, Provider, Request};
 use crate::workspace::Directory;
+
+pub(crate) fn acquire_lock(
+    path: &Path,
+    cancellation: &crate::runtime::Cancellation,
+    description: &str,
+) -> Result<File> {
+    acquire_lock_for(path, cancellation, description, Duration::from_secs(30))
+}
+
+pub(crate) fn acquire_lock_for(
+    path: &Path,
+    cancellation: &crate::runtime::Cancellation,
+    description: &str,
+    timeout: Duration,
+) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                ensure!(!cancellation.is_cancelled(), "{description} lock cancelled");
+                ensure!(
+                    Instant::now() < deadline,
+                    "another command is using the {description}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("lock {description}"));
+            }
+        }
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -137,6 +178,59 @@ impl Installation {
         artifact: Option<&Path>,
         cancellation: crate::runtime::Cancellation,
     ) -> Result<Self> {
+        Self::open_with_lock(
+            Some(root),
+            provider,
+            name,
+            workspace_root,
+            artifact,
+            cancellation,
+            "installation.lock",
+        )
+    }
+
+    fn open_for_credential(
+        provider: &str,
+        name: &str,
+        cancellation: crate::runtime::Cancellation,
+    ) -> Result<Self> {
+        crate::project::validate_name(provider)?;
+        crate::project::validate_name(name)?;
+        let record = crate::platform::home_dir()?
+            .join("installations")
+            .join(provider)
+            .join(name)
+            .join("host/installation.json");
+        match std::fs::symlink_metadata(record) {
+            Ok(metadata) => ensure!(
+                metadata.is_file(),
+                "credential installation identity must be a file"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                bail!("credential installation does not exist")
+            }
+            Err(error) => return Err(error).context("inspect credential installation"),
+        }
+        Self::open_with_lock(
+            None,
+            provider,
+            name,
+            None,
+            None,
+            cancellation,
+            "credential.lock",
+        )
+    }
+
+    fn open_with_lock(
+        root: Option<&Path>,
+        provider: &str,
+        name: &str,
+        workspace_root: Option<&Path>,
+        artifact: Option<&Path>,
+        cancellation: crate::runtime::Cancellation,
+        lock_name: &str,
+    ) -> Result<Self> {
         crate::project::validate_name(provider)?;
         crate::project::validate_name(name)?;
         let selected_workspace = workspace_root
@@ -151,16 +245,11 @@ impl Installation {
             .join(name);
         let installation_root = Directory::private(&directory)?;
         let host_state = Arc::new(Directory::private(installation_root.root().join("host"))?);
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let lock = options.open(host_state.root().join("installation.lock"))?;
-        lock.try_lock()
-            .context("another command is using this installation")?;
+        let lock = acquire_lock(
+            &host_state.root().join(lock_name),
+            &cancellation,
+            "installation",
+        )?;
         let (mut record, workspace_root, created) =
             if let Some(value) = host_state.read_state("installation")? {
                 let record: Record =
@@ -187,6 +276,7 @@ impl Installation {
                 }
                 (record, workspace_root, false)
             } else {
+                let root = root.context("credential installation does not exist")?;
                 let workspace_root = match selected_workspace {
                     Some(workspace) => workspace,
                     None => crate::customer_workspace::discover(&std::env::current_dir()?)?,
@@ -259,7 +349,10 @@ impl Installation {
             source,
             artifact,
             artifact_sha256,
-            root: root.canonicalize()?,
+            root: root
+                .map(Path::canonicalize)
+                .transpose()?
+                .unwrap_or_default(),
             workspace_root,
             cancellation,
             _lock: lock,
@@ -422,6 +515,14 @@ impl Installation {
         let mut provider = self.provider(operation, host)?;
         self.invoke_with(&mut provider, operation, config, host)
     }
+
+    pub fn supports_operation(&self, operation: Operation) -> Result<bool> {
+        Ok(self
+            .load_artifact()?
+            .manifest
+            .operations
+            .contains_key(&operation))
+    }
 }
 
 fn usable_resolver_config(configuration: &str) -> Option<String> {
@@ -503,16 +604,20 @@ pub fn forget_auth(provider: &str, name: &str) -> Result<()> {
     if !root.try_exists()? {
         return Ok(());
     }
+
     let installation_root = Directory::private(&root)?;
     let directory = Directory::private(installation_root.root().join("host"))?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.root().join("installation.lock"))?;
-    lock.try_lock()
-        .context("another command is using this installation")?;
+    let cancellation = crate::runtime::Cancellation::default();
+    let _lock = acquire_lock(
+        &directory.root().join("installation.lock"),
+        &cancellation,
+        "installation",
+    )?;
+    let _auth_lock = acquire_lock(
+        &installation_root.root().join("auth.lock"),
+        &cancellation,
+        "provider authentication cache",
+    )?;
     let path = installation_root.root().join("auth");
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -525,11 +630,40 @@ pub fn forget_auth(provider: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn cluster_credential(provider: &str, name: &str, host: &Host) -> Result<Value> {
+    let installation =
+        Installation::open_for_credential(provider, name, host.cancellation.clone())?;
+    ensure!(
+        installation.supports_operation(Operation::Credential)?,
+        "provider does not issue Kubernetes credentials"
+    );
+    let credential = installation.invoke(
+        Operation::Credential,
+        json!({"name":name,"interactive":false}),
+        host,
+    )?;
+    ensure!(
+        credential["apiVersion"] == "client.authentication.k8s.io/v1"
+            && credential["kind"] == "ExecCredential"
+            && credential["status"]["token"]
+                .as_str()
+                .is_some_and(|token| !token.is_empty())
+            && credential["status"]["expirationTimestamp"]
+                .as_str()
+                .is_some_and(|expires| !expires.is_empty()),
+        "provider returned an invalid Kubernetes exec credential"
+    );
+    Ok(credential)
+}
+
 #[cfg(test)]
 mod resolver_tests {
     use super::*;
     use crate::artifact::{FileDigest, Manifest};
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    static ENVIRONMENT: Mutex<()> = Mutex::new(());
 
     fn test_artifact(provider: &str) -> tempfile::TempDir {
         let directory = tempfile::tempdir().unwrap();
@@ -580,6 +714,41 @@ mod resolver_tests {
         assert!(error.contains(&expected_path.display().to_string()));
         assert!(!error.contains("just azure::build"));
         assert!(error.contains("--provider-artifact"));
+    }
+
+    #[test]
+    fn missing_credential_installation_leaves_no_workspace_or_home_state() {
+        let _environment = ENVIRONMENT.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let home = directory.path().join("home");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("lampyr.workspace.yaml"),
+            "apiVersion: lampyr.dev/v1alpha1\nkind: Workspace\n",
+        )
+        .unwrap();
+        let previous_home = std::env::var_os("LAMPYR_HOME");
+        let previous_directory = std::env::current_dir().unwrap();
+        unsafe {
+            std::env::set_var("LAMPYR_HOME", &home);
+        }
+        std::env::set_current_dir(&workspace).unwrap();
+        let result = Installation::open_for_credential(
+            "azure",
+            "missing",
+            crate::runtime::Cancellation::default(),
+        );
+        std::env::set_current_dir(previous_directory).unwrap();
+        unsafe {
+            match previous_home {
+                Some(value) => std::env::set_var("LAMPYR_HOME", value),
+                None => std::env::remove_var("LAMPYR_HOME"),
+            }
+        }
+        assert!(result.is_err());
+        assert!(!workspace.join("infra/azure/missing").exists());
+        assert!(!home.join("installations/azure/missing").exists());
     }
 
     #[test]
