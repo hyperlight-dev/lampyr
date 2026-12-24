@@ -7,12 +7,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/fiberd/pkg/handoff"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	filterextprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -30,9 +32,11 @@ import (
 // or returning the Fiber slot when the HTTP response or stream ends.
 type ExtProcServer struct {
 	extprocv3.UnimplementedExternalProcessorServer
-	Router  *fiberdintegration.Router
-	Table   *Table
-	BaseCtx context.Context
+	Router     *fiberdintegration.Router
+	Table      *Table
+	HandoffDNS *HandoffDNS
+	HandoffTLS *HandoffTLSStore
+	BaseCtx    context.Context
 }
 
 func headerVal(hv *corev3.HeaderValue) string {
@@ -52,7 +56,7 @@ func headerOption(key, value string) *corev3.HeaderValueOption {
 	}
 }
 
-func extractRouteID(req *extprocv3.ProcessingRequest) string {
+func extractRouteMetaString(req *extprocv3.ProcessingRequest, key string) string {
 	meta := req.GetMetadataContext()
 	if meta == nil {
 		return ""
@@ -61,11 +65,19 @@ func extractRouteID(req *extprocv3.ProcessingRequest) string {
 	if !ok || ns == nil {
 		return ""
 	}
-	field, ok := ns.Fields["id"]
+	field, ok := ns.Fields[key]
 	if !ok || field == nil {
 		return ""
 	}
 	return field.GetStringValue()
+}
+
+func extractRouteID(req *extprocv3.ProcessingRequest) string {
+	return extractRouteMetaString(req, "id")
+}
+
+func extractRouteTLSGen(req *extprocv3.ProcessingRequest) string {
+	return extractRouteMetaString(req, "tlsGen")
 }
 
 func immediateError(status int, body, retryAfter string, extra ...*corev3.HeaderValueOption) *extprocv3.ProcessingResponse {
@@ -230,6 +242,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	traceCtx := otel.GetTextMapPropagator().Extract(reqCtx, inTrace)
 
 	routeID := extractRouteID(first)
+	matchedTLSGen := extractRouteTLSGen(first)
+	matchedTLS := s.HandoffTLS.matchedGeneration(matchedTLSGen)
 	if routeID == "" {
 		return stream.Send(immediateError(http.StatusBadRequest, "invalid Knative Route selection\n", ""))
 	}
@@ -250,19 +264,39 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		routeDeadline = time.Now().Add(rule.Timeout)
 	}
 
-	// ExtProc delegates upstream connection pooling to agentgateway (which pools
-	// by host:port rather than FiberID); BeginUpgradeAcquisition verifies any
-	// cached reuse endpoint via Clone(ATTACH) while paying zero extra RPCs on
-	// fresh Revisions.
-	lease, failure := s.Router.BeginUpgradeAcquisition(
-		fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout),
-		split.Namespace,
-		split.Revision,
-		method,
-		path,
-	)
+	// ext_proc cannot invoke Lease.Reverify after returning RequestHeaders, so
+	// BeginUpgradeAcquisition synchronously verifies/resumes reuse sessions via
+	// Clone(ATTACH) while agentgateway keeps TLS 1.3 connections pooled per
+	// `<routing_key>.fiberd` SNI with zero local HTTP proxy hop.
+	acqCtx := fiberdintegration.WithRouteTimeout(traceCtx, rule.Timeout)
+	acquireOnce := func() (*fiberdintegration.Lease, *fiberdintegration.AcquireFailure) {
+		return s.Router.BeginUpgradeAcquisition(acqCtx, split.Namespace, split.Revision, method, path)
+	}
+	lease, failure := acquireOnce()
 	if failure != nil {
 		return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+	}
+	if lease.IsHandoff() && s.HandoffTLS != nil {
+		if !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
+			if matchedTLSGen == "" {
+				_ = s.HandoffTLS.SyncClientCert(reqCtx)
+			} else {
+				s.HandoffTLS.TriggerSyncClientCertAsync()
+			}
+		}
+		if !(matchedTLSGen != "" && matchedTLS.coversCaller(lease.CallerCert)) &&
+			!s.HandoffTLS.MatchesConfirmedClientLeaf(lease.CallerCert) &&
+			!s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
+			if lease.EvictForRotation() {
+				lease, failure = acquireOnce()
+				if failure != nil {
+					return stream.Send(immediateError(failure.Status, failure.Body, failure.RetryAfter))
+				}
+			} else {
+				s.HandoffTLS.DeferRevisionDirectTLS(split.Namespace + "/" + split.Revision)
+				return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS rotation draining active stream\n", "1"))
+			}
+		}
 	}
 
 	effectiveDeadline := lease.Deadline
@@ -276,10 +310,86 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 		lease.Finish(recordedStatus, outcome)
 	}()
 
-	if lease.IsHandoff() {
+	if lease.IsHandoff() != split.Handoff {
 		recordedStatus = http.StatusServiceUnavailable
 		outcome = fiberdintegration.LeaseDestroySlot
 		return stream.Send(immediateError(http.StatusServiceUnavailable, "Revision endpoint mode rollout in progress\n", "1"))
+	}
+
+	fiberTarget := lease.EndpointHostPort
+	cloneKind := lease.CloneKind
+	cloneMS := lease.CloneMS
+	if lease.IsHandoff() {
+		routingKey := lease.RoutingKey
+		endpointHostPort := lease.EndpointHostPort
+		serverPubCertPEM := lease.ServerPubCertPEM
+		hostIP, portStr, splitErr := net.SplitHostPort(endpointHostPort)
+		if splitErr != nil || hostIP == "" || portStr == "" {
+			recordedStatus = http.StatusBadGateway
+			outcome = fiberdintegration.LeaseDestroySlot
+			return stream.Send(immediateError(http.StatusBadGateway, "Fiberd returned an invalid handoff endpoint\n", ""))
+		}
+		if s.HandoffDNS != nil {
+			if dnsErr := s.HandoffDNS.Register(routingKey, hostIP, effectiveDeadline); dnsErr != nil {
+				recordedStatus = http.StatusBadGateway
+				outcome = fiberdintegration.LeaseDestroySlot
+				return stream.Send(immediateError(http.StatusBadGateway, "failed to register handoff DNS route\n", ""))
+			}
+		}
+		fiberTarget = routingKey + handoff.Suffix + ":" + portStr
+		if s.HandoffTLS != nil {
+			splitKey := split.Namespace + "/" + split.Revision
+			if !s.HandoffTLS.MatchesRevisionUID(splitKey, lease.RevisionUID) {
+				recordedStatus = http.StatusServiceUnavailable
+				outcome = fiberdintegration.LeaseDestroySlot
+				return stream.Send(immediateError(http.StatusServiceUnavailable, "Knative Revision rollout in progress\n", "1"))
+			}
+			var pubCertConfirmed, callerConfirmed bool
+			if matchedTLSGen != "" {
+				pubCertConfirmed, callerConfirmed = s.HandoffTLS.matchedGenerationCovers(matchedTLS, serverPubCertPEM, lease.CallerCert)
+			} else {
+				pubCertConfirmed = s.HandoffTLS.GenerationCoversPubCert("", splitKey, serverPubCertPEM)
+				callerConfirmed = s.HandoffTLS.GenerationCoversCallerCert("", lease.CallerCert)
+			}
+			if !pubCertConfirmed || !callerConfirmed {
+				if matchedTLSGen != "" {
+					if !pubCertConfirmed && serverPubCertPEM != "" {
+						s.HandoffTLS.TriggerEnsureRevisionUIDTrustedAsync(splitKey, lease.RevisionUID, serverPubCertPEM)
+					}
+					if !callerConfirmed || !s.HandoffTLS.MatchesDiskClientLeaf(lease.CallerCert) {
+						s.HandoffTLS.TriggerSyncClientCertAsync()
+					}
+					recordedStatus = http.StatusServiceUnavailable
+					if split.Reuse {
+						outcome = fiberdintegration.LeaseOK
+					} else {
+						outcome = fiberdintegration.LeaseDestroySlot
+					}
+					return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS reload in progress\n", "1"))
+				}
+				if !callerConfirmed {
+					if syncErr := s.HandoffTLS.SyncClientCert(reqCtx); syncErr != nil {
+						recordedStatus = http.StatusServiceUnavailable
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff client TLS sync pending\n", "1"))
+					}
+				}
+				if !pubCertConfirmed {
+					if serverPubCertPEM == "" {
+						recordedStatus = http.StatusServiceUnavailable
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS public certificate unavailable\n", "1"))
+					}
+					if tlsErr := s.HandoffTLS.EnsureRevisionUIDTrusted(reqCtx, splitKey, lease.RevisionUID, serverPubCertPEM); tlsErr != nil {
+						if reqCtx.Err() != nil {
+							recordedStatus = 499
+							outcome = cancelOutcome(lease)
+							return reqCtx.Err()
+						}
+						recordedStatus = http.StatusServiceUnavailable
+						return stream.Send(immediateError(http.StatusServiceUnavailable, "gateway handoff TLS trust reload pending\n", "1"))
+					}
+				}
+			}
+		}
 	}
 
 	sender := newExtProcSender(stream)
@@ -289,7 +399,7 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 
 	dynMeta := &structpb.Struct{
 		Fields: map[string]*structpb.Value{
-			"fiberTarget": structpb.NewStringValue(lease.EndpointHostPort),
+			"fiberTarget": structpb.NewStringValue(fiberTarget),
 		},
 	}
 
@@ -366,8 +476,8 @@ func (s *ExtProcServer) Process(stream extprocv3.ExternalProcessor_ProcessServer
 	}
 
 	cloneHeaders := []*corev3.HeaderValueOption{
-		headerOption("x-fiberd-clone-ms", strconv.FormatInt(lease.CloneMS, 10)),
-		headerOption("x-fiberd-clone", lease.CloneKind),
+		headerOption("x-fiberd-clone-ms", strconv.FormatInt(cloneMS, 10)),
+		headerOption("x-fiberd-clone", cloneKind),
 	}
 
 	return s.awaitResponse(stream, sender, reqCtx, lease, effectiveDeadline, deadlineTimer, cloneHeaders, &recordedStatus, &outcome)

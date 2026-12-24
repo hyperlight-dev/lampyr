@@ -203,6 +203,7 @@ const (
 	LeaseOK LeaseOutcome = iota
 	LeaseClientCanceled
 	LeaseUpstreamFailed
+	LeaseEvictIfIdle
 	LeaseDestroySlot
 )
 
@@ -256,6 +257,7 @@ type routerSlot struct {
 	active           int
 	proxying         int
 	flight           *cloneFlight
+	retireWhenIdle   bool
 	dead             bool
 	lastUse          time.Time
 }
@@ -319,6 +321,7 @@ type watchSeqKey struct {
 type routerPool struct {
 	mu                  sync.Mutex
 	namespace, revision string
+	revisionUID         string
 	slots               []*routerSlot
 	waiters             []*slotWaiter
 	minWatchSeq         map[watchSeqKey]uint64
@@ -413,13 +416,22 @@ type Router struct {
 	// available).
 	ClientCert func() (tls.Certificate, error)
 	// OnHandoffPubCert is notified whenever a handoff Fiber is cloned with a
-	// verified public X.509 server certificate (alongside the Fiber's pinned
-	// callerCert) so external proxies such as agentgateway can materialize
-	// per-Revision backendTLS trust files once any pre-rotation slots drain.
-	OnHandoffPubCert func(namespace, revision, serverPubCertPEM string, callerCert *tls.Certificate)
-	readyGate        atomic.Bool
-	observer   func(RequestMetric)
-	requests   *requestTracker
+	// verified public X.509 server certificate (alongside the Revision's UID
+	// and the Fiber's pinned callerCert) so external proxies such as
+	// agentgateway can materialize UID-bound per-Revision backendTLS trust
+	// files once any pre-rotation slots drain.
+	OnHandoffPubCert func(namespace, revision, revisionUID, serverPubCertPEM string, callerCert *tls.Certificate)
+	// OnRevisionUIDChanged is notified whenever a RevisionRoute's Kubernetes
+	// UID is added or replaced under the same namespace/name so external trust
+	// stores invalidate any prior UID's state immediately.
+	OnRevisionUIDChanged func(namespace, revision, newUID string)
+	// OnReuseSlotDrained is notified whenever a reuse slot is removed from its
+	// pool so rotation/overflow watchers can re-promote direct TLS once all
+	// pre-rotation or overflowed slots have drained.
+	OnReuseSlotDrained func(namespace, revision string)
+	readyGate          atomic.Bool
+	observer           func(RequestMetric)
+	requests           *requestTracker
 }
 
 // SetReady controls whether ProbeHandler answers 200 on /readyz.
@@ -1012,10 +1024,12 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		}
 	}
 	var resetKeys []string
+	var uidNotifies [][3]string
 	for key, next := range revisions {
 		previous, hadPrev := router.revisions[key]
 		if (!hadPrev && next.UID != "") || (hadPrev && previous.UID != "" && next.UID != "" && previous.UID != next.UID) {
 			resetKeys = append(resetKeys, key)
+			uidNotifies = append(uidNotifies, [3]string{next.Namespace, next.Revision, next.UID})
 		}
 	}
 	type revisionResetter interface {
@@ -1063,6 +1077,11 @@ func (router *Router) applyRevisions(revisions map[string]RevisionRoute) {
 		pool.mu.Unlock()
 	}
 	router.mu.Unlock()
+	if router.OnRevisionUIDChanged != nil {
+		for _, n := range uidNotifies {
+			router.OnRevisionUIDChanged(n[0], n[1], n[2])
+		}
+	}
 	for _, pool := range removed {
 		router.endPool(pool, true, time.Now())
 	}
@@ -1183,6 +1202,24 @@ func (router *Router) endPool(pool *routerPool, closePool bool, now time.Time) {
 	}
 }
 
+func (router *Router) notifySlotDrained(rel slotRelease) {
+	if router == nil || router.OnReuseSlotDrained == nil ||
+		rel.session == "" || rel.namespace == "" || rel.revision == "" {
+		return
+	}
+	router.releaseMu.Lock()
+	closing := router.closing
+	router.releaseMu.Unlock()
+	if !closing {
+		router.OnReuseSlotDrained(rel.namespace, rel.revision)
+	}
+}
+
+func (router *Router) finishEndSlot(rel slotRelease) {
+	router.release(rel)
+	drop(rel.client)
+}
+
 // endSlotLater is endSlot in the background, so a frozen home, whose
 // release takes its whole timeout, holds up neither a request nor the
 // reload loop's sweeps.
@@ -1190,13 +1227,14 @@ func (router *Router) endSlotLater(rel slotRelease) {
 	if rel.client == nil {
 		return
 	}
+	router.notifySlotDrained(rel)
 	if !router.enter() {
-		router.endSlot(rel)
+		router.finishEndSlot(rel)
 		return
 	}
 	go func() {
 		defer router.releases.Done()
-		router.endSlot(rel)
+		router.finishEndSlot(rel)
 	}()
 }
 
@@ -1218,8 +1256,132 @@ func (router *Router) endSlot(rel slotRelease) {
 	if rel.client == nil {
 		return
 	}
-	router.release(rel)
-	drop(rel.client)
+	router.notifySlotDrained(rel)
+	router.finishEndSlot(rel)
+}
+
+// HasUnrotatedReuseSlot reports whether `namespace/revision` still has any live
+// reuse slot (or in-flight initial clone) that is not pinned to `wantCallerLeafDER`.
+func (router *Router) HasUnrotatedReuseSlot(namespace, revision string, wantCallerLeafDER []byte) bool {
+	if router == nil || len(wantCallerLeafDER) == 0 {
+		return false
+	}
+	router.mu.RLock()
+	pool := router.pools[namespace+"/"+revision]
+	router.mu.RUnlock()
+	if pool == nil {
+		return false
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	for _, slot := range pool.slots {
+		if slot.dead {
+			continue
+		}
+		if slot.fiber.ID == "" {
+			if slot.flight != nil {
+				return true
+			}
+			continue
+		}
+		if slot.fiber.RoutingKey == "" {
+			continue
+		}
+		if slot.fiber.callerCert == nil ||
+			len(slot.fiber.callerCert.Certificate) == 0 ||
+			!bytes.Equal(slot.fiber.callerCert.Certificate[0], wantCallerLeafDER) {
+			return true
+		}
+	}
+	return false
+}
+
+// RetireUnmatchedReuseSlots marks busy reuse slots whose caller leaf does not
+// match `wantCallerLeafDER` for pending retirement (`retireWhenIdle = true`)
+// and immediately evicts any idle unmatched slots.
+func (router *Router) RetireUnmatchedReuseSlots(namespace, revision string, wantCallerLeafDER []byte) {
+	if len(wantCallerLeafDER) == 0 {
+		return
+	}
+	router.RetireReuseSlotsByLeaf(namespace, revision, func(leaf []byte) bool {
+		return !bytes.Equal(leaf, wantCallerLeafDER)
+	})
+}
+
+// RetireReuseSlotsByLeaf retires HANDOFF slots whose leaf matches retire.
+// The predicate runs under the pool lock and must not call the router.
+func (router *Router) RetireReuseSlotsByLeaf(namespace, revision string, retire func([]byte) bool) {
+	if router == nil {
+		return
+	}
+	router.mu.RLock()
+	pool := router.pools[namespace+"/"+revision]
+	router.mu.RUnlock()
+	if pool == nil {
+		return
+	}
+	var idleReleases []slotRelease
+	pool.mu.Lock()
+	if !pool.closed {
+		kept := pool.slots[:0]
+		for _, slot := range pool.slots {
+			if slot.dead {
+				kept = append(kept, slot)
+				continue
+			}
+			var leaf []byte
+			if cert := slot.fiber.callerCert; cert != nil && len(cert.Certificate) > 0 {
+				leaf = cert.Certificate[0]
+			}
+			if slot.fiber.ID == "" || slot.fiber.RoutingKey == "" || !retire(leaf) {
+				kept = append(kept, slot)
+				continue
+			}
+			if slot.active == 0 && slot.flight == nil {
+				slot.dead = true
+				idleReleases = append(idleReleases, pool.releaseForLocked(slot))
+				continue
+			}
+			slot.retireWhenIdle = true
+			kept = append(kept, slot)
+		}
+		pool.slots = kept
+		if len(idleReleases) > 0 {
+			pruneWatchWatermarksLocked(pool)
+			pool.syncBusyLocked()
+		}
+	}
+	pool.mu.Unlock()
+	if len(idleReleases) > 0 {
+		router.observeReusePool(pool)
+		for _, rel := range idleReleases {
+			router.endSlotLater(rel)
+		}
+	}
+}
+
+// LiveReuseServerPubCerts returns the public X.509 server certificate PEMs
+// held by live reuse slots in `namespace/revision` matching `expectedUID`
+// (when non-empty).
+func (router *Router) LiveReuseServerPubCerts(namespace, revision, expectedUID string) []string {
+	if router == nil {
+		return nil
+	}
+	router.mu.RLock()
+	pool := router.pools[namespace+"/"+revision]
+	router.mu.RUnlock()
+	if pool == nil || (expectedUID != "" && pool.revisionUID != "" && pool.revisionUID != expectedUID) {
+		return nil
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	var out []string
+	for _, slot := range pool.slots {
+		if !slot.dead && slot.fiber.ID != "" && slot.fiber.serverPubCertPEM != "" {
+			out = append(out, slot.fiber.serverPubCertPEM)
+		}
+	}
+	return out
 }
 
 // resetConnectBackoff has client's connection try its home again at once,
@@ -1539,6 +1701,9 @@ func (router *Router) returnHandedSlot(pool *routerPool, handed *routerSlot) {
 	var staleRel slotRelease
 	var replacement *routerSlot
 	pool.mu.Lock()
+	if handed.retireWhenIdle && handed.active <= 1 && handed.flight == nil {
+		handed.dead = true
+	}
 	if !pool.closed && !handed.dead {
 		if next := pool.popWaiterLocked(handed, false); next != nil {
 			next.ch <- handed
@@ -1668,7 +1833,7 @@ func (router *Router) cloneReuseSlot(
 	pruneWatchWatermarksLocked(pool)
 	pool.mu.Unlock()
 	if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-		router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
+		router.OnHandoffPubCert(namespace, revision, pool.revisionUID, fiber.serverPubCertPEM, fiber.callerCert)
 	}
 	return fiber, true, nil
 }
@@ -1692,10 +1857,13 @@ func (router *Router) completeFlight(
 	fl.keep = keep
 	selected.flight = nil
 	selected.lastUse = time.Now()
+	if selected.retireWhenIdle && selected.active == 0 {
+		selected.dead = true
+	}
 	if err == nil && !selected.dead && !pool.closed && fiber.Endpoint != "" {
 		selected.proxying += fl.waiting
 		fl.promoted = true
-		for slotHasCapacity(selected.active, slotCap) {
+		for (!selected.retireWhenIdle || len(pool.slots) >= pool.limit) && slotHasCapacity(selected.active, slotCap) {
 			wasIdle := selected.active == 0
 			w := pool.popWaiterLocked(selected, !wasIdle)
 			if w == nil {
@@ -1744,12 +1912,19 @@ func (router *Router) completeFlight(
 		}
 		pruneWatchWatermarksLocked(pool)
 	}
+	errSession := selected.session
 	close(fl.done)
 	pool.syncBusyLocked()
 	pool.mu.Unlock()
 	router.observeReusePool(pool)
 	if shouldRelease {
 		router.releaseAndWakeReplacement(pool, destroyRel, replacement, false)
+	} else if err != nil {
+		router.notifySlotDrained(slotRelease{
+			namespace: pool.namespace,
+			revision:  pool.revision,
+			session:   errSession,
+		})
 	}
 }
 
@@ -1767,6 +1942,7 @@ func (router *Router) clone(
 	if execution.Mode == project.ExecutionFresh {
 		router.mu.RLock()
 		currentGeneration := router.generations[poolKey]
+		revUID := router.revisions[poolKey].UID
 		router.mu.RUnlock()
 		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
 			drop(grant.Client)
@@ -1785,13 +1961,14 @@ func (router *Router) clone(
 		}
 		router.mu.RLock()
 		currentGeneration = router.generations[poolKey]
+		curUID := router.revisions[poolKey].UID
 		router.mu.RUnlock()
-		if revisionGeneration != 0 && currentGeneration != revisionGeneration {
+		if (revisionGeneration != 0 && currentGeneration != revisionGeneration) || (revUID != "" && curUID != revUID) {
 			router.endSlot(slotRelease{client: grant.Client, id: fiber.ID})
 			return clonedFiber{}, nil, nil, errRevisionChanged
 		}
 		if router.OnHandoffPubCert != nil && fiber.RoutingKey != "" && fiber.serverPubCertPEM != "" {
-			router.OnHandoffPubCert(namespace, revision, fiber.serverPubCertPEM, fiber.callerCert)
+			router.OnHandoffPubCert(namespace, revision, revUID, fiber.serverPubCertPEM, fiber.callerCert)
 		}
 		return fiber, func(LeaseOutcome) { router.endSlot(slotRelease{client: grant.Client, id: fiber.ID}) }, nil, nil
 	}
@@ -1813,18 +1990,21 @@ func (router *Router) clone(
 	}
 	slotCap := int64(1)
 	slotTarget := 1.0
+	var revUID string
 	if rev, ok := router.revisions[poolKey]; ok {
 		slotCap = rev.SlotConcurrency(execution)
 		slotTarget = rev.SlotTarget(execution)
+		revUID = rev.UID
 	}
 	pool := router.pools[poolKey]
 	if pool == nil {
 		pool = &routerPool{
-			namespace:  namespace,
-			revision:   revision,
-			idle:       idle,
-			slotCap:    slotCap,
-			slotTarget: slotTarget,
+			namespace:   namespace,
+			revision:    revision,
+			revisionUID: revUID,
+			idle:        idle,
+			slotCap:     slotCap,
+			slotTarget:  slotTarget,
 		}
 		router.pools[poolKey] = pool
 	}
@@ -1865,14 +2045,17 @@ selectSlot:
 			if (slot.active > 0 || slot.flight != nil) && !sameHome(slot.client, grant.Client) {
 				continue
 			}
-			if selected == nil || slot.active < selected.active ||
-				(slot.active == selected.active && slot.endpointVerified && !selected.endpointVerified) {
+			if selected == nil ||
+				(selected.retireWhenIdle && !slot.retireWhenIdle) ||
+				(selected.retireWhenIdle == slot.retireWhenIdle && (slot.active < selected.active ||
+					(slot.active == selected.active && slot.endpointVerified && !selected.endpointVerified))) {
 				selected = slot
 			}
 		}
 		if selected != nil {
 			wouldExceedTarget := pool.wouldExceedTargetLocked(slotTarget)
-			if !wouldExceedTarget || len(pool.waiters) > 0 || len(pool.slots) >= grant.MaxFibers {
+			preferFreshOverRetiring := selected.retireWhenIdle && len(pool.waiters) == 0 && len(pool.slots) < grant.MaxFibers
+			if !preferFreshOverRetiring && (!wouldExceedTarget || len(pool.waiters) > 0 || len(pool.slots) >= grant.MaxFibers) {
 				selected.active++
 				break selectSlot
 			}
@@ -2058,8 +2241,11 @@ selectSlot:
 		}
 		if pool.closed ||
 			outcome == LeaseDestroySlot ||
+			((outcome == LeaseEvictIfIdle || selected.retireWhenIdle) && selected.active <= 1 && selected.flight == nil) ||
 			(outcome == LeaseUpstreamFailed && !wasCached) {
 			selected.dead = true
+		} else if outcome == LeaseEvictIfIdle {
+			selected.retireWhenIdle = true
 		}
 		if !selected.dead && slotCanHandoff(selected.active, slotCap) {
 			if waiter := pool.popWaiterLocked(selected, false); waiter != nil {
