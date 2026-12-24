@@ -3,14 +3,15 @@
 
 //! The TCP ports this helper's guests listen on.
 //!
-//! A guest's listening socket is a host socket at the address the app asks
-//! for, and a resumed guest re-binds the port it had when it was parked. So
-//! a port belongs to one fiber at a time, it comes from a range the kernel
-//! never hands out itself (no guest's bind to port 0, and no outgoing
-//! connection, can land on it), and before a fiber is reported serving,
-//! every listener on its port must be this process's. With all three, the
-//! listener a fiber's endpoint reaches is that fiber's guest, or the fiber
-//! fails to start.
+//! A guest's listening socket is a host socket on the fiber's own loopback
+//! address (`Claim::loopback`) at a port the host picks (fiber.rs,
+//! `guest_listens`), whatever the app asks for; the
+//! port here is the one the guest may bind, and a resumed guest binds the
+//! port it had when it was parked. So a port belongs to one fiber at a
+//! time, it comes from a range the kernel never hands out itself, and
+//! before a fiber is reported serving, every listener on its redirected
+//! port must be this process's. With all three, the listener a fiber's
+//! endpoint reaches is that fiber's guest, or the fiber fails to start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -43,6 +44,20 @@ pub struct Ports {
 pub struct Claim {
     pub port: u16,
     ports: Ports,
+}
+
+impl Claim {
+    /// The loopback address the fiber's guest listens on, its own as the
+    /// port is: hyperlight-unikraft binds every listener of the guest's
+    /// there, at a port the host picks. The host's ports are the kernel's
+    /// ephemeral ones, picked for every fiber alike, so one a guest's
+    /// listener has left may be another fiber's guest's next; at an
+    /// address of its own, a listener of this process's is this fiber's
+    /// guest's alone. Linux routes all of 127.0.0.0/8 to lo.
+    pub fn loopback(&self) -> Ipv4Addr {
+        let [high, low] = self.port.to_be_bytes();
+        Ipv4Addr::new(127, 1, high, low)
+    }
 }
 
 impl Drop for Claim {
@@ -214,35 +229,33 @@ fn ephemeral_range() -> Result<Option<RangeInclusive<u16>>> {
     }
 }
 
-/// This process's listening sockets on a port, by descriptor and
-/// identity, taken when every listener on the port was this process's.
+/// This process's listening sockets on a port that take the endpoint's
+/// connections, by descriptor and identity, taken when every listener on
+/// the port was this process's.
 ///
 /// Taking them asks the kernel for the port's listeners and looks for each
 /// among this process's descriptors. Checking that each is still the same
-/// socket and still listening costs two system calls, or three where
-/// sockets are told apart by inode, and one more for each that takes the
-/// endpoint's connections, whose device is read again: Linux lets
-/// SO_BINDTODEVICE change on a socket that already listens, and one moved
-/// off lo leaves 127.0.0.1 on its port free for a socket bound to lo. Its
-/// address cannot change once bound, nor can IPV6_V6ONLY. That is enough
-/// between takings: while they listen, Linux lets no other socket bind
-/// the port on an address whose connections they take, short of
-/// `SO_REUSEPORT` set by both the guest and a process of this helper's
-/// own user, which could then take every connection. Another address on
-/// the port (127.0.0.2, `::1`) can still be bound, but the endpoint's
-/// connections to 127.0.0.1 never reach it.
+/// socket and still listening costs three system calls, or four where
+/// sockets are told apart by inode, its device read again among them:
+/// Linux lets SO_BINDTODEVICE change on a socket that already listens,
+/// and one moved off lo leaves the endpoint's address on its port free
+/// for a socket bound to lo. Its address cannot change once bound, nor
+/// can IPV6_V6ONLY. That is enough between takings: while they listen,
+/// Linux lets no other socket bind the port on an address whose
+/// connections they take, short of `SO_REUSEPORT` set by both the guest
+/// and a process of this helper's own user, which could then take every
+/// connection. Another address on the port (another fiber's, `::1`) can
+/// still be bound, but the endpoint's connections never reach it.
 pub struct Listeners {
     sockets: Vec<Held>,
 }
 
-/// One of the listeners, as it was taken.
+/// One of the listeners, as it was taken: bound to no device or to lo, so
+/// it must stay so bound.
 #[derive(Clone, Copy)]
 struct Held {
     fd: RawFd,
     id: SocketId,
-    /// Whether it took the endpoint's connections, bound to no device or
-    /// to lo, so it must stay so bound.
-    takes: bool,
 }
 
 /// What tells one socket from another among this process's descriptors.
@@ -308,25 +321,36 @@ fn cookies_readable() -> bool {
 }
 
 impl Listeners {
-    /// None when `port` has no listener, or one that is not this process's,
-    /// or when none of them takes the connections the endpoint makes to
-    /// 127.0.0.1. The kernel names each listener on the port, and this
-    /// process's descriptors name its own. A listener of another process
-    /// on any address of the port could take the endpoint's connections,
-    /// so one is enough to refuse. And if this process's listeners are all
-    /// on other addresses (127.0.0.2, say), 127.0.0.1 on the port is free
-    /// for any process to bind, so they are not enough to approve.
+    /// None when `port` has no listener, or one of another process's that
+    /// may take the endpoint's connections to `ip`, or when none of them
+    /// takes those connections. The kernel names each listener on the
+    /// port, and this process's descriptors name its own. A listener of
+    /// another process that may take the endpoint's connections
+    /// (`may_take`) is enough to refuse; one on another address is not, as
+    /// the kernel picks `ip`'s port from those free at `ip`, which another
+    /// address may hold. And if this process's listeners are all
+    /// on other addresses (another fiber's, say), `ip` on the port is free
+    /// for any process to bind, so they are not enough to approve. Only
+    /// the ones that take the endpoint's connections are held: another
+    /// fiber's guest, on its own address, may listen on the same port, and
+    /// closing it is nothing to this one.
     ///
     /// Every fiber of the helper lives in this one process, so neither
     /// step may cost much more with each fiber: the kernel is asked for
     /// this port's listeners alone (sock_diag.rs), and the descriptors are
     /// looked through only until every listener is found.
-    pub fn of(port: u16) -> Result<Option<Self>> {
-        Self::named(port, &port_listeners(port)?)
+    pub fn at(ip: Ipv4Addr, port: u16) -> Result<Option<Self>> {
+        Self::named(ip, port, &port_listeners(port)?)
     }
 
-    /// Listeners::of, for the listeners the kernel named on `port`.
-    fn named(port: u16, found: &[Found]) -> Result<Option<Self>> {
+    /// Listeners::at 127.0.0.1.
+    #[cfg(test)]
+    pub fn of(port: u16) -> Result<Option<Self>> {
+        Self::at(Ipv4Addr::LOCALHOST, port)
+    }
+
+    /// Listeners::at, for the listeners the kernel named on `port`.
+    fn named(ip: Ipv4Addr, port: u16, found: &[Found]) -> Result<Option<Self>> {
         if found.is_empty() {
             return Ok(None);
         }
@@ -354,20 +378,27 @@ impl Listeners {
         // each listener it named that is still open.
         let mine = own_sockets(found.iter().map(|l| ids(l).map(|(id, _)| id)))?;
         let mut sockets: Vec<Held> = Vec::with_capacity(found.len());
-        let mut covered = false;
+        let mut seen: Vec<RawFd> = Vec::with_capacity(found.len());
         for l in found {
             let Some((Mine { fd, held }, protocols)) = ids(l)
                 .into_iter()
                 .find_map(|(id, protocols)| Some((*mine.get(&id)?, protocols)))
             else {
-                return Ok(None);
+                // Another process's, or this process's closed since: one
+                // on an address the endpoint's connections cannot reach is
+                // nothing to the endpoint.
+                if may_take(l.addr, l.v6only, ip) {
+                    return Ok(None);
+                }
+                continue;
             };
             // Each socket is one listener (a dual-stack one is named once,
             // in the IPv6 dump). Two named by one inode are a number come
             // round again, and one of them is another socket's.
-            if sockets.iter().any(|h| h.fd == fd) {
+            if seen.contains(&fd) {
                 return Ok(None);
             }
+            seen.push(fd);
             // An identity alone can match a socket that is not this
             // listener: a cookie from another network namespace's count,
             // or an inode number come round again. The listener's own
@@ -375,14 +406,11 @@ impl Listeners {
             if !bound_as(fd, l.addr, port, protocols) {
                 return Ok(None);
             }
-            let takes = takes_loopback(fd, l.addr, l.v6only) && on_loopback(fd, l.device);
-            covered |= takes;
-            sockets.push(Held {
-                fd,
-                id: held,
-                takes,
-            });
+            if takes(fd, l.addr, l.v6only, ip) && on_loopback(fd, l.device) {
+                sockets.push(Held { fd, id: held });
+            }
         }
+        let covered = !sockets.is_empty();
         let listeners = Listeners { sockets };
         // Each is asked whether it still listens, and for its device where
         // that counted, then for its identity again: one the guest shut
@@ -393,15 +421,15 @@ impl Listeners {
     }
 
     /// Whether every one of them is still the same socket under the same
-    /// descriptor, and still listening, and each that took the endpoint's
-    /// connections is still bound to no device or to lo. A guest can shut
+    /// descriptor, and still listening, and still bound to no device or to
+    /// lo. A guest can shut
     /// a listener down without closing it, and then another process may
     /// bind its port where the endpoint's connections reach. It cannot
     /// move one to another device, as hyperlight-unikraft's setsockopt
     /// refuses SO_BINDTODEVICE, so the device is read again only in
     /// defence in depth: against the helper process itself moving it.
     pub fn still_open(&self) -> bool {
-        self.sockets.iter().all(|&Held { fd, id, takes }| {
+        self.sockets.iter().all(|&Held { fd, id }| {
             // SAFETY: the descriptor is only borrowed for a few system
             // calls. If the guest has closed it they fail, and if the
             // number now names something else its identity differs;
@@ -411,7 +439,7 @@ impl Listeners {
             // descriptor swapped between the calls then fails the
             // identity check.
             rustix::net::sockopt::socket_acceptconn(fd).unwrap_or(false)
-                && (!takes || bound_to_loopback_or_none(fd))
+                && bound_to_loopback_or_none(fd)
                 && SocketId::of(fd, id) == Some(id)
         })
     }
@@ -647,8 +675,14 @@ fn bound_as(fd: RawFd, addr: IpAddr, port: u16, protocols: &[Protocol]) -> bool 
             .is_some_and(|a| a.ip() == addr && a.port() == port)
 }
 
+/// `takes` for the endpoint's connections to 127.0.0.1.
+#[cfg(test)]
+fn takes_loopback(fd: RawFd, addr: IpAddr, v6only: Option<bool>) -> bool {
+    takes(fd, addr, v6only, Ipv4Addr::LOCALHOST)
+}
+
 /// Whether a listener of this process on `addr` takes connections to
-/// 127.0.0.1: one on 127.0.0.1 or 0.0.0.0, or on ::ffff:127.0.0.1 or
+/// `ip`: one on `ip` or 0.0.0.0, or on `ip` v4-mapped or
 /// ::ffff:0.0.0.0, or on `::` without IPV6_V6ONLY, as sock_diag says
 /// (`v6only`). The /proc tables do not show it, nor sock_diag before
 /// Linux 4.2, so for a listener it is not known of (None) the socket is
@@ -659,11 +693,8 @@ fn bound_as(fd: RawFd, addr: IpAddr, port: u16, protocols: &[Protocol]) -> bool 
 /// which sock_diag reports too. A v4-mapped address needs no asking:
 /// Linux refuses to bind one with IPV6_V6ONLY set, or to set it once
 /// bound.
-fn takes_loopback(fd: RawFd, addr: IpAddr, v6only: Option<bool>) -> bool {
-    let v4_takes = |v4: Ipv4Addr| v4 == Ipv4Addr::LOCALHOST || v4.is_unspecified();
+fn takes(fd: RawFd, addr: IpAddr, v6only: Option<bool>, ip: Ipv4Addr) -> bool {
     match addr {
-        IpAddr::V4(v4) => v4_takes(v4),
-        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(v4_takes) => true,
         IpAddr::V6(v6) if v6.is_unspecified() => match v6only {
             Some(only) => !only,
             None => {
@@ -675,8 +706,28 @@ fn takes_loopback(fd: RawFd, addr: IpAddr, v6only: Option<bool>) -> bool {
                 rustix::net::sockopt::ipv6_v6only(fd).is_ok_and(|only| !only)
             }
         },
-        IpAddr::V6(_) => false,
+        addr => reaches(addr, ip),
     }
+}
+
+/// Whether a listener of another process on `addr` may take connections
+/// to `ip`: as `takes`, but one on `::` whose IPV6_V6ONLY is not known
+/// cannot be asked, so it may.
+fn may_take(addr: IpAddr, v6only: Option<bool>, ip: Ipv4Addr) -> bool {
+    match addr {
+        IpAddr::V6(v6) if v6.is_unspecified() => v6only != Some(true),
+        addr => reaches(addr, ip),
+    }
+}
+
+/// Whether connections to `ip` reach a listener on `addr`, other than
+/// `::`: `ip` or 0.0.0.0, v4-mapped or not.
+fn reaches(addr: IpAddr, ip: Ipv4Addr) -> bool {
+    let v4 = match addr {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+    };
+    v4.is_some_and(|v4| v4 == ip || v4.is_unspecified())
 }
 
 /// Whether a listener of this process bound to `device` takes connections
@@ -1027,6 +1078,84 @@ mod tests {
         assert!(!only_this_process_listens(port).unwrap());
     }
 
+    /// A listener shut down but not closed frees its port, though the
+    /// socket still names it, as hyperlight-unikraft's `listen_addr` then
+    /// still gives it. Another fiber's guest, in this process, may listen
+    /// there next: on an address every fiber shares it passes for the
+    /// first fiber's guest, but on each fiber's own address it never does.
+    #[test]
+    fn another_fiber_s_listener_on_a_freed_port_is_never_this_fiber_s() {
+        let shut_down = |ip: Ipv4Addr| {
+            let listener = TcpListener::bind((ip, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            rustix::net::shutdown(&listener, rustix::net::Shutdown::Both).unwrap();
+            assert_eq!(listener.local_addr().unwrap().port(), port);
+            (listener, port)
+        };
+
+        let (_shared, port) = shut_down(Ipv4Addr::LOCALHOST);
+        let _next = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .expect("the kernel kept the shut-down listener's port");
+        assert!(
+            Listeners::at(Ipv4Addr::LOCALHOST, port).unwrap().is_some(),
+            "on a shared address, the next listener passes"
+        );
+
+        let (ours, theirs) = (Ipv4Addr::new(127, 1, 0, 5), Ipv4Addr::new(127, 1, 0, 6));
+        let (_own, port) = shut_down(ours);
+        let _next = TcpListener::bind((theirs, port)).unwrap();
+        assert!(
+            Listeners::at(ours, port).unwrap().is_none(),
+            "another fiber's listener passed for this fiber's guest's"
+        );
+        assert!(Listeners::at(theirs, port).unwrap().is_some());
+    }
+
+    /// The kernel picks the port of a fiber's own address from those free
+    /// there, which another process may hold on another address. Its
+    /// listener there cannot take the endpoint's connections, so it does
+    /// not refuse the guest's; one that may take them does.
+    #[test]
+    fn another_process_s_listener_refuses_only_where_it_may_take_the_connections() {
+        let ours = Ipv4Addr::new(127, 1, 0, 7);
+        let own = TcpListener::bind((ours, 0)).unwrap();
+        let port = own.local_addr().unwrap().port();
+        // No descriptor of this process has its cookie or inode.
+        let theirs = |addr: IpAddr, v6only: Option<bool>| Found {
+            cookie: Some(u64::MAX),
+            inode: u64::MAX,
+            addr,
+            device: Some(0),
+            v6only,
+        };
+        let with = |other: Found| Listeners::named(ours, port, &[reported(&own), other]).unwrap();
+        let v4 = |ip: Ipv4Addr| (IpAddr::V4(ip), None);
+        let mapped = |ip: Ipv4Addr| (IpAddr::V6(ip.to_ipv6_mapped()), Some(false));
+        let any6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        for (addr, v6only) in [
+            v4(Ipv4Addr::LOCALHOST),
+            v4(Ipv4Addr::new(127, 1, 0, 8)),
+            mapped(Ipv4Addr::LOCALHOST),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), Some(false)),
+            (any6, Some(true)),
+        ] {
+            assert!(with(theirs(addr, v6only)).is_some(), "{addr} refused");
+        }
+        for (addr, v6only) in [
+            v4(ours),
+            v4(Ipv4Addr::UNSPECIFIED),
+            mapped(ours),
+            mapped(Ipv4Addr::UNSPECIFIED),
+            (any6, Some(false)),
+            (any6, None),
+        ] {
+            assert!(
+                with(theirs(addr, v6only)).is_none(),
+                "{addr} ({v6only:?}) approved"
+            );
+        }
+    }
+
     #[test]
     fn ipv6_listeners_take_loopback_only_when_dual_stack_or_mapped() {
         use std::os::fd::AsRawFd;
@@ -1206,13 +1335,19 @@ mod tests {
         // asked of the kernel.
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = tcp.local_addr().unwrap().port();
-        assert!(Listeners::named(port, &[reported(&tcp)]).unwrap().is_some());
+        assert!(
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[reported(&tcp)])
+                .unwrap()
+                .is_some()
+        );
         let other_cookie = Found {
             cookie: Some(u64::MAX),
             ..reported(&tcp)
         };
         assert!(
-            Listeners::named(port, &[other_cookie]).unwrap().is_none(),
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[other_cookie])
+                .unwrap()
+                .is_none(),
             "a TCP socket matched by its inode"
         );
     }
@@ -1225,7 +1360,11 @@ mod tests {
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = tcp.local_addr().unwrap().port();
         let one = reported(&tcp);
-        assert!(Listeners::named(port, &[one]).unwrap().is_some());
+        assert!(
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[one])
+                .unwrap()
+                .is_some()
+        );
         // As from the /proc tables, by inode alone.
         let by_inode = Found {
             cookie: None,
@@ -1233,13 +1372,19 @@ mod tests {
             device: None,
             ..one
         };
-        assert!(Listeners::named(port, &[by_inode]).unwrap().is_some());
         assert!(
-            Listeners::named(port, &[one, one]).unwrap().is_none(),
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[by_inode])
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[one, one])
+                .unwrap()
+                .is_none(),
             "two by one cookie"
         );
         assert!(
-            Listeners::named(port, &[by_inode, by_inode])
+            Listeners::named(Ipv4Addr::LOCALHOST, port, &[by_inode, by_inode])
                 .unwrap()
                 .is_none(),
             "two by one inode"
