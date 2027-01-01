@@ -156,7 +156,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: hyperlight-dev/ci-setup-workflow@59673866360458f8dd035f4a9fa766aeebad2038 # v2.3.1
+      - uses: hyperlight-dev/ci-setup-workflow@7c7edfb518d7a88655ba5f3568dde453c95aff1e # v2.3.3
         with:
           additional-toolchain-directory: cli
           just-version: "1.43"
@@ -341,7 +341,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: hyperlight-dev/ci-setup-workflow@59673866360458f8dd035f4a9fa766aeebad2038 # v2.3.1
+      - uses: hyperlight-dev/ci-setup-workflow@7c7edfb518d7a88655ba5f3568dde453c95aff1e # v2.3.3
         with:
           additional-toolchain-directory: cli
           just-version: "1.43"
